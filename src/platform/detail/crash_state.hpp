@@ -1,0 +1,49 @@
+#pragma once
+
+#include <cstddef>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+// Shared between the crash backend (crash_handler_*.cpp) and the dump
+// bookkeeping helpers (crash_files.cpp). Not part of the public API: nothing
+// here leaks a platform type.
+namespace apparch::platform::detail {
+
+struct CrashState {
+  std::filesystem::path dump_dir;
+  std::string app_name = "apparch";
+  std::string app_version;
+  std::size_t max_dumps = 20;
+  bool full_memory = false;
+  bool installed = false;
+};
+
+CrashState& state();
+
+struct AnnotationStore {
+  std::mutex mutex;
+  std::vector<std::pair<std::string, std::string>> items;
+};
+
+AnnotationStore& annotations();
+
+// "crash_<app>_<yyyymmddThhmmss>_<pid>[_reason].dmp", made filename safe.
+std::string make_dump_name(std::string_view app_name, unsigned long pid,
+                           std::string_view reason);
+
+// Writes <dump>.json with app metadata, annotations and the reason. Best
+// effort: returns false when the file cannot be written.
+bool write_sidecar(const std::filesystem::path& dump_path,
+                   std::string_view reason);
+
+// Removes the oldest crash_*.dmp and sidecars beyond `keep`. Ignores errors.
+void prune_dumps(const std::filesystem::path& dir, std::size_t keep);
+
+// Reads a file fully; empty on error.
+std::string read_file(const std::filesystem::path& path);
+
+}  // namespace apparch::platform::detail

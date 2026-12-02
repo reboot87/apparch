@@ -14,6 +14,9 @@ class AppArchConan(ConanFile):
         "with_sqlite": [True, False],
         "with_player": [True, False],
         "with_downloader": [True, False],
+        # Crashpad builds crashpad_handler + client from source with GN/Ninja.
+        # vcpkg has no crashpad port, so this backend is Conan only.
+        "with_crashpad": [True, False],
     }
     default_options = {
         "with_fmt": False,
@@ -22,6 +25,7 @@ class AppArchConan(ConanFile):
         "with_sqlite": False,
         "with_player": False,
         "with_downloader": False,
+        "with_crashpad": False,
     }
     exports_sources = "CMakeLists.txt", "cmake/*", "src/*", "tests/*"
 
@@ -34,6 +38,8 @@ class AppArchConan(ConanFile):
             self.requires("nlohmann_json/[>=3.11 <4]")
         if self.options.with_sqlite:
             self.requires("sqlite3/[>=3.45 <4]")
+        if self.options.with_crashpad:
+            self.requires("crashpad/cci.20220219")
 
     def layout(self):
         cmake_layout(self)
@@ -44,6 +50,7 @@ class AppArchConan(ConanFile):
         toolchain.variables["APPARCH_LOG_BACKEND"] = "1" if self.options.with_spdlog else "0"
         toolchain.variables["APPARCH_JSON_BACKEND"] = "1" if self.options.with_json else "0"
         toolchain.variables["APPARCH_WITH_SQLITE"] = bool(self.options.with_sqlite)
+        toolchain.variables["APPARCH_CRASH_BACKEND"] = "1" if self.options.with_crashpad else "0"
         toolchain.generate()
         deps = CMakeDeps(self)
         deps.generate()

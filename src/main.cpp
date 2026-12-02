@@ -4,6 +4,7 @@
 #include "foundation/log.hpp"
 #include "foundation/log_format.hpp"
 #include "foundation/path.hpp"
+#include "platform/crash_handler.hpp"
 #include "platform/store_factory.hpp"
 
 int main() {
@@ -28,6 +29,15 @@ int main() {
     app_log->error("cannot create data directory");
     return 1;
   }
+
+  // Crash capture goes in before anything else can fail. The dump directory
+  // lives next to the data so a user can find it and attach it to a report.
+  platform::CrashOptions crash;
+  crash.dump_dir = root / "crashes";
+  crash.app_name = "apparch";
+  crash.app_version = "0.2.0";
+  platform::install_crash_handler(crash, app_log);
+  platform::set_crash_annotation("data_dir", root.string());
 
   const auto config = foundation::Config::load(root / "apparch.ini");
   if (!config.ok()) {

@@ -1,10 +1,45 @@
+set(APPARCH_CRASH_BACKEND "0" CACHE STRING
+    "Crash backend: 0=builtin (Windows minidump), 1=crashpad")
+set_property(CACHE APPARCH_CRASH_BACKEND PROPERTY STRINGS "0" "1")
+
+if(APPARCH_CRASH_BACKEND STREQUAL "1")
+  set(APPARCH_CRASH_HANDLER_SOURCE crash_handler_crashpad.cpp)
+elseif(WIN32)
+  set(APPARCH_CRASH_HANDLER_SOURCE crash_handler_windows.cpp)
+else()
+  set(APPARCH_CRASH_HANDLER_SOURCE crash_handler_null.cpp)
+endif()
+
+if(WIN32)
+  set(APPARCH_CRASH_ANALYZER_SOURCE crash_analyzer_windows.cpp)
+else()
+  set(APPARCH_CRASH_ANALYZER_SOURCE crash_analyzer_null.cpp)
+endif()
+
 add_library(apparch_platform STATIC
   file_kv_store.cpp
   store_factory.cpp
+  crash_files.cpp
+  crash_report.cpp
+  ${APPARCH_CRASH_HANDLER_SOURCE}
+  ${APPARCH_CRASH_ANALYZER_SOURCE}
 )
 
 target_include_directories(apparch_platform PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(apparch_platform PUBLIC apparch_foundation)
+
+target_compile_definitions(apparch_platform PUBLIC
+  APPARCH_CRASH_BACKEND=${APPARCH_CRASH_BACKEND})
+
+if(WIN32)
+  # MiniDumpWriteDump / MiniDumpReadDumpStream / StackWalk64 / symbol handler.
+  target_link_libraries(apparch_platform PUBLIC dbghelp)
+endif()
+
+if(APPARCH_CRASH_BACKEND STREQUAL "1")
+  find_package(crashpad CONFIG REQUIRED)
+  target_link_libraries(apparch_platform PUBLIC crashpad::crashpad_client)
+endif()
 
 option(APPARCH_WITH_SQLITE "Build the SQLite adapter in the platform layer" OFF)
 if(APPARCH_WITH_SQLITE)

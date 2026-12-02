@@ -1,0 +1,266 @@
+#include "crash_handler.hpp"
+
+#include "detail/crash_state.hpp"
+
+#include "foundation/log_format.hpp"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <dbghelp.h>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+#include <atomic>
+#include <csignal>
+#include <cstdlib>
+#include <exception>
+#include <system_error>
+
+// Builtin backend: writes a standard minidump with MiniDumpWriteDump.
+// No third-party dependency, works with MinGW and MSVC, and the output is the
+// same format Crashpad produces, so the analyzer is backend agnostic.
+
+namespace apparch::platform {
+namespace {
+
+// 0 = idle, 1 = writing a dump, 2 = a fatal dump was already written.
+std::atomic<int> g_state{0};
+
+LPTOP_LEVEL_EXCEPTION_FILTER g_previous_filter = nullptr;
+void (*g_previous_terminate)() = nullptr;
+void (*g_previous_purecall)() = nullptr;
+void (*g_previous_abort)(int) = nullptr;
+_invalid_parameter_handler g_previous_invalid_parameter = nullptr;
+
+// Address of the statement that asked for a dump, so an on-demand dump still
+// points at real application code instead of at the dump writer.
+void* caller_address() {
+#if defined(_MSC_VER)
+  return _ReturnAddress();
+#elif defined(__GNUC__) || defined(__clang__)
+  return __builtin_return_address(0);
+#else
+  return nullptr;
+#endif
+}
+
+std::filesystem::path unique_dump_path(std::string_view reason) {
+  const detail::CrashState& current = detail::state();
+  if (current.dump_dir.empty()) {
+    return {};
+  }
+  std::error_code error;
+  std::filesystem::create_directories(current.dump_dir, error);
+
+  const std::string stem =
+      detail::make_dump_name(current.app_name, GetCurrentProcessId(), reason);
+  std::filesystem::path path = current.dump_dir / stem;
+  for (int suffix = 2; suffix < 100 && std::filesystem::exists(path, error);
+       ++suffix) {
+    std::filesystem::path candidate = current.dump_dir / stem;
+    candidate.replace_extension();
+    candidate += "_" + std::to_string(suffix) + ".dmp";
+    path = candidate;
+  }
+  return path;
+}
+
+// Returns the written dump path, or an empty path on failure.
+std::filesystem::path write_dump(EXCEPTION_POINTERS* info,
+                                 std::string_view reason, bool fatal) {
+  // Re-entry happens when the dump writer itself crashes or when a handler
+  // forwards to another handler; never recurse into a second dump.
+  if (g_state.exchange(1) != 0) {
+    return {};
+  }
+
+  bool ok = false;
+  const std::filesystem::path path = unique_dump_path(reason);
+  if (!path.empty()) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+      MINIDUMP_EXCEPTION_INFORMATION exception_info{};
+      exception_info.ThreadId = GetCurrentThreadId();
+      exception_info.ExceptionPointers = info;
+      exception_info.ClientPointers = FALSE;
+
+      DWORD flags = MiniDumpNormal | MiniDumpWithThreadInfo |
+                    MiniDumpWithUnloadedModules | MiniDumpWithProcessThreadData;
+      if (detail::state().full_memory) {
+        flags |= MiniDumpWithFullMemory;
+      }
+
+      ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
+                             static_cast<MINIDUMP_TYPE>(flags),
+                             info != nullptr ? &exception_info : nullptr,
+                             nullptr, nullptr) != FALSE;
+      CloseHandle(file);
+
+      if (ok) {
+        detail::write_sidecar(path, reason);
+        detail::prune_dumps(detail::state().dump_dir,
+                            detail::state().max_dumps);
+      } else {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+      }
+    }
+  }
+
+  g_state.store(fatal ? 2 : 0);
+  return ok ? path : std::filesystem::path{};
+}
+
+LONG WINAPI on_unhandled_exception(EXCEPTION_POINTERS* info) {
+  write_dump(info, "unhandled-exception", true);
+  if (g_previous_filter != nullptr) {
+    return g_previous_filter(info);
+  }
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+
+[[noreturn]] void on_terminate() {
+  write_dump(nullptr, "terminate", true);
+  if (g_previous_terminate != nullptr) {
+    g_previous_terminate();
+  }
+  TerminateProcess(GetCurrentProcess(), 3);
+  std::abort();  // unreachable, keeps the compiler happy
+}
+
+void on_abort(int signal_number) {
+  write_dump(nullptr, "abort", true);
+  std::signal(SIGABRT, SIG_DFL);
+  (void)std::raise(signal_number);
+}
+
+void on_purecall() { write_dump(nullptr, "purecall", false); }
+
+void on_invalid_parameter(const wchar_t* expression,
+                          const wchar_t* function_name,
+                          const wchar_t* file_name, unsigned int line,
+                          std::uintptr_t reserved) {
+  (void)expression;
+  (void)function_name;
+  (void)file_name;
+  (void)line;
+  (void)reserved;
+  write_dump(nullptr, "invalid-parameter", false);
+}
+
+}  // namespace
+
+std::string_view crash_backend_name() noexcept { return "minidump"; }
+
+bool install_crash_handler(const CrashOptions& options,
+                           foundation::LoggerPtr logger) {
+  detail::CrashState& current = detail::state();
+  if (current.installed) {
+    return true;
+  }
+  if (options.dump_dir.empty()) {
+    if (logger) {
+      logger->error("crash handler needs a dump directory");
+    }
+    return false;
+  }
+
+  std::error_code error;
+  std::filesystem::create_directories(options.dump_dir, error);
+  if (!std::filesystem::is_directory(options.dump_dir, error)) {
+    if (logger) {
+      logger->error("cannot create crash dump directory: {}",
+                    options.dump_dir.string());
+    }
+    return false;
+  }
+
+  current.dump_dir = options.dump_dir;
+  current.app_name = options.app_name.empty() ? "apparch" : options.app_name;
+  current.app_version = options.app_version;
+  current.max_dumps = options.max_dumps;
+  current.full_memory = options.full_memory;
+
+  // Keep Windows Error Reporting from showing a modal dialog and blocking an
+  // unattended run; the dump is our report.
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
+               SEM_NOOPENFILEERRORBOX);
+
+  g_previous_filter = SetUnhandledExceptionFilter(on_unhandled_exception);
+  g_previous_terminate = std::set_terminate(on_terminate);
+  g_previous_purecall = _set_purecall_handler(on_purecall);
+  g_previous_invalid_parameter = _set_invalid_parameter_handler(on_invalid_parameter);
+  g_previous_abort = std::signal(SIGABRT, on_abort);
+
+  current.installed = true;
+  g_state.store(0);
+
+  if (logger) {
+    logger->info("crash handler installed: backend={} dir={}",
+                 std::string(crash_backend_name()), options.dump_dir.string());
+  }
+  return true;
+}
+
+void uninstall_crash_handler() {
+  detail::CrashState& current = detail::state();
+  if (!current.installed) {
+    return;
+  }
+  SetUnhandledExceptionFilter(g_previous_filter);
+  if (g_previous_terminate != nullptr) {
+    std::set_terminate(g_previous_terminate);
+  }
+  if (g_previous_purecall != nullptr) {
+    _set_purecall_handler(g_previous_purecall);
+  }
+  if (g_previous_invalid_parameter != nullptr) {
+    _set_invalid_parameter_handler(g_previous_invalid_parameter);
+  }
+  if (g_previous_abort != nullptr) {
+    std::signal(SIGABRT, g_previous_abort);
+  }
+  g_previous_filter = nullptr;
+  g_previous_terminate = nullptr;
+  g_previous_purecall = nullptr;
+  g_previous_invalid_parameter = nullptr;
+  g_previous_abort = nullptr;
+  current.installed = false;
+  g_state.store(0);
+}
+
+bool crash_handler_installed() noexcept { return detail::state().installed; }
+
+foundation::Result<std::filesystem::path> write_crash_dump(
+    std::string_view reason) {
+  if (!detail::state().installed) {
+    return foundation::Error{"crash handler is not installed"};
+  }
+  // Synthesize an exception record pointing at the caller so the report shows
+  // a real location. The captured context keeps the calling stack walkable.
+  EXCEPTION_RECORD record{};
+  record.ExceptionCode = 0xE0000001U;  // APPARCH_SOFT_DUMP
+  record.ExceptionAddress = caller_address();
+  record.NumberParameters = 0;
+
+  CONTEXT context{};
+  RtlCaptureContext(&context);
+
+  EXCEPTION_POINTERS pointers{&record, &context};
+  std::filesystem::path path = write_dump(&pointers, reason, false);
+  if (path.empty()) {
+    return foundation::Error{"failed to write crash dump"};
+  }
+  return path;
+}
+
+}  // namespace apparch::platform

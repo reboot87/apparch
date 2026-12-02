@@ -34,7 +34,28 @@ add_subdirectory(src/ui)
 add_executable(apparch_cli src/main.cpp)
 target_link_libraries(apparch_cli PRIVATE apparch_ui apparch_foundation)
 
+# Dump analyzer: apparch_crash_report <dump.dmp> writes text + HTML.
+add_executable(apparch_crash_report tools/crash_report_main.cpp)
+target_link_libraries(apparch_crash_report PRIVATE apparch_platform apparch_foundation)
+
 enable_testing()
 add_executable(apparch_tests tests/test_core.cpp)
 target_link_libraries(apparch_tests PRIVATE apparch_application apparch_foundation)
 add_test(NAME apparch_unit_tests COMMAND apparch_tests)
+
+if(WIN32)
+  # The fixture crashes on purpose; the test analyzes the dump it produces.
+  add_executable(apparch_crash_fixture tests/crash_fixture.cpp)
+  target_link_libraries(apparch_crash_fixture PRIVATE apparch_platform apparch_foundation)
+  if(MSVC)
+    target_compile_options(apparch_crash_fixture PRIVATE /Zi)
+    target_link_options(apparch_crash_fixture PRIVATE /DEBUG)
+  else()
+    target_compile_options(apparch_crash_fixture PRIVATE -g)
+  endif()
+
+  add_executable(apparch_crash_tests tests/test_crash.cpp)
+  target_link_libraries(apparch_crash_tests PRIVATE apparch_platform apparch_foundation)
+  add_dependencies(apparch_crash_tests apparch_crash_fixture)
+  add_test(NAME apparch_crash_tests COMMAND apparch_crash_tests)
+endif()
