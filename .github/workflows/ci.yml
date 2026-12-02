@@ -1,0 +1,251 @@
+name: ci
+
+# The local machine cannot verify MSVC, Linux, macOS or Android (the sandbox
+# blocks vcvars/reg.exe and WSL), and Crashpad needs GN+Ninja from source.
+# This workflow covers exactly those gaps; everything it builds is also built
+# locally with MinGW before pushing.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CTEST_OUTPUT_ON_FAILURE: 1
+
+jobs:
+  # Cheap and fast: catches a layer violation before anything is compiled.
+  guard:
+    name: layer guard
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check layer dependencies
+        shell: pwsh
+        run: ./scripts/check-layers.ps1
+
+  # The compiler the project ships with on Windows. x64/x86 run the tests,
+  # including the crash fixture; arm64 is compile-only because an x64 runner
+  # cannot execute arm64 binaries.
+  windows-msvc:
+    name: windows msvc ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            preset: windows-x64-msvc-ninja
+            test: true
+          - arch: x86
+            preset: windows-x86-msvc-ninja
+            test: true
+          - arch: arm64
+            preset: windows-arm64-msvc-ninja
+            test: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Show toolchain
+        run: cmake --version
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        if: matrix.test
+        run: ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+
+      # A dump from a real crash plus the analyzer output is the actual
+      # deliverable of the crash module, so keep it for inspection.
+      - name: Analyze a crash dump
+        if: matrix.test
+        shell: pwsh
+        run: |
+          $bin = "build/${{ matrix.preset }}/bin"
+          $demo = "build/${{ matrix.preset }}/crash-demo"
+          New-Item -ItemType Directory -Force -Path $demo | Out-Null
+          & "$bin/apparch_crash_fixture.exe" (Resolve-Path $demo).Path
+          if ($LASTEXITCODE -eq 0) { throw "fixture was supposed to crash" }
+          $dump = Get-ChildItem $demo -Filter *.dmp | Select-Object -First 1
+          & "$bin/apparch_crash_report.exe" $dump.FullName --quiet
+          Get-Content (Get-ChildItem $demo -Filter *.html | Select-Object -First 1)
+
+      - name: Upload crash report
+        if: matrix.test
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-report-${{ matrix.arch }}
+          path: build/${{ matrix.preset }}/crash-demo/
+          if-no-files-found: warn
+
+  # MSYS2 ships the triplet-prefixed addr2line that the analyzer looks for,
+  # so this also exercises the DWARF symbolization path.
+  windows-mingw:
+    name: windows mingw gcc
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+
+      - name: Configure
+        shell: msys2 {0}
+        run: cmake --preset windows-x64-mingw
+
+      - name: Build
+        shell: msys2 {0}
+        run: cmake --build --preset windows-x64-mingw
+
+      - name: Test
+        shell: msys2 {0}
+        run: ctest --test-dir build/windows-x64-mingw --output-on-failure
+
+  # Non-Windows code paths (crash_handler_null / crash_analyzer_null) only
+  # compile here, so this is the first real check that the API stays portable.
+  linux:
+    name: linux ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc
+            cc: gcc
+            cxx: g++
+            sanitizers: "OFF"
+          - name: clang-asan
+            cc: clang
+            cxx: clang++
+            sanitizers: "ON"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -S . -B build/${{ matrix.name }} -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=${{ matrix.cc }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DAPPARCH_ENABLE_SANITIZERS=${{ matrix.sanitizers }}
+
+      - name: Build
+        run: cmake --build build/${{ matrix.name }}
+
+      - name: Test
+        run: ctest --test-dir build/${{ matrix.name }} --output-on-failure
+
+  macos:
+    name: macos clang
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build/macos -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build/macos
+
+      - name: Test
+        run: ctest --test-dir build/macos --output-on-failure
+
+  android:
+    name: android arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27b
+
+      - name: Configure
+        run: >
+          cmake -S . -B build/android -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake
+          -DANDROID_ABI=arm64-v8a
+          -DANDROID_PLATFORM=android-24
+
+      - name: Build
+        run: cmake --build build/android
+
+  # The Crashpad backend was only wired up, never compiled: Conan builds
+  # crashpad_handler and the client from source with GN+Ninja, which needs a
+  # full MSVC environment. This job is the compile check for it.
+  crashpad:
+    name: crashpad backend (msvc x64)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Conan
+        run: pip install "conan>=2.4,<3"
+
+      - name: Detect Conan profile
+        run: conan profile detect --force
+
+      # zlib and crashpad are both built from source here; this is the slow
+      # step (GN + Ninja over the whole crashpad tree).
+      - name: Install dependencies with Crashpad
+        run: conan install . -of build/crashpad -s build_type=Release -o with_crashpad=True --build=missing
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $toolchain = Get-ChildItem -Path build/crashpad -Recurse -Filter conan_toolchain.cmake |
+            Select-Object -First 1
+          if (-not $toolchain) { throw "conan_toolchain.cmake was not generated" }
+          cmake -S . -B build/crashpad -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_TOOLCHAIN_FILE=$($toolchain.FullName)"
+
+      - name: Build the crash module
+        run: cmake --build build/crashpad --target apparch_platform
+
+      - name: Confirm the Crashpad backend is compiled in
+        shell: pwsh
+        run: |
+          $cache = Get-Content build/crashpad/CMakeCache.txt -Raw
+          if ($cache -notmatch 'APPARCH_CRASH_BACKEND:STRING=1') {
+            throw "APPARCH_CRASH_BACKEND was not set to 1 by the Conan toolchain"
+          }
+          Write-Host "crashpad backend enabled"

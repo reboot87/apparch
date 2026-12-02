@@ -38,7 +38,18 @@ endif()
 
 if(APPARCH_CRASH_BACKEND STREQUAL "1")
   find_package(crashpad CONFIG REQUIRED)
-  target_link_libraries(apparch_platform PUBLIC crashpad::crashpad_client)
+  # Conan's CMakeDeps names the target after the recipe component (crashpad::client);
+  # the upstream CMake build exports crashpad::crashpad_client. Accept both.
+  if(TARGET crashpad::client)
+    set(APPARCH_CRASHPAD_TARGET crashpad::client)
+  elseif(TARGET crashpad::crashpad_client)
+    set(APPARCH_CRASHPAD_TARGET crashpad::crashpad_client)
+  else()
+    message(FATAL_ERROR
+      "crashpad was found but exposes neither crashpad::client nor "
+      "crashpad::crashpad_client")
+  endif()
+  target_link_libraries(apparch_platform PUBLIC ${APPARCH_CRASHPAD_TARGET})
 endif()
 
 option(APPARCH_WITH_SQLITE "Build the SQLite adapter in the platform layer" OFF)

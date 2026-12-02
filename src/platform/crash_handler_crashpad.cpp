@@ -14,10 +14,12 @@
 
 #include <client/crashpad_client.h>
 
+#include <chrono>
 #include <map>
 #include <memory>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 // Optional Crashpad backend, selected with -DAPPARCH_CRASH_BACKEND=1 and a
@@ -32,6 +34,12 @@ namespace apparch::platform {
 namespace {
 
 std::unique_ptr<crashpad::CrashpadClient> g_client;
+
+// Crashpad wants base::FilePath, which is UTF-16 on Windows. Going through
+// string() would mangle non-ASCII install paths.
+base::FilePath to_file_path(const std::filesystem::path& path) {
+  return base::FilePath(path.wstring());
+}
 
 }  // namespace
 
@@ -59,15 +67,14 @@ bool install_crash_handler(const CrashOptions& options,
   if (!options.upload_url.empty()) {
     arguments.push_back("--url=" + options.upload_url);
   }
-  const std::map<std::string, std::string> environment;
   const std::map<std::string, std::string> annotations;
 
   auto client = std::make_unique<crashpad::CrashpadClient>();
   const bool started = client->StartHandler(
-      base::FilePath(options.handler_path.string()),
-      base::FilePath(options.dump_dir.string()),
-      base::FilePath(), options.upload_url, annotations, arguments,
-      environment, /*restartable=*/true, /*asynchronous_start=*/false);
+      to_file_path(options.handler_path), to_file_path(options.dump_dir),
+      base::FilePath(),  // no separate metrics directory
+      options.upload_url, annotations, arguments,
+      /*restartable=*/true, /*asynchronous_start=*/false);
   if (!started) {
     if (logger) {
       logger->error("crashpad StartHandler failed: handler={}",
@@ -106,18 +113,22 @@ foundation::Result<std::filesystem::path> write_crash_dump(
   if (!detail::state().installed || !g_client) {
     return foundation::Error{"crash handler is not installed"};
   }
+  // Crashpad writes the dump in the handler process, so the file shows up
+  // asynchronously: snapshot the directory, ask for a dump, then wait.
+  const std::size_t before = list_crash_dumps(detail::state().dump_dir).size();
   CONTEXT context{};
   RtlCaptureContext(&context);
-  if (!g_client->DumpWithoutCrash(context)) {
-    return foundation::Error{"crashpad DumpWithoutCrash failed"};
+  g_client->DumpWithoutCrash(context);
+
+  for (int attempt = 0; attempt < 40; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto dumps = list_crash_dumps(detail::state().dump_dir);
+    if (dumps.size() > before) {
+      return dumps.front();
+    }
   }
-  // Crashpad names the dump itself; report the newest one in the database.
-  auto latest = latest_crash_dump(detail::state().dump_dir);
-  if (!latest.ok()) {
-    return foundation::Error{std::string("crashpad did not report a dump for ") +
-                             std::string(reason)};
-  }
-  return latest.value();
+  return foundation::Error{std::string("crashpad did not write a dump for ") +
+                           std::string(reason)};
 }
 
 }  // namespace apparch::platform

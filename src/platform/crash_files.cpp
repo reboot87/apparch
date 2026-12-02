@@ -50,8 +50,9 @@ std::string timestamp_token() {
 }
 
 bool is_dump_file(const std::filesystem::path& path) {
-  const std::string name = path.filename().string();
-  return name.rfind("crash_", 0) == 0 && path.extension() == ".dmp";
+  // The builtin backend writes crash_<app>_<time>_<pid>.dmp, Crashpad writes
+  // <uuid>.dmp. The dump directory is dedicated, so any .dmp counts.
+  return path.extension() == ".dmp";
 }
 
 }  // namespace

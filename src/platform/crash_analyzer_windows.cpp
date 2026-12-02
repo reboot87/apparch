@@ -404,8 +404,15 @@ class Addr2Line {
  public:
   Addr2Line() {
     const char* configured = std::getenv("APPARCH_ADDR2LINE");
-    tool_ = (configured != nullptr && *configured != '\0') ? configured
-                                                           : "addr2line";
+    if (configured != nullptr && *configured != '\0') {
+      tools_.push_back(configured);
+      return;
+    }
+    // MSYS2 and many MinGW distributions only install the triplet-prefixed
+    // name, so try the common spellings before giving up. llvm-symbolizer
+    // accepts the same -f -C -e arguments.
+    tools_ = {"addr2line", "x86_64-w64-mingw32-addr2line",
+              "i686-w64-mingw32-addr2line", "llvm-symbolizer"};
   }
 
   bool resolve(const CrashModule& module, std::uint64_t address,
@@ -440,18 +447,35 @@ class Addr2Line {
 
   bool lookup(const CrashModule& module, std::uint64_t address,
               CrashFrame& frame) {
+    if (disabled_) {
+      return false;
+    }
+    // Walk the candidate list once: a tool that is not installed produces no
+    // output, and we only lock in the first one that answers.
+    for (std::size_t i = tool_index_; i < tools_.size(); ++i) {
+      const std::string output = run_tool(tools_[i], module, address);
+      if (output.empty()) {
+        continue;
+      }
+      tool_index_ = i;
+      return parse_output(output, frame);
+    }
+    disabled_ = true;  // no symbolizer available at all
+    return false;
+  }
+
+  std::string run_tool(const std::string& name, const CrashModule& module,
+                       std::uint64_t address) {
     // cmd.exe mangles a quoted program name, so only quote the tool when the
     // path actually contains a space.
     const std::string tool =
-        tool_.find(' ') == std::string::npos ? tool_ : "\"" + tool_ + "\"";
+        name.find(' ') == std::string::npos ? name : "\"" + name + "\"";
     const std::string command =
         tool + " -f -C -e \"" + module.path + "\" " + hex(address) + " 2>NUL";
-    const std::string output = run_and_capture(command);
-    if (output.empty()) {
-      disabled_ = true;  // tool missing: stop trying for every frame
-      return false;
-    }
+    return run_and_capture(command);
+  }
 
+  bool parse_output(const std::string& output, CrashFrame& frame) {
     std::string function;
     std::string location;
     std::size_t start = 0;
@@ -502,7 +526,8 @@ class Addr2Line {
     return true;
   }
 
-  std::string tool_;
+  std::vector<std::string> tools_;
+  std::size_t tool_index_ = 0;
   bool disabled_ = false;
   std::map<std::string, PeImage> images_;
 };
