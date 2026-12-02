@@ -1,0 +1,33 @@
+{
+  "name": "apparch",
+  "version-string": "0.2.0",
+  "description": "Local-first personal workspace",
+  "builtin-baseline": "da1f056dc0775ac651bea7e3fbbf4066146a55f3",
+  "dependencies": [],
+  "features": {
+    "fmt": {
+      "description": "Use fmt for formatting in the foundation layer",
+      "dependencies": ["fmt"]
+    },
+    "spdlog": {
+      "description": "Use spdlog for logging in the foundation layer",
+      "dependencies": ["spdlog"]
+    },
+    "json": {
+      "description": "Use nlohmann/json as the JSON backend in the foundation layer",
+      "dependencies": ["nlohmann-json"]
+    },
+    "sqlite": {
+      "description": "SQLite-backed KV store adapter in the platform layer",
+      "dependencies": ["sqlite3"]
+    },
+    "player": {
+      "description": "libmpv playback adapter in the platform layer",
+      "dependencies": ["libmpv"]
+    },
+    "downloader": {
+      "description": "aria2 download adapter in the platform layer",
+      "dependencies": ["aria2"]
+    }
+  }
+}

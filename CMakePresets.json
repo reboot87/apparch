@@ -1,0 +1,107 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "windows-x64-mingw",
+      "inherits": "base",
+      "displayName": "Windows x64 (MinGW-w64 GCC)",
+      "toolchainFile": "${sourceDir}/cmake/mingw-x64.cmake"
+    },
+    {
+      "name": "windows-x64-msvc-ninja",
+      "inherits": "base",
+      "displayName": "Windows x64 (MSVC + Ninja)",
+      "toolchainFile": "${sourceDir}/cmake/msvc-ninja.cmake"
+    },
+    {
+      "name": "windows-x86-msvc-ninja",
+      "inherits": "base",
+      "displayName": "Windows x86 (MSVC + Ninja)",
+      "toolchainFile": "${sourceDir}/cmake/msvc-ninja.cmake"
+    },
+    {
+      "name": "windows-arm64-msvc-ninja",
+      "inherits": "base",
+      "displayName": "Windows ARM64 (MSVC + Ninja)",
+      "toolchainFile": "${sourceDir}/cmake/msvc-ninja.cmake"
+    },
+    {
+      "name": "windows-x64-msvc",
+      "displayName": "Windows x64 (MSVC / Visual Studio IDE)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/${presetName}"
+    },
+    {
+      "name": "windows-x86-msvc",
+      "displayName": "Windows x86 (MSVC)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "Win32",
+      "binaryDir": "${sourceDir}/build/${presetName}"
+    },
+    {
+      "name": "windows-arm64-msvc",
+      "displayName": "Windows ARM64 (MSVC)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "ARM64",
+      "binaryDir": "${sourceDir}/build/${presetName}"
+    },
+    {
+      "name": "linux-x64",
+      "inherits": "base",
+      "displayName": "Linux x64 (native in WSL)",
+      "toolchainFile": "${sourceDir}/cmake/linux-x64.cmake"
+    },
+    {
+      "name": "linux-arm64",
+      "inherits": "base",
+      "displayName": "Linux ARM64 (cross compile in WSL)",
+      "toolchainFile": "${sourceDir}/cmake/linux-arm64.cmake"
+    },
+    {
+      "name": "android-arm64",
+      "inherits": "base",
+      "displayName": "Android arm64-v8a (NDK)",
+      "toolchainFile": "$env{ANDROID_NDK}/build/cmake/android.toolchain.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ANDROID_ABI": "arm64-v8a",
+        "ANDROID_PLATFORM": "android-24"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "windows-x64-mingw", "configurePreset": "windows-x64-mingw" },
+    { "name": "windows-x64-msvc-ninja", "configurePreset": "windows-x64-msvc-ninja" },
+    { "name": "windows-x86-msvc-ninja", "configurePreset": "windows-x86-msvc-ninja" },
+    { "name": "windows-arm64-msvc-ninja", "configurePreset": "windows-arm64-msvc-ninja" },
+    { "name": "windows-x64-msvc", "configurePreset": "windows-x64-msvc", "configuration": "Release" },
+    { "name": "windows-x86-msvc", "configurePreset": "windows-x86-msvc", "configuration": "Release" },
+    { "name": "windows-arm64-msvc", "configurePreset": "windows-arm64-msvc", "configuration": "Release" },
+    { "name": "linux-x64", "configurePreset": "linux-x64" },
+    { "name": "linux-arm64", "configurePreset": "linux-arm64" },
+    { "name": "android-arm64", "configurePreset": "android-arm64" }
+  ],
+  "testPresets": [
+    { "name": "windows-x64-mingw", "configurePreset": "windows-x64-mingw", "output": { "outputOnFailure": true } },
+    { "name": "windows-x64-msvc-ninja", "configurePreset": "windows-x64-msvc-ninja", "output": { "outputOnFailure": true } },
+    { "name": "windows-x86-msvc-ninja", "configurePreset": "windows-x86-msvc-ninja", "output": { "outputOnFailure": true } },
+    { "name": "windows-x64-msvc", "configurePreset": "windows-x64-msvc", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "windows-x86-msvc", "configurePreset": "windows-x86-msvc", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "linux-x64", "configurePreset": "linux-x64", "output": { "outputOnFailure": true } }
+  ]
+}

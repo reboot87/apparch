@@ -1,0 +1,58 @@
+#include "application/kv_note_repository.hpp"
+#include "application/workspace.hpp"
+#include "foundation/config.hpp"
+#include "foundation/log.hpp"
+#include "foundation/log_format.hpp"
+#include "foundation/path.hpp"
+#include "platform/store_factory.hpp"
+
+int main() {
+  using namespace apparch;
+
+  // Loggers are created once at the composition root and injected explicitly.
+  // The name becomes %n in the pattern, so every line shows its owner.
+  auto app_log = foundation::create_logger("app");
+  auto storage_log = foundation::create_logger("storage");
+  auto workspace_log = foundation::create_logger("workspace");
+  auto repository_log = foundation::create_logger("repository");
+  const auto configure = [](const foundation::LoggerPtr& logger) {
+    logger->set_pattern("[%n][%l] %v");
+  };
+  configure(app_log);
+  configure(storage_log);
+  configure(workspace_log);
+  configure(repository_log);
+
+  const auto root = foundation::data_dir("apparch") / "data";
+  if (!foundation::ensure_dir(root)) {
+    app_log->error("cannot create data directory");
+    return 1;
+  }
+
+  const auto config = foundation::Config::load(root / "apparch.ini");
+  if (!config.ok()) {
+    app_log->error(config.error().message);
+    return 1;
+  }
+
+  auto store = platform::make_store(storage_log, config.value(), root);
+  if (!store.ok()) {
+    app_log->error(store.error().message);
+    return 1;
+  }
+
+  auto repository = std::make_shared<application::KvNoteRepository>(
+      store.value(), repository_log);
+  application::Workspace workspace(repository, workspace_log);
+
+  auto added = workspace.add_note("hello", "config-driven storage works");
+  if (!added.ok()) {
+    app_log->error(added.error().message);
+    return 1;
+  }
+
+  auto notes = workspace.list_notes();
+  app_log->info(APPARCH_HERE, "notes={}",
+                notes.ok() ? notes.value().size() : 0U);
+  return 0;
+}

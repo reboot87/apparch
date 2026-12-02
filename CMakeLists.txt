@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(apparch VERSION 0.2.0 LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+if(MSVC)
+  add_compile_options(/W4 /WX /permissive- /EHsc)
+else()
+  add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+endif()
+
+option(APPARCH_ENABLE_SANITIZERS "Enable ASan and UBSan for non-MSVC builds" OFF)
+if(APPARCH_ENABLE_SANITIZERS AND NOT MSVC)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+# Layers: foundation <- platform/domain <- application <- ui
+add_subdirectory(src/foundation)
+add_subdirectory(src/platform)
+add_subdirectory(src/domain)
+add_subdirectory(src/application)
+add_subdirectory(src/ui)
+
+add_executable(apparch_cli src/main.cpp)
+target_link_libraries(apparch_cli PRIVATE apparch_ui apparch_foundation)
+
+enable_testing()
+add_executable(apparch_tests tests/test_core.cpp)
+target_link_libraries(apparch_tests PRIVATE apparch_application apparch_foundation)
+add_test(NAME apparch_unit_tests COMMAND apparch_tests)
