@@ -12,11 +12,14 @@
 #if defined(_WIN32)
 #include <process.h>
 #include <windows.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 using namespace apparch;
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
 
 namespace {
 
@@ -47,13 +50,25 @@ bool stack_names_crash_function(const platform::CrashThread& thread) {
 }
 
 std::filesystem::path executable_dir() {
+#if defined(_WIN32)
   wchar_t buffer[MAX_PATH] = {};
   const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
   return std::filesystem::path(std::wstring(buffer, length)).parent_path();
+#else
+  char buffer[4096] = {};
+  const ssize_t length = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+  if (length <= 0) {
+    return {};
+  }
+  return std::filesystem::path(
+             std::string(buffer, static_cast<std::size_t>(length)))
+      .parent_path();
+#endif
 }
 
 // Runs the fixture as a child process and waits for it. Returns the exit code.
 int run_fixture(const std::filesystem::path& dump_dir, bool on_demand) {
+#if defined(_WIN32)
   const std::filesystem::path exe =
       executable_dir() / "apparch_crash_fixture.exe";
   const std::wstring program = exe.wstring();
@@ -66,6 +81,29 @@ int run_fixture(const std::filesystem::path& dump_dir, bool on_demand) {
                 : _wspawnl(_P_WAIT, program.c_str(), program.c_str(),
                            directory.c_str(), nullptr);
   return static_cast<int>(result);
+#else
+  const std::string exe =
+      (executable_dir() / "apparch_crash_fixture").string();
+  const std::string directory = dump_dir.string();
+  const std::string extra = on_demand ? "--soft" : "";
+  const pid_t pid = fork();
+  if (pid == 0) {
+    char* argv[4] = {
+        const_cast<char*>(exe.c_str()), const_cast<char*>(directory.c_str()),
+        on_demand ? const_cast<char*>(extra.c_str()) : nullptr, nullptr};
+    execv(exe.c_str(), argv);
+    _exit(127);
+  }
+  int status = 0;
+  waitpid(pid, &status, 0);
+  if (WIFEXITED(status)) {
+    return WEXITSTATUS(status);
+  }
+  if (WIFSIGNALED(status)) {
+    return 128 + WTERMSIG(status);
+  }
+  return -1;
+#endif
 }
 
 APPARCH_TEST_CASE("crash dump is captured and analyzed") {
@@ -108,10 +146,10 @@ APPARCH_TEST_CASE("crash dump is captured and analyzed") {
   if (!crashed.frames.empty()) {
     // The faulting instruction must live in the fixture itself.
     APPARCH_CHECK(crashed.frames.front().in_module);
-    APPARCH_CHECK_EQ(crashed.frames.front().module,
-                     std::string("apparch_crash_fixture.exe"));
-    APPARCH_CHECK_EQ(value.exception_module,
-                     std::string("apparch_crash_fixture.exe"));
+    APPARCH_CHECK(crashed.frames.front().module.find("apparch_crash_fixture") !=
+                  std::string::npos);
+    APPARCH_CHECK(value.exception_module.find("apparch_crash_fixture") !=
+                  std::string::npos);
   }
   APPARCH_CHECK(stack_names_crash_function(crashed));
 
@@ -129,7 +167,7 @@ APPARCH_TEST_CASE("crash dump is captured and analyzed") {
   const std::string html = read_text(html_path);
   APPARCH_CHECK(html.size() > 1024U);
   APPARCH_CHECK(html.find("EXCEPTION_ACCESS_VIOLATION") != std::string::npos);
-  APPARCH_CHECK(html.find("apparch_crash_fixture.exe") != std::string::npos);
+  APPARCH_CHECK(html.find("apparch_crash_fixture") != std::string::npos);
   APPARCH_CHECK(html.find("</html>") != std::string::npos);
 
   const std::string json = platform::render_json_report(value);
@@ -187,7 +225,7 @@ APPARCH_TEST_CASE("analyzer rejects files that are not dumps") {
 
 #else
 
-APPARCH_TEST_CASE("crash capture is windows only") {
+APPARCH_TEST_CASE("crash capture is unavailable on this platform") {
   APPARCH_CHECK(std::string(platform::crash_backend_name()) == "none");
 }
 

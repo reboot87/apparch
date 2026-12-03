@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.25)
+cmake_minimum_required(VERSION 3.16)
 
 project(apparch VERSION 0.2.0 LANGUAGES C CXX)
 
@@ -45,7 +45,7 @@ add_executable(apparch_tests tests/test_core.cpp)
 target_link_libraries(apparch_tests PRIVATE apparch_application apparch_foundation)
 add_test(NAME apparch_unit_tests COMMAND apparch_tests)
 
-if(WIN32)
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # The fixture crashes on purpose; the test analyzes the dump it produces.
   add_executable(apparch_crash_fixture tests/crash_fixture.cpp)
   target_link_libraries(apparch_crash_fixture PRIVATE apparch_platform apparch_foundation)
