@@ -238,7 +238,6 @@ jobs:
           -DAPPARCH_LOG_BACKEND=1
           -DAPPARCH_JSON_BACKEND=1
           -DAPPARCH_WITH_SQLITE=ON
-            -DAPPARCH_WITH_SQLITE=ON
 
       - name: Build
         run: cmake --build build/alternate
