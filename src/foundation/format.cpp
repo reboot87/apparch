@@ -7,6 +7,8 @@
 #include <string_view>
 
 #if defined(APPARCH_FORMAT_BACKEND) && APPARCH_FORMAT_BACKEND == 1
+// Include both core and format headers to ensure fmt::format_context is complete
+#include <fmt/core.h>
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #else
