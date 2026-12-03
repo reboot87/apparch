@@ -2,7 +2,9 @@
 
 #include "foundation/file.hpp"
 #include "foundation/format.hpp"
+#include "foundation/hex.hpp"
 #include "foundation/json.hpp"
+#include "foundation/string.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -17,28 +19,10 @@
 namespace apparch::platform {
 namespace {
 
-std::string hex(std::uint64_t value) {
-  return foundation::format("0x{:x}", value);
-}
-
-std::string hex_padded(std::uint64_t value) {
-  return foundation::format("0x{:016x}", value);
-}
-
-// The builtin formatter supports width only for hex, so pad by hand.
-std::string pad_right(std::string text, std::size_t width) {
-  while (text.size() < width) {
-    text.push_back(' ');
-  }
-  return text;
-}
-
-std::string pad_left(std::string text, std::size_t width) {
-  while (text.size() < width) {
-    text.insert(text.begin(), ' ');
-  }
-  return text;
-}
+using foundation::hex;
+using foundation::hex_padded;
+using foundation::pad_left;
+using foundation::pad_right;
 
 std::string escape_html(std::string_view input) {
   std::string out;

@@ -4,6 +4,7 @@
 #include "foundation/event.hpp"
 #include "foundation/file.hpp"
 #include "foundation/format.hpp"
+#include "foundation/hex.hpp"
 #include "foundation/id.hpp"
 #include "foundation/json.hpp"
 #include "foundation/log.hpp"
@@ -26,6 +27,18 @@ APPARCH_TEST_CASE("string helpers") {
   APPARCH_CHECK_EQ(foundation::trim("  hi \n"), std::string("hi"));
   APPARCH_CHECK_EQ(foundation::to_lower("AbC"), std::string("abc"));
   APPARCH_CHECK_EQ(foundation::split("a,b,c", ',').size(), 3U);
+}
+
+APPARCH_TEST_CASE("hex and padding helpers") {
+  APPARCH_CHECK_EQ(foundation::hex(0U), std::string("0x0"));
+  APPARCH_CHECK_EQ(foundation::hex(0xabcdefU), std::string("0xabcdef"));
+  APPARCH_CHECK_EQ(foundation::hex_padded(1U),
+                   std::string("0x0000000000000001"));
+  APPARCH_CHECK_EQ(foundation::hex_padded(0xabcdefU, 8U),
+                   std::string("0x00abcdef"));
+  APPARCH_CHECK_EQ(foundation::pad_left("7", 3U), std::string("  7"));
+  APPARCH_CHECK_EQ(foundation::pad_right("7", 3U), std::string("7  "));
+  APPARCH_CHECK_EQ(foundation::pad_left("abcd", 2U), std::string("abcd"));
 }
 
 APPARCH_TEST_CASE("result and format") {

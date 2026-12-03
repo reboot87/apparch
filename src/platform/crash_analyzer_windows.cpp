@@ -4,6 +4,7 @@
 
 #include "foundation/env.hpp"
 #include "foundation/format.hpp"
+#include "foundation/hex.hpp"
 #include "foundation/json.hpp"
 #include "foundation/time.hpp"
 
@@ -34,9 +35,7 @@ namespace {
 
 constexpr std::size_t kMaxFrames = 64;
 
-std::string hex(std::uint64_t value) {
-  return foundation::format("0x{:x}", value);
-}
+using foundation::hex;
 
 // ---------------------------------------------------------------------------
 // Dump buffer and stream access
