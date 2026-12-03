@@ -23,6 +23,12 @@ struct CrashOptions {
   std::string app_name = "apparch";
   std::string app_version;
 
+  // Multi-process / multi-library deployments: role identifies which process
+  // produced the dump (renderer, downloader, player, ...). build_id links the
+  // dump to the exact symbol archive produced by the same build.
+  std::string process_role;
+  std::string build_id;
+
   // Old dumps (and their .json sidecars) beyond this count are removed when a
   // new dump is written. Zero keeps everything.
   std::size_t max_dumps = 20;

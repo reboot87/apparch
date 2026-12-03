@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
   options.dump_dir = dump_dir;
   options.app_name = "crash_fixture";
   options.app_version = "1.2.3";
+  options.process_role = "crash-fixture";
   options.max_dumps = 5;
 
   auto logger = foundation::create_logger("crash");

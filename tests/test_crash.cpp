@@ -137,6 +137,8 @@ APPARCH_TEST_CASE("crash dump is captured and analyzed") {
   APPARCH_CHECK_EQ(value.access_address, 0U);
   APPARCH_CHECK_EQ(value.app_name, std::string("crash_fixture"));
   APPARCH_CHECK_EQ(value.app_version, std::string("1.2.3"));
+  APPARCH_CHECK_EQ(value.process_role, std::string("crash-fixture"));
+  APPARCH_CHECK(!value.build_id.empty());
   APPARCH_CHECK(!value.modules.empty());
   APPARCH_CHECK(!value.threads.empty());
 
@@ -168,10 +170,13 @@ APPARCH_TEST_CASE("crash dump is captured and analyzed") {
   APPARCH_CHECK(html.size() > 1024U);
   APPARCH_CHECK(html.find("EXCEPTION_ACCESS_VIOLATION") != std::string::npos);
   APPARCH_CHECK(html.find("apparch_crash_fixture") != std::string::npos);
+  APPARCH_CHECK(html.find("进程角色") != std::string::npos);
+  APPARCH_CHECK(html.find("构建 ID") != std::string::npos);
   APPARCH_CHECK(html.find("</html>") != std::string::npos);
 
   const std::string json = platform::render_json_report(value);
   APPARCH_CHECK(json.find("\"exception\"") != std::string::npos);
+  APPARCH_CHECK(json.find("\"build_id\"") != std::string::npos);
   APPARCH_CHECK(json.find("0xc0000005") != std::string::npos);
 }
 

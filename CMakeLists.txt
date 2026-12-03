@@ -12,12 +12,40 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# Production builds symbolicate crash dumps by build id, so every build needs
+# a stable identifier even when no debug info is installed on the user machine.
+execute_process(
+  COMMAND git rev-parse --short HEAD
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  OUTPUT_VARIABLE APPARCH_BUILD_ID
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET)
+if(NOT APPARCH_BUILD_ID)
+  set(APPARCH_BUILD_ID "unknown")
+endif()
+add_compile_definitions(APPARCH_BUILD_ID="${APPARCH_BUILD_ID}")
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
 if(MSVC)
   # Chinese report strings are UTF-8 source literals; /utf-8 keeps MSVC from
-  # interpreting them in the active code page.
-  add_compile_options(/W4 /WX /permissive- /EHsc /utf-8)
+  # interpreting them in the active code page. /Zi + /DEBUG keep PDBs so a
+  # stripped release binary can still be symbolicated offline.
+  add_compile_options(/W4 /WX /permissive- /EHsc /utf-8 /Zi)
+  add_link_options(/DEBUG /INCREMENTAL:NO)
 else()
   add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+  # Frame pointers make optimized stack walks reliable; the prefix map keeps
+  # source paths stable across machines.
+  add_compile_options(-fno-omit-frame-pointer)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options("-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=.")
+  endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_link_options(-Wl,--build-id=sha1)
+  endif()
 endif()
 
 option(APPARCH_ENABLE_SANITIZERS "Enable ASan and UBSan for non-MSVC builds" OFF)
@@ -49,15 +77,30 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # The fixture crashes on purpose; the test analyzes the dump it produces.
   add_executable(apparch_crash_fixture tests/crash_fixture.cpp)
   target_link_libraries(apparch_crash_fixture PRIVATE apparch_platform apparch_foundation)
-  if(MSVC)
-    target_compile_options(apparch_crash_fixture PRIVATE /Zi)
-    target_link_options(apparch_crash_fixture PRIVATE /DEBUG)
-  else()
-    target_compile_options(apparch_crash_fixture PRIVATE -g)
-  endif()
 
   add_executable(apparch_crash_tests tests/test_crash.cpp)
   target_link_libraries(apparch_crash_tests PRIVATE apparch_platform apparch_foundation)
   add_dependencies(apparch_crash_tests apparch_crash_fixture)
   add_test(NAME apparch_crash_tests COMMAND apparch_crash_tests)
 endif()
+
+# Symbol archive for crash analysis. CI uploads this directory next to the
+# binaries; local developers can run `cmake --build <dir> --target
+# apparch_symbols` to reproduce the same manifest.
+add_custom_target(apparch_symbols
+  COMMAND "${CMAKE_COMMAND}"
+          "-DAPPARCH_BUILD_DIR=${CMAKE_BINARY_DIR}"
+          "-DAPPARCH_BUILD_ID=${APPARCH_BUILD_ID}"
+          -P "${CMAKE_SOURCE_DIR}/scripts/collect-symbols.cmake"
+  WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+  COMMENT "Collecting debug symbols and writing symbols/manifest.json"
+  VERBATIM)
+
+set(APPARCH_SYMBOL_DEPENDENCIES apparch_cli apparch_crash_report apparch_tests)
+if(TARGET apparch_crash_fixture)
+  list(APPEND APPARCH_SYMBOL_DEPENDENCIES apparch_crash_fixture)
+endif()
+if(TARGET apparch_crash_tests)
+  list(APPEND APPARCH_SYMBOL_DEPENDENCIES apparch_crash_tests)
+endif()
+add_dependencies(apparch_symbols ${APPARCH_SYMBOL_DEPENDENCIES})

@@ -5,7 +5,8 @@ param(
   [switch]$Open
 )
 
-# Pulls the crash reports CI produced and prints where they landed.
+# Pulls the crash reports and symbol archives CI produced, then prints where
+# they landed.
 #
 # The CI matrix compiles on compilers this machine cannot run (MSVC, Linux,
 # macOS, Android, Crashpad) and uploads the dump + HTML report from a real

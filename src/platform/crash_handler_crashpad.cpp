@@ -83,11 +83,7 @@ bool install_crash_handler(const CrashOptions& options,
     return false;
   }
 
-  current.dump_dir = options.dump_dir;
-  current.app_name = options.app_name.empty() ? "apparch" : options.app_name;
-  current.app_version = options.app_version;
-  current.max_dumps = options.max_dumps;
-  current.full_memory = options.full_memory;
+  detail::apply_options(options);
   current.installed = true;
   g_client = std::move(client);
 

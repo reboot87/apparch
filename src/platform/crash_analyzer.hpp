@@ -53,6 +53,8 @@ struct CrashReport {
   std::string process;
   std::string app_name;
   std::string app_version;
+  std::string process_role;
+  std::string build_id;
   std::string reason;
 
   // Named `code` on purpose: <excpt.h>, pulled in by <windows.h>, defines

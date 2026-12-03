@@ -15,7 +15,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CC_COMPILER="${CC:-gcc}"
 CXX_COMPILER="${CXX:-g++}"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build/linux-native}"
-BUILD_TYPE="${BUILD_TYPE:-Release}"
+BUILD_TYPE="${BUILD_TYPE:-RelWithDebInfo}"
 SANITIZERS="${SANITIZERS:-OFF}"
 
 for tool in cmake ninja "$CC_COMPILER" "$CXX_COMPILER"; do

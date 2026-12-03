@@ -9,6 +9,10 @@
 #include <utility>
 #include <vector>
 
+namespace apparch::platform {
+struct CrashOptions;
+}
+
 // Shared between the crash backend (crash_handler_*.cpp) and the dump
 // bookkeeping helpers (crash_files.cpp). Not part of the public API: nothing
 // here leaks a platform type.
@@ -18,6 +22,8 @@ struct CrashState {
   std::filesystem::path dump_dir;
   std::string app_name = "apparch";
   std::string app_version;
+  std::string process_role;
+  std::string build_id;
   std::size_t max_dumps = 20;
   bool full_memory = false;
   bool installed = false;
@@ -30,6 +36,10 @@ struct CrashState {
 };
 
 CrashState& state();
+
+// Copies the public install options into shared state and fills role/build_id
+// from environment variables when the caller did not provide them.
+void apply_options(const CrashOptions& options);
 
 struct AnnotationStore {
   std::mutex mutex;

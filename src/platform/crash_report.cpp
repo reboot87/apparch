@@ -158,6 +158,8 @@ std::string render_text_report(const CrashReport& report) {
                      ? report.app_name
                      : report.app_name + " " + report.app_version);
   }
+  line("进程角色", report.process_role);
+  line("构建 ID", report.build_id);
   line("原因", reason_label(report.reason));
   line("异常", exception_label(report) + " (" + hex(report.code) + ")");
   line("故障地址", hex_padded(report.exception_address));
@@ -382,6 +384,8 @@ footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 3
   field("应用", report.app_version.empty() ? report.app_name
                                           : report.app_name + " " +
                                                 report.app_version);
+  field("进程角色", report.process_role);
+  field("构建 ID", report.build_id);
   field("原因", reason_label(report.reason));
   field("转储文件", report.dump_path);
   field("生成时间", report.generated_at);
@@ -483,6 +487,8 @@ std::string render_json_report(const CrashReport& report) {
   root.set("process", foundation::JsonValue(report.process));
   root.set("app_name", foundation::JsonValue(report.app_name));
   root.set("app_version", foundation::JsonValue(report.app_version));
+  root.set("process_role", foundation::JsonValue(report.process_role));
+  root.set("build_id", foundation::JsonValue(report.build_id));
   root.set("reason", foundation::JsonValue(report.reason));
 
   foundation::JsonValue exception = foundation::JsonValue::object();

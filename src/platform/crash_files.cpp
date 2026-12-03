@@ -2,6 +2,7 @@
 
 #include "detail/crash_state.hpp"
 
+#include "foundation/env.hpp"
 #include "foundation/json.hpp"
 #include "foundation/time.hpp"
 
@@ -13,6 +14,14 @@
 
 namespace apparch::platform::detail {
 namespace {
+
+std::string compiled_build_id() {
+#ifdef APPARCH_BUILD_ID
+  return APPARCH_BUILD_ID;
+#else
+  return {};
+#endif
+}
 
 std::string sanitize(std::string_view input, std::size_t max_length) {
   std::string out;
@@ -67,6 +76,28 @@ AnnotationStore& annotations() {
   return instance;
 }
 
+void apply_options(const CrashOptions& options) {
+  CrashState& current = state();
+  current.dump_dir = options.dump_dir;
+  current.app_name = options.app_name.empty() ? "apparch" : options.app_name;
+  current.app_version = options.app_version;
+  current.process_role = options.process_role.empty()
+                             ? foundation::get_env("APPARCH_PROCESS_ROLE")
+                             : options.process_role;
+  std::string build_id = options.build_id;
+  if (build_id.empty()) {
+    build_id = foundation::get_env("APPARCH_BUILD_ID");
+  }
+  if (build_id.empty()) {
+    build_id = compiled_build_id();
+  }
+  current.build_id = build_id;
+  current.max_dumps = options.max_dumps;
+  current.full_memory = options.full_memory;
+  current.synthetic_code = 0;
+  current.synthetic_address = 0;
+}
+
 std::string make_dump_name(std::string_view app_name, unsigned long pid,
                            std::string_view reason) {
   std::string name = "crash_";
@@ -105,6 +136,8 @@ bool write_sidecar(const std::filesystem::path& dump_path,
            foundation::JsonValue(foundation::iso8601(foundation::unix_millis())));
   root.set("backend",
            foundation::JsonValue(std::string(crash_backend_name())));
+  root.set("process_role", foundation::JsonValue(current.process_role));
+  root.set("build_id", foundation::JsonValue(current.build_id));
   if (current.synthetic_code != 0) {
     root.set("synthetic_code",
              foundation::JsonValue(static_cast<std::int64_t>(current.synthetic_code)));

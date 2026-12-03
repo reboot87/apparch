@@ -102,6 +102,8 @@ void merge_sidecar(const std::filesystem::path& dump_path, CrashReport& report) 
   const foundation::JsonValue& root = parsed.value();
   report.app_name = root["app_name"].as_string();
   report.app_version = root["app_version"].as_string();
+  report.process_role = root["process_role"].as_string();
+  report.build_id = root["build_id"].as_string();
   report.reason = root["reason"].as_string();
   const foundation::JsonValue& extra = root["annotations"];
   if (extra.is_object()) {

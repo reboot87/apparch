@@ -146,6 +146,10 @@ void write_sidecar_signal_safe(const char* dump_path, std::uint32_t code,
                          ? "apparch" : detail::state().app_name.c_str());
   append_text(json, sizeof(json), used, ",\n  \"app_version\": ");
   append_json_string(json, sizeof(json), used, detail::state().app_version.c_str());
+  append_text(json, sizeof(json), used, ",\n  \"process_role\": ");
+  append_json_string(json, sizeof(json), used, detail::state().process_role.c_str());
+  append_text(json, sizeof(json), used, ",\n  \"build_id\": ");
+  append_json_string(json, sizeof(json), used, detail::state().build_id.c_str());
   append_text(json, sizeof(json), used, ",\n  \"reason\": ");
   append_json_string(json, sizeof(json), used, reason);
   append_text(json, sizeof(json), used, ",\n  \"dump\": ");
@@ -425,13 +429,7 @@ bool install_crash_handler(const CrashOptions& options,
   }
   std::error_code error;
   std::filesystem::create_directories(options.dump_dir, error);
-  current.dump_dir = options.dump_dir;
-  current.app_name = options.app_name.empty() ? "apparch" : options.app_name;
-  current.app_version = options.app_version;
-  current.max_dumps = options.max_dumps;
-  current.full_memory = options.full_memory;
-  current.synthetic_code = 0;
-  current.synthetic_address = 0;
+  detail::apply_options(options);
   collect_modules();
 
   struct sigaction action = {};
