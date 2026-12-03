@@ -72,7 +72,7 @@ class DumpBuffer {
   bool ok() const { return ok_; }
 
   void skip(std::size_t count) {
-    if (position_ + count > capacity_) {
+    if (position_ > capacity_ || count > capacity_ - position_) {
       ok_ = false;
       return;
     }
@@ -98,7 +98,7 @@ class DumpBuffer {
   void bytes(const void* source, std::size_t count) { raw(source, count); }
 
   void zeros(std::size_t count) {
-    if (position_ + count > capacity_) {
+    if (position_ > capacity_ || count > capacity_ - position_) {
       ok_ = false;
       return;
     }
@@ -107,7 +107,7 @@ class DumpBuffer {
   }
 
   void u32_at(std::size_t position, std::uint32_t value) {
-    if (position + sizeof(value) > capacity_) {
+    if (position > capacity_ || sizeof(value) > capacity_ - position) {
       ok_ = false;
       return;
     }
@@ -115,7 +115,7 @@ class DumpBuffer {
   }
 
   void u64_at(std::size_t position, std::uint64_t value) {
-    if (position + sizeof(value) > capacity_) {
+    if (position > capacity_ || sizeof(value) > capacity_ - position) {
       ok_ = false;
       return;
     }

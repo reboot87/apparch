@@ -173,7 +173,9 @@ void write_sidecar_signal_safe(const char* dump_path, std::uint32_t code,
 
   const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd >= 0) {
-    (void)write(fd, json, used);
+    if (write(fd, json, used) < 0) {
+      // Best effort: the dump itself is already on disk.
+    }
     close(fd);
   }
 }
@@ -285,8 +287,17 @@ bool write_minidump(std::uint32_t code, std::uint64_t address,
   out.u32_at(base_rva_slot, static_cast<std::uint32_t>(stack_rva));
   out.zeros(kStackBytesMax);
   if (stack_pointer != 0) {
-    std::memcpy(g_buffer + stack_rva,
-                reinterpret_cast<const void*>(stack_pointer), kStackBytesMax);
+    // Read through /proc/self/mem instead of memcpy: a failed read returns a
+    // short count rather than faulting inside the signal handler, and ASan's
+    // instrumented memcpy does not mistake the stack for an out-of-bounds write.
+    const int memory_fd = open("/proc/self/mem", O_RDONLY);
+    if (memory_fd >= 0) {
+      if (pread(memory_fd, g_buffer + stack_rva, kStackBytesMax,
+                static_cast<off_t>(stack_pointer)) < 0) {
+        // Leave the zero-filled region as is.
+      }
+      close(memory_fd);
+    }
   }
   const std::size_t memory_size = out.position() - memory_rva;
 
@@ -336,7 +347,12 @@ bool write_minidump(std::uint32_t code, std::uint64_t address,
     append_number(path, sizeof(path), used, static_cast<unsigned long long>(std::time(nullptr)));
   }
   append_text(path, sizeof(path), used, ".dmp");
-  std::strncpy(g_last_dump, path, sizeof(g_last_dump) - 1);
+  std::size_t copy_index = 0;
+  while (path[copy_index] != '\0' && copy_index + 1 < sizeof(g_last_dump)) {
+    g_last_dump[copy_index] = path[copy_index];
+    ++copy_index;
+  }
+  g_last_dump[copy_index] = '\0';
 
   const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) {
