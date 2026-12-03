@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
-#include <vector>
+#include <string_view>
 
 namespace apparch::platform::detail {
 
@@ -97,6 +97,10 @@ class DumpBuffer {
     position_ = position;
   }
 
+  void u16(std::uint16_t value) {
+    raw(&value, sizeof(value));
+  }
+
   void u32(std::uint32_t value) {
     raw(&value, sizeof(value));
   }
@@ -106,6 +110,15 @@ class DumpBuffer {
   }
 
   void bytes(const void* source, std::size_t count) { raw(source, count); }
+
+  // MINIDUMP_STRING without allocation. The existing analyzer only reads
+  // ASCII-compatible paths, so each source byte becomes one UTF-16 code unit.
+  void string_u16(std::string_view utf8) {
+    u32(static_cast<std::uint32_t>(utf8.size() * 2U));
+    for (unsigned char ch : utf8) {
+      u16(static_cast<std::uint16_t>(ch));
+    }
+  }
 
   void zeros(std::size_t count) {
     if (position_ > capacity_ || count > capacity_ - position_) {
@@ -158,21 +171,6 @@ class DumpBuffer {
   std::size_t position_ = 0;
   bool ok_ = true;
 };
-
-// MINIDUMP_STRING: u32 byte length (without terminator) + UTF-16 code units.
-inline std::vector<std::uint8_t> dump_string(const std::string& utf8) {
-  std::vector<std::uint8_t> out;
-  const std::uint32_t byte_length =
-      static_cast<std::uint32_t>(utf8.size()) * 2;
-  const std::uint8_t* p = reinterpret_cast<const std::uint8_t*>(&byte_length);
-  out.insert(out.end(), p, p + 4);
-  for (unsigned char ch : utf8) {
-    const std::uint16_t code = ch;
-    const std::uint8_t* q = reinterpret_cast<const std::uint8_t*>(&code);
-    out.insert(out.end(), q, q + 2);
-  }
-  return out;
-}
 
 inline std::string dump_string_to_utf8(const std::uint8_t* data,
                                        std::uint32_t byte_length) {

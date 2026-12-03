@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -41,12 +42,27 @@ CrashState& state();
 // from environment variables when the caller did not provide them.
 void apply_options(const CrashOptions& options);
 
+constexpr std::size_t kAnnotationSnapshotSize = 2048U;
+
 struct AnnotationStore {
   std::mutex mutex;
   std::vector<std::pair<std::string, std::string>> items;
+
+  // Seqlock-protected JSON object body. Signal handlers read the snapshot
+  // without taking the mutex and retry/tolerate a torn update.
+  std::atomic<unsigned> snapshot_version{0U};
+  char snapshot[kAnnotationSnapshotSize] = {};
 };
 
 AnnotationStore& annotations();
+
+// Must be called with annotations().mutex held after items change.
+void rebuild_annotation_snapshot_locked();
+
+// Signal-safe reader. Returns false when writers kept changing the snapshot;
+// callers may skip annotations in that case.
+bool read_annotation_snapshot(char* output, std::size_t capacity,
+                              std::size_t& used) noexcept;
 
 // "crash_<app>_<yyyymmddThhmmss>_<pid>[_reason].dmp", made filename safe.
 std::string make_dump_name(std::string_view app_name, unsigned long pid,

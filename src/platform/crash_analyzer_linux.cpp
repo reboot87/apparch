@@ -3,6 +3,7 @@
 #include "detail/crash_state.hpp"
 #include "detail/minidump_format.hpp"
 
+#include "foundation/bytes.hpp"
 #include "foundation/format.hpp"
 #include "foundation/json.hpp"
 #include "foundation/time.hpp"
@@ -28,39 +29,23 @@ namespace {
 
 using namespace detail;
 
-std::uint32_t read_u32(const std::vector<std::uint8_t>& bytes, std::size_t at) {
-  std::uint32_t value = 0;
-  if (at + 4 <= bytes.size()) {
-    std::memcpy(&value, bytes.data() + at, 4);
-  }
-  return value;
-}
-
-std::uint64_t read_u64(const std::vector<std::uint8_t>& bytes, std::size_t at) {
-  std::uint64_t value = 0;
-  if (at + 8 <= bytes.size()) {
-    std::memcpy(&value, bytes.data() + at, 8);
-  }
-  return value;
-}
-
 struct Stream {
   std::uint32_t type = 0;
   std::size_t rva = 0;
   std::size_t size = 0;
 };
 
-std::vector<Stream> read_directory(const std::vector<std::uint8_t>& bytes) {
+std::vector<Stream> read_directory(const foundation::BinaryReader& reader) {
   std::vector<Stream> streams;
-  const std::uint32_t count = read_u32(bytes, 8);
-  const std::uint32_t directory = read_u32(bytes, 12);
+  const std::uint32_t count = reader.u32_le_at(8);
+  const std::uint32_t directory = reader.u32_le_at(12);
   for (std::uint32_t index = 0; index < count; ++index) {
     const std::size_t at = directory + index * 12;
-    if (at + 12 > bytes.size()) {
+    if (at + 12 > reader.size()) {
       break;
     }
-    streams.push_back({read_u32(bytes, at), read_u32(bytes, at + 8),
-                       read_u32(bytes, at + 4)});
+    streams.push_back({reader.u32_le_at(at), reader.u32_le_at(at + 8),
+                       reader.u32_le_at(at + 4)});
   }
   return streams;
 }
@@ -238,7 +223,8 @@ foundation::Result<CrashReport> analyze_minidump(
   std::vector<std::uint8_t> bytes;
   bytes.assign(std::istreambuf_iterator<char>(input),
                std::istreambuf_iterator<char>());
-  if (bytes.size() < 32 || read_u32(bytes, 0) != kDumpSignature) {
+  const foundation::BinaryReader reader(bytes.data(), bytes.size());
+  if (bytes.size() < 32 || reader.u32_le_at(0) != kDumpSignature) {
     return foundation::Error{"不是有效的 minidump: 签名错误"};
   }
 
@@ -247,29 +233,29 @@ foundation::Result<CrashReport> analyze_minidump(
   report.dump_time = file_time(dump_path);
   report.generated_at = foundation::iso8601(foundation::unix_millis());
   report.os = "Linux";
-  const std::vector<Stream> streams = read_directory(bytes);
+  const std::vector<Stream> streams = read_directory(reader);
 
   if (const Stream* system = find_stream(streams, kStreamSystemInfo)) {
-    const std::uint32_t arch = read_u32(bytes, system->rva);
+    const std::uint32_t arch = reader.u32_le_at(system->rva);
     report.os += arch == kProcessorArchitectureArm64 ? " arm64" : " x86_64";
   }
 
   if (const Stream* modules = find_stream(streams, kStreamModuleList)) {
-    const std::uint32_t count = read_u32(bytes, modules->rva);
+    const std::uint32_t count = reader.u32_le_at(modules->rva);
     for (std::uint32_t index = 0; index < count; ++index) {
       const std::size_t at = modules->rva + 4 + index * 108;
       if (at + 108 > bytes.size()) {
         break;
       }
-      const std::uint32_t name_rva = read_u32(bytes, at + 20);
+      const std::uint32_t name_rva = reader.u32_le_at(at + 20);
       std::string path;
       if (name_rva + 4 <= bytes.size()) {
-        const std::uint32_t length = read_u32(bytes, name_rva);
+        const std::uint32_t length = reader.u32_le_at(name_rva);
         path = dump_string_to_utf8(bytes.data() + name_rva + 4, length);
       }
       CrashModule module;
-      module.base = read_u64(bytes, at);
-      module.size = read_u32(bytes, at + 8);
+      module.base = reader.u64_le_at(at);
+      module.size = reader.u32_le_at(at + 8);
       module.path = path;
       const std::size_t slash = path.rfind('/');
       module.name = slash == std::string::npos ? path : path.substr(slash + 1);
@@ -287,12 +273,12 @@ foundation::Result<CrashReport> analyze_minidump(
   std::uint64_t stack_pointer = 0;
   std::vector<std::uint8_t> stack;
   if (const Stream* exception = find_stream(streams, kStreamException)) {
-    report.code = read_u32(bytes, exception->rva + 8);
+    report.code = reader.u32_le_at(exception->rva + 8);
     report.exception_name = exception_name(report.code);
-    report.exception_address = read_u64(bytes, exception->rva + 24);
+    report.exception_address = reader.u64_le_at(exception->rva + 24);
     if (report.code != kSoftDumpCode) {
-      report.access_address = read_u64(bytes, exception->rva + 40);
-      const std::uint64_t operation = read_u64(bytes, exception->rva + 48);
+      report.access_address = reader.u64_le_at(exception->rva + 40);
+      const std::uint64_t operation = reader.u64_le_at(exception->rva + 48);
       report.access_kind = operation == 0 ? "read" : "write";
     }
     for (const CrashModule& module : report.modules) {
@@ -304,18 +290,18 @@ foundation::Result<CrashReport> analyze_minidump(
       }
     }
     if (exception->rva + 160 <= bytes.size()) {
-      const std::size_t context_rva = read_u32(bytes, exception->rva + 160);
-      instruction = read_u64(bytes, context_rva + kCtxRip);
-      stack_pointer = read_u64(bytes, context_rva + kCtxRsp);
+      const std::size_t context_rva = reader.u32_le_at(exception->rva + 160);
+      instruction = reader.u64_le_at(context_rva + kCtxRip);
+      stack_pointer = reader.u64_le_at(context_rva + kCtxRsp);
     }
   }
 
   if (const Stream* memory = find_stream(streams, kStreamMemory64List)) {
-    const std::uint64_t count = read_u64(bytes, memory->rva);
-    const std::uint64_t base_rva = read_u64(bytes, memory->rva + 8);
+    const std::uint64_t count = reader.u64_le_at(memory->rva);
+    const std::uint64_t base_rva = reader.u64_le_at(memory->rva + 8);
     if (count > 0 && base_rva + 16 <= bytes.size()) {
-      stack_pointer = read_u64(bytes, memory->rva + 16);
-      const std::uint64_t size = read_u64(bytes, memory->rva + 24);
+      stack_pointer = reader.u64_le_at(memory->rva + 16);
+      const std::uint64_t size = reader.u64_le_at(memory->rva + 24);
       if (base_rva + size <= bytes.size()) {
         stack.assign(bytes.begin() + base_rva,
                      bytes.begin() + base_rva + size);

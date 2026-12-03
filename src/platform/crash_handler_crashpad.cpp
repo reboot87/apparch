@@ -3,6 +3,7 @@
 #include "detail/crash_state.hpp"
 
 #include "foundation/log_format.hpp"
+#include "foundation/path.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -60,8 +61,13 @@ bool install_crash_handler(const CrashOptions& options,
     return false;
   }
 
-  std::error_code error;
-  std::filesystem::create_directories(options.dump_dir, error);
+  if (!foundation::ensure_dir(options.dump_dir)) {
+    if (logger) {
+      logger->error("cannot create crash dump directory: {}",
+                    options.dump_dir.string());
+    }
+    return false;
+  }
 
   std::vector<std::string> arguments{"--no-rate-limit"};
   if (!options.upload_url.empty()) {

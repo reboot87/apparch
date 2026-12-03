@@ -39,8 +39,11 @@ int main() {
   crash.dump_dir = root / "crashes";
   crash.app_name = "apparch";
   crash.app_version = "0.2.0";
-  platform::install_crash_handler(crash, app_log);
-  platform::set_crash_annotation("data_dir", root.string());
+  if (!platform::install_crash_handler(crash, app_log)) {
+    app_log->warn("crash handler was not installed; continuing without dumps");
+  } else {
+    platform::set_crash_annotation("data_dir", root.string());
+  }
 #endif
 
   const auto config = foundation::Config::load(root / "apparch.ini");
@@ -66,7 +69,10 @@ int main() {
   }
 
   auto notes = workspace.list_notes();
-  app_log->info(APPARCH_HERE, "notes={}",
-                notes.ok() ? notes.value().size() : 0U);
+  if (!notes.ok()) {
+    app_log->error(notes.error().message);
+    return 1;
+  }
+  app_log->info(APPARCH_HERE, "notes={}", notes.value().size());
   return 0;
 }

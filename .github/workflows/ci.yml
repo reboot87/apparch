@@ -215,6 +215,36 @@ jobs:
       - name: Test
         run: ctest --test-dir build/no-crash --output-on-failure
 
+  # Compile every optional backend. This is the guard against public headers
+  # or consumers accidentally depending on fmt/spdlog/nlohmann headers.
+  alternate-backends:
+    name: alternate backends
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install backend packages
+        run: >
+          sudo apt-get update &&
+          sudo apt-get install -y
+          libfmt-dev libspdlog-dev nlohmann-json3-dev libsqlite3-dev
+
+      - name: Configure
+        run: >
+          cmake -S . -B build/alternate -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DAPPARCH_FORMAT_BACKEND=1
+          -DAPPARCH_LOG_BACKEND=1
+          -DAPPARCH_JSON_BACKEND=1
+          -DAPPARCH_WITH_SQLITE=ON
+
+      - name: Build
+        run: cmake --build build/alternate
+
+      - name: Test
+        run: ctest --test-dir build/alternate --output-on-failure
+
   macos:
     name: macos clang
     runs-on: macos-latest

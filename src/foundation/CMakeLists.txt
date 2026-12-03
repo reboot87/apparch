@@ -20,6 +20,7 @@ endif()
 
 add_library(apparch_foundation STATIC
   ${APPARCH_LOG_SOURCE}
+  format.cpp
   json_common.cpp
   ${APPARCH_JSON_SOURCE}
   string.cpp
@@ -35,7 +36,7 @@ target_include_directories(apparch_foundation PUBLIC "${CMAKE_SOURCE_DIR}/src")
 
 if(APPARCH_LOG_BACKEND STREQUAL "1")
   find_package(spdlog CONFIG REQUIRED)
-  target_link_libraries(apparch_foundation PUBLIC spdlog::spdlog)
+  target_link_libraries(apparch_foundation PRIVATE spdlog::spdlog)
 endif()
 
 set(APPARCH_FORMAT_BACKEND "0" CACHE STRING
@@ -44,14 +45,14 @@ set_property(CACHE APPARCH_FORMAT_BACKEND PROPERTY STRINGS "0" "1")
 
 if(APPARCH_FORMAT_BACKEND STREQUAL "1")
   find_package(fmt CONFIG REQUIRED)
-  target_link_libraries(apparch_foundation PUBLIC fmt::fmt)
+  target_link_libraries(apparch_foundation PRIVATE fmt::fmt)
 endif()
 
 if(APPARCH_JSON_BACKEND STREQUAL "1")
   find_package(nlohmann_json CONFIG REQUIRED)
-  target_link_libraries(apparch_foundation PUBLIC nlohmann_json::nlohmann_json)
+  target_link_libraries(apparch_foundation PRIVATE nlohmann_json::nlohmann_json)
 endif()
 
-target_compile_definitions(apparch_foundation PUBLIC
+target_compile_definitions(apparch_foundation PRIVATE
   APPARCH_FORMAT_BACKEND=${APPARCH_FORMAT_BACKEND}
   APPARCH_JSON_BACKEND=${APPARCH_JSON_BACKEND})

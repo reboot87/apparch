@@ -18,4 +18,18 @@ std::string pad_left(std::string_view input, std::size_t width,
 std::string pad_right(std::string_view input, std::size_t width,
                       char fill = ' ');
 
+bool contains(std::string_view input, std::string_view needle) noexcept;
+bool starts_with(std::string_view input, std::string_view prefix) noexcept;
+bool ends_with(std::string_view input, std::string_view suffix) noexcept;
+std::string join(const std::vector<std::string>& parts,
+                 std::string_view separator);
+std::string replace(std::string_view input, std::string_view from,
+                    std::string_view to);
+
+bool utf8_valid(std::string_view input) noexcept;
+std::size_t utf8_length(std::string_view input) noexcept;
+
+std::string url_encode(std::string_view input);
+std::string url_decode(std::string_view input);
+
 }  // namespace apparch::foundation

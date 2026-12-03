@@ -1,26 +1,28 @@
 #pragma once
 
+#include "foundation/format_arg.hpp"
+
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <utility>
 
-// Public formatting API. No third-party header is included here.
-// The backend is selected by APPARCH_FORMAT_BACKEND:
+// Public formatting API. The selected backend is compiled into
+// apparch_foundation, so this header and every consumer stay free of
+// third-party headers.
 //   0 = builtin (C++17, zero dependency)
 //   1 = fmt
-// Swap libraries by editing only detail/format_fmt.hpp.
-
-#if defined(APPARCH_FORMAT_BACKEND) && APPARCH_FORMAT_BACKEND == 1
-#include "foundation/detail/format_fmt.hpp"
-#else
-#include "foundation/detail/format_builtin.hpp"
-#endif
 
 namespace apparch::foundation {
 
+std::string format(std::string_view pattern,
+                   std::initializer_list<FormatArg> arguments);
+
 template <typename... Args>
 std::string format(std::string_view pattern, Args&&... args) {
-  return detail::format_impl(pattern, std::forward<Args>(args)...);
+  return format(pattern,
+                std::initializer_list<FormatArg>{
+                    FormatArg{std::forward<Args>(args)}...});
 }
 
 }  // namespace apparch::foundation

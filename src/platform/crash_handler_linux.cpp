@@ -5,11 +5,13 @@
 
 #include "foundation/format.hpp"
 #include "foundation/log_format.hpp"
+#include "foundation/path.hpp"
 
 #include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <ctime>
+#include <time.h>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -37,8 +39,16 @@ MappedModule g_modules[kModuleCountMax];
 std::size_t g_module_count = 0;
 struct sigaction g_previous[8] = {};
 int g_signals[8] = {SIGSEGV, SIGABRT, SIGFPE, SIGILL, SIGBUS, SIGSYS, SIGTRAP, 0};
-bool g_dump_written = false;
 char g_last_dump[512] = {};
+
+// clock_gettime is async-signal-safe; std::time is not on every POSIX target.
+std::uint64_t signal_safe_seconds() noexcept {
+  timespec now = {};
+  if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
+    return 0U;
+  }
+  return static_cast<std::uint64_t>(now.tv_sec);
+}
 
 // All helpers below are deliberately free of allocation and locks.
 void append_text(char* target, std::size_t capacity, std::size_t& used,
@@ -163,15 +173,12 @@ void write_sidecar_signal_safe(const char* dump_path, std::uint32_t code,
   append_number(json, sizeof(json), used,
                 static_cast<unsigned long long>(address));
   append_text(json, sizeof(json), used, ",\n  \"annotations\": {");
-  bool first_annotation = true;
-  for (const auto& item : detail::annotations().items) {
-    if (!first_annotation) {
-      append_text(json, sizeof(json), used, ",");
-    }
-    first_annotation = false;
-    append_json_string(json, sizeof(json), used, item.first.c_str());
-    append_text(json, sizeof(json), used, ":");
-    append_json_string(json, sizeof(json), used, item.second.c_str());
+  char annotations_json[detail::kAnnotationSnapshotSize];
+  std::size_t annotation_used = 0U;
+  if (detail::read_annotation_snapshot(annotations_json,
+                                       sizeof(annotations_json),
+                                       annotation_used)) {
+    append_text(json, sizeof(json), used, annotations_json);
   }
   append_text(json, sizeof(json), used, "}\n}");
 
@@ -229,10 +236,9 @@ bool write_minidump(std::uint32_t code, std::uint64_t address,
   // Append names in the same order and patch their RVAs.
   std::size_t cursor = module_rva + 4;
   for (std::size_t index = 0; index < g_module_count; ++index) {
-    const std::vector<std::uint8_t> name = dump_string(g_modules[index].path);
     const std::uint32_t name_rva = static_cast<std::uint32_t>(out.position());
     out.u32_at(cursor + 20, name_rva);
-    out.bytes(name.data(), name.size());
+    out.string_u16(g_modules[index].path);
     cursor += 108;
   }
   const std::size_t module_size = out.position() - module_rva;
@@ -330,7 +336,7 @@ bool write_minidump(std::uint32_t code, std::uint64_t address,
   out.u32_at(8, 5);
   out.u32_at(12, kDirectoryRva);
   out.u32_at(16, 0);
-  out.u32_at(20, static_cast<std::uint32_t>(std::time(nullptr)));
+  out.u32_at(20, static_cast<std::uint32_t>(signal_safe_seconds()));
   out.u64_at(24, 0);
 
   if (!out.ok()) {
@@ -348,7 +354,7 @@ bool write_minidump(std::uint32_t code, std::uint64_t address,
     append_text(path, sizeof(path), used, "_watchdog");
   } else {
     append_text(path, sizeof(path), used, "_");
-    append_number(path, sizeof(path), used, static_cast<unsigned long long>(std::time(nullptr)));
+    append_number(path, sizeof(path), used, static_cast<unsigned long long>(signal_safe_seconds()));
   }
   append_text(path, sizeof(path), used, ".dmp");
   std::size_t copy_index = 0;
@@ -369,7 +375,6 @@ bool write_minidump(std::uint32_t code, std::uint64_t address,
   }
 
   write_sidecar_signal_safe(path, code, address, reason);
-  g_dump_written = true;
   if (fatal) {
     g_state.store(2);
   }
@@ -427,8 +432,13 @@ bool install_crash_handler(const CrashOptions& options,
     }
     return false;
   }
-  std::error_code error;
-  std::filesystem::create_directories(options.dump_dir, error);
+  if (!foundation::ensure_dir(options.dump_dir)) {
+    if (logger) {
+      logger->error("cannot create crash dump directory: {}",
+                    options.dump_dir.string());
+    }
+    return false;
+  }
   detail::apply_options(options);
   collect_modules();
 

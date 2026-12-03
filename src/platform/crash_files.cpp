@@ -76,6 +76,66 @@ AnnotationStore& annotations() {
   return instance;
 }
 
+void rebuild_annotation_snapshot_locked() {
+  AnnotationStore& store = annotations();
+  std::string body;
+  for (const auto& item : store.items) {
+    if (!body.empty()) {
+      body.push_back(',');
+    }
+    body += foundation::JsonValue(item.first).dump();
+    body.push_back(':');
+    body += foundation::JsonValue(item.second).dump();
+  }
+  if (body.size() >= kAnnotationSnapshotSize) {
+    body.resize(kAnnotationSnapshotSize - 1U);
+  }
+
+  unsigned version = store.snapshot_version.load(std::memory_order_relaxed);
+  store.snapshot_version.store(version + 1U, std::memory_order_release);
+  for (std::size_t index = 0; index < body.size(); ++index) {
+    store.snapshot[index] = body[index];
+  }
+  store.snapshot[body.size()] = '\0';
+  store.snapshot_version.store(version + 2U, std::memory_order_release);
+}
+
+bool read_annotation_snapshot(char* output, std::size_t capacity,
+                              std::size_t& used) noexcept {
+  used = 0U;
+  if (output == nullptr || capacity == 0U) {
+    return false;
+  }
+  output[0] = '\0';
+
+  AnnotationStore& store = annotations();
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    const unsigned before = store.snapshot_version.load(std::memory_order_acquire);
+    if ((before & 1U) != 0U) {
+      continue;
+    }
+
+    std::size_t count = 0U;
+    while (count + 1U < capacity) {
+      const char ch = store.snapshot[count];
+      if (ch == '\0') {
+        break;
+      }
+      output[count] = ch;
+      ++count;
+    }
+    output[count] = '\0';
+
+    const unsigned after = store.snapshot_version.load(std::memory_order_acquire);
+    if (before == after) {
+      used = count;
+      return true;
+    }
+  }
+  output[0] = '\0';
+  return false;
+}
+
 void apply_options(const CrashOptions& options) {
   CrashState& current = state();
   current.dump_dir = options.dump_dir;
@@ -215,15 +275,18 @@ void set_crash_annotation(std::string_view key, std::string_view value) {
   for (auto& item : items) {
     if (item.first == key) {
       item.second = std::string(value);
+      detail::rebuild_annotation_snapshot_locked();
       return;
     }
   }
   items.emplace_back(std::string(key), std::string(value));
+  detail::rebuild_annotation_snapshot_locked();
 }
 
 void clear_crash_annotations() {
   std::lock_guard<std::mutex> lock(detail::annotations().mutex);
   detail::annotations().items.clear();
+  detail::rebuild_annotation_snapshot_locked();
 }
 
 std::vector<std::filesystem::path> list_crash_dumps(

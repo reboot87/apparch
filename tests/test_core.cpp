@@ -1,5 +1,6 @@
 #include "application/kv_note_repository.hpp"
 #include "application/workspace.hpp"
+#include "foundation/bytes.hpp"
 #include "foundation/config.hpp"
 #include "foundation/event.hpp"
 #include "foundation/file.hpp"
@@ -27,6 +28,46 @@ APPARCH_TEST_CASE("string helpers") {
   APPARCH_CHECK_EQ(foundation::trim("  hi \n"), std::string("hi"));
   APPARCH_CHECK_EQ(foundation::to_lower("AbC"), std::string("abc"));
   APPARCH_CHECK_EQ(foundation::split("a,b,c", ',').size(), 3U);
+}
+
+APPARCH_TEST_CASE("binary reader") {
+  const std::vector<std::uint8_t> bytes = {0x78U, 0x56U, 0x34U, 0x12U,
+                                           0xEFU, 0xBEU, 0xADU, 0xDEU};
+  foundation::BinaryReader reader(bytes.data(), bytes.size());
+  APPARCH_CHECK_EQ(reader.u32_le_at(0U), 0x12345678U);
+  APPARCH_CHECK_EQ(reader.u64_le_at(0U), 0xDEADBEEF12345678ULL);
+
+  std::uint32_t value = 0U;
+  APPARCH_CHECK(reader.seek(0U) && reader.read_u32_le(value));
+  APPARCH_CHECK_EQ(value, 0x12345678U);
+  APPARCH_CHECK(reader.seek(bytes.size()) && !reader.read_u32_le(value));
+}
+
+APPARCH_TEST_CASE("extended string helpers") {
+  APPARCH_CHECK(foundation::contains("hello", "ell"));
+  APPARCH_CHECK(foundation::starts_with("hello", "he"));
+  APPARCH_CHECK(foundation::ends_with("hello", "lo"));
+  APPARCH_CHECK_EQ(
+      foundation::join(std::vector<std::string>{"a", "b", "c"}, ","),
+      std::string("a,b,c"));
+  APPARCH_CHECK_EQ(foundation::replace("a-b-c", "-", "_"),
+                   std::string("a_b_c"));
+  APPARCH_CHECK(foundation::utf8_valid("中文abc"));
+  APPARCH_CHECK_EQ(foundation::utf8_length("中文abc"), 5U);
+  APPARCH_CHECK(!foundation::utf8_valid("\xff"));
+  APPARCH_CHECK_EQ(foundation::url_encode("a b&c"),
+                   std::string("a%20b%26c"));
+  APPARCH_CHECK_EQ(foundation::url_decode("a+b%20c"),
+                   std::string("a b c"));
+}
+
+APPARCH_TEST_CASE("config load reports missing file") {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("apparch-missing-" + foundation::new_uuid() + ".ini");
+  const auto config = foundation::Config::load(path);
+  APPARCH_CHECK(!config.ok());
+  APPARCH_CHECK(config.error().message.find("cannot open config file") !=
+                std::string::npos);
 }
 
 APPARCH_TEST_CASE("hex and padding helpers") {

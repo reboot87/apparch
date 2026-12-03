@@ -3,6 +3,7 @@
 #include "detail/crash_state.hpp"
 
 #include "foundation/log_format.hpp"
+#include "foundation/path.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -58,7 +59,9 @@ std::filesystem::path unique_dump_path(std::string_view reason) {
     return {};
   }
   std::error_code error;
-  std::filesystem::create_directories(current.dump_dir, error);
+  if (!foundation::ensure_dir(current.dump_dir)) {
+    return {};
+  }
 
   const std::string stem =
       detail::make_dump_name(current.app_name, GetCurrentProcessId(), reason);
@@ -183,9 +186,7 @@ bool install_crash_handler(const CrashOptions& options,
     return false;
   }
 
-  std::error_code error;
-  std::filesystem::create_directories(options.dump_dir, error);
-  if (!std::filesystem::is_directory(options.dump_dir, error)) {
+  if (!foundation::ensure_dir(options.dump_dir)) {
     if (logger) {
       logger->error("cannot create crash dump directory: {}",
                     options.dump_dir.string());
