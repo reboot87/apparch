@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Build and test the portable part of apparch on Linux.
 #
-# This is the same command sequence .github/workflows/ci.yml runs on
-# ubuntu-latest. The Linux build uses crash_handler_null.cpp and
-# crash_analyzer_null.cpp: capture and minidump parsing are Windows-only, so
-# only apparch_unit_tests is registered (ctest reports 1 test).
+# This mirrors .github/workflows/ci.yml on ubuntu-latest. Linux builds use the
+# signal-based crash backend and the compact minidump analyzer, so ctest runs
+# both the unit tests and the crash tests (2 tests total).
 #
 # Usage:
 #   ./scripts/build-linux.sh
@@ -27,6 +26,9 @@ for tool in cmake ninja "$CC_COMPILER" "$CXX_COMPILER"; do
 done
 
 JOBS="$(nproc 2>/dev/null || echo 2)"
+# WSL can see every logical CPU on the host; too many ninja jobs exhausts
+# memory on smaller VMs.
+if [ "$JOBS" -gt 8 ]; then JOBS=8; fi
 
 echo "=== configure ($CC_COMPILER / $CXX_COMPILER, sanitizers=$SANITIZERS) ==="
 cmake -S "$ROOT" -B "$BUILD_DIR" -G Ninja \
@@ -39,6 +41,7 @@ echo "=== build ==="
 cmake --build "$BUILD_DIR" --parallel "$JOBS"
 
 echo "=== test ==="
-ctest --test-dir "$BUILD_DIR" --output-on-failure
+# ctest --test-dir needs CMake 3.20; WSL Ubuntu 20.04 ships CMake 3.16.
+cmake -E chdir "$BUILD_DIR" ctest --output-on-failure
 
-echo "Linux build and tests passed. Crash capture/analysis is Windows-only."
+echo "Linux build and crash tests passed."

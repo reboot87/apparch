@@ -35,6 +35,16 @@ constexpr std::size_t kContextSize = 128;       // 16 x u64
 constexpr std::size_t kStackBytesMax = 2 * 1024;
 constexpr std::size_t kDumpBufferSize = 2 * 1024 * 1024;
 
+// GCC 12+ can report a false -Wstringop-overflow when this fixed-size writer
+// is inlined into the signal handler and the compiler loses track of the
+// bounds check. Keeping the writer out of line also keeps the signal handler
+// small; clang and MSVC do not need this hint.
+#if defined(__GNUC__) && !defined(__clang__)
+#define APPARCH_MINIDUMP_NOINLINE __attribute__((noinline, noclone))
+#else
+#define APPARCH_MINIDUMP_NOINLINE
+#endif
+
 // Compact register record. Offsets are part of the on-disk format.
 enum ContextOffset : std::size_t {
   kCtxRip = 0,
@@ -129,13 +139,13 @@ class DumpBuffer {
   }
 
  private:
-  void raw(const void* source, std::size_t count) {
-    if (position_ + count > capacity_) {
+  void raw(const void* source, std::size_t count) APPARCH_MINIDUMP_NOINLINE {
+    if (position_ > capacity_ || count > capacity_ - position_) {
       ok_ = false;
       return;
     }
-    // Byte loop instead of memcpy: gcc 11's -Wstringop-overflow cannot prove
-    // the bounds of a variable-size memcpy here and reports a false positive.
+    // Byte loop instead of memcpy: some GCC versions report a false
+    // -Wstringop-overflow for this variable-size write when it is inlined.
     const std::uint8_t* input = static_cast<const std::uint8_t*>(source);
     for (std::size_t index = 0; index < count; ++index) {
       data_[position_ + index] = input[index];
@@ -176,3 +186,5 @@ inline std::string dump_string_to_utf8(const std::uint8_t* data,
 }
 
 }  // namespace apparch::platform::detail
+
+#undef APPARCH_MINIDUMP_NOINLINE
