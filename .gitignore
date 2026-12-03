@@ -1,6 +1,7 @@
 build/
 out/
 artifacts/
+Testing/
 .vcpkg/
 .vs/
 .idea/
