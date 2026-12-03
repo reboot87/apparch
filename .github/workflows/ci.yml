@@ -217,6 +217,7 @@ jobs:
 
   # Compile every optional backend. This is the guard against public headers
   # or consumers accidentally depending on fmt/spdlog/nlohmann headers.
+  # Use Conan to ensure proper CMake config files are available.
   alternate-backends:
     name: alternate backends
     runs-on: ubuntu-latest
@@ -224,20 +225,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install backend packages
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Conan
+        run: pip install "conan>=2.4,<3"
+
+      - name: Detect Conan profile
+        run: conan profile detect --force
+
+      - name: Install dependencies with alternate backends
         run: >
-          sudo apt-get update &&
-          sudo apt-get install -y
-          libfmt-dev libspdlog-dev nlohmann-json3-dev libsqlite3-dev
+          conan install . -of build/alternate
+          -s build_type=RelWithDebInfo
+          -o fmt/*:shared=False
+          -o spdlog/*:shared=False
+          -o nlohmann_json/*:shared=False
+          --build=missing
 
       - name: Configure
-        run: >
-          cmake -S . -B build/alternate -G Ninja
-          -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DAPPARCH_FORMAT_BACKEND=1
-          -DAPPARCH_LOG_BACKEND=1
-          -DAPPARCH_JSON_BACKEND=1
-          -DAPPARCH_WITH_SQLITE=ON
+        shell: pwsh
+        run: |
+          $toolchain = Get-ChildItem -Path build/alternate -Recurse -Filter conan_toolchain.cmake |
+            Select-Object -First 1
+          if (-not $toolchain) { throw "conan_toolchain.cmake was not generated" }
+          cmake -S . -B build/alternate `
+            "-DCMAKE_TOOLCHAIN_FILE=$($toolchain.FullName)" `
+            -DAPPARCH_FORMAT_BACKEND=1 `
+            -DAPPARCH_LOG_BACKEND=1 `
+            -DAPPARCH_JSON_BACKEND=1 `
+            -DAPPARCH_WITH_SQLITE=ON
 
       - name: Build
         run: cmake --build build/alternate
