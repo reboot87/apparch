@@ -64,7 +64,9 @@ foreach ($target in $targets) {
       if ($LASTEXITCODE -ne 0) { throw "MSVC $vcArch build failed with exit code $LASTEXITCODE" }
     }
     elseif ($target -like 'linux-*') {
-      Write-Host 'SKIP: run inside WSL with these commands:' -ForegroundColor Yellow
+      # Linux and macOS are built by .github/workflows/ci.yml; this script only
+      # covers what the local machine can run.
+      Write-Host 'SKIP: built in CI, or run inside WSL with:' -ForegroundColor Yellow
       $wslPath = $root -replace '\\', '/' -replace '^([A-Za-z]):', '/mnt/$1'
       Write-Host "  cd $wslPath"
       Write-Host "  cmake --preset $target && cmake --build --preset $target"

@@ -31,6 +31,24 @@
 namespace apparch::platform {
 namespace {
 
+// MSVC deprecates getenv (C4996) and /WX turns that into an error, so read the
+// variable through _dupenv_s there.
+std::string read_env(const char* name) {
+#if defined(_MSC_VER)
+  char* buffer = nullptr;
+  std::size_t length = 0;
+  if (_dupenv_s(&buffer, &length, name) != 0 || buffer == nullptr) {
+    return {};
+  }
+  std::string value(buffer);
+  std::free(buffer);
+  return value;
+#else
+  const char* value = std::getenv(name);
+  return value != nullptr ? std::string(value) : std::string();
+#endif
+}
+
 constexpr std::size_t kMaxFrames = 64;
 
 std::string hex(std::uint64_t value) {
@@ -403,8 +421,8 @@ std::string run_and_capture(const std::string& command) {
 class Addr2Line {
  public:
   Addr2Line() {
-    const char* configured = std::getenv("APPARCH_ADDR2LINE");
-    if (configured != nullptr && *configured != '\0') {
+    const std::string configured = read_env("APPARCH_ADDR2LINE");
+    if (!configured.empty()) {
       tools_.push_back(configured);
       return;
     }
@@ -541,11 +559,7 @@ class Symbolizer {
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES |
                   SYMOPT_FAIL_CRITICAL_ERRORS);
 
-    std::string search_path;
-    const char* environment = std::getenv("_NT_SYMBOL_PATH");
-    if (environment != nullptr && *environment != '\0') {
-      search_path = environment;
-    }
+    std::string search_path = read_env("_NT_SYMBOL_PATH");
     for (const CrashModule& module : modules) {
       if (!module.image_found) {
         continue;

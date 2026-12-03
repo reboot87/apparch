@@ -22,7 +22,7 @@ jobs:
   # Cheap and fast: catches a layer violation before anything is compiled.
   guard:
     name: layer guard
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - name: Check layer dependencies
@@ -34,20 +34,17 @@ jobs:
   # cannot execute arm64 binaries.
   windows-msvc:
     name: windows msvc ${{ matrix.arch }}
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x64
-            preset: windows-x64-msvc-ninja
             test: true
           - arch: x86
-            preset: windows-x86-msvc-ninja
             test: true
           - arch: arm64
-            preset: windows-arm64-msvc-ninja
             test: false
     steps:
       - uses: actions/checkout@v4
@@ -61,14 +58,14 @@ jobs:
         run: cmake --version
 
       - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
+        run: cmake -S . -B build/msvc-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build --preset ${{ matrix.preset }}
+        run: cmake --build build/msvc-${{ matrix.arch }}
 
       - name: Test
         if: matrix.test
-        run: ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+        run: ctest --test-dir build/msvc-${{ matrix.arch }} --output-on-failure
 
       # A dump from a real crash plus the analyzer output is the actual
       # deliverable of the crash module, so keep it for inspection.
@@ -76,8 +73,8 @@ jobs:
         if: matrix.test
         shell: pwsh
         run: |
-          $bin = "build/${{ matrix.preset }}/bin"
-          $demo = "build/${{ matrix.preset }}/crash-demo"
+          $bin = "build/msvc-${{ matrix.arch }}/bin"
+          $demo = "build/msvc-${{ matrix.arch }}/crash-demo"
           New-Item -ItemType Directory -Force -Path $demo | Out-Null
           & "$bin/apparch_crash_fixture.exe" (Resolve-Path $demo).Path
           if ($LASTEXITCODE -eq 0) { throw "fixture was supposed to crash" }
@@ -90,14 +87,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: crash-report-${{ matrix.arch }}
-          path: build/${{ matrix.preset }}/crash-demo/
+          path: build/msvc-${{ matrix.arch }}/crash-demo/
           if-no-files-found: warn
 
   # MSYS2 ships the triplet-prefixed addr2line that the analyzer looks for,
   # so this also exercises the DWARF symbolization path.
   windows-mingw:
     name: windows mingw gcc
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -203,7 +200,7 @@ jobs:
   # full MSVC environment. This job is the compile check for it.
   crashpad:
     name: crashpad backend (msvc x64)
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
