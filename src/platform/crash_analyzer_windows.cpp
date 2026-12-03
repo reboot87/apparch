@@ -216,13 +216,25 @@ ThreadContext extract_context(const DumpImage& dump,
                               std::uint16_t arch) {
   ThreadContext out;
   out.arch = arch;
+#if defined(_M_X64) || defined(__x86_64__)
   if (arch == PROCESSOR_ARCHITECTURE_AMD64) {
     if (load_context(dump, location, out.native)) {
       out.valid = true;
       out.instruction_pointer = out.native.Rip;
       out.stack_pointer = out.native.Rsp;
     }
-  } else if (arch == PROCESSOR_ARCHITECTURE_INTEL) {
+  } else
+#endif
+#if defined(_M_ARM64)
+      if (arch == PROCESSOR_ARCHITECTURE_ARM64) {
+    if (load_context(dump, location, out.native)) {
+      out.valid = true;
+      out.instruction_pointer = out.native.Pc;
+      out.stack_pointer = out.native.Sp;
+    }
+  } else
+#endif
+      if (arch == PROCESSOR_ARCHITECTURE_INTEL) {
     if (load_context(dump, location, out.wow64)) {
       out.valid = true;
       out.instruction_pointer = out.wow64.Eip;
@@ -243,13 +255,27 @@ std::vector<std::uint64_t> walk_stack(ThreadContext& context,
   DWORD machine = 0;
   void* record = nullptr;
 
+#if defined(_M_X64) || defined(__x86_64__)
   if (context.arch == PROCESSOR_ARCHITECTURE_AMD64) {
     machine = IMAGE_FILE_MACHINE_AMD64;
     frame.AddrPC.Offset = context.native.Rip;
     frame.AddrFrame.Offset = context.native.Rbp;
     frame.AddrStack.Offset = context.native.Rsp;
     record = &context.native;
-  } else if (context.arch == PROCESSOR_ARCHITECTURE_INTEL) {
+  } else
+#endif
+#if defined(_M_ARM64)
+  if (context.arch == PROCESSOR_ARCHITECTURE_ARM64) {
+    // StackWalk64 has no ARM64 unwind support here; the instruction pointer
+    // and stack pointer are still useful to the report.
+    machine = IMAGE_FILE_MACHINE_ARM64;
+    frame.AddrPC.Offset = context.instruction_pointer;
+    frame.AddrFrame.Offset = context.native.Fp;
+    frame.AddrStack.Offset = context.stack_pointer;
+    record = &context.native;
+  } else
+#endif
+  if (context.arch == PROCESSOR_ARCHITECTURE_INTEL) {
     machine = IMAGE_FILE_MACHINE_I386;
     frame.AddrPC.Offset = context.wow64.Eip;
     frame.AddrFrame.Offset = context.wow64.Ebp;

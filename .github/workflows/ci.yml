@@ -40,11 +40,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # host_target spelling: the runner is x64, so use the x64 host
+          # toolchain for every cross target. Plain "arm64" selects an
+          # ARM64 clang.exe that cannot execute on an x64 runner.
           - arch: x64
+            vcvars: amd64
             test: true
           - arch: x86
+            vcvars: amd64_x86
             test: true
           - arch: arm64
+            vcvars: amd64_arm64
             test: false
     steps:
       - uses: actions/checkout@v4
@@ -52,7 +58,7 @@ jobs:
       - name: Set up MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: ${{ matrix.arch }}
+          arch: ${{ matrix.vcvars }}
 
       - name: Show toolchain
         run: cmake --version
