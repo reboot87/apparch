@@ -111,7 +111,10 @@ class DumpBuffer {
       ok_ = false;
       return;
     }
-    std::memcpy(data_ + position, &value, sizeof(value));
+    const std::uint8_t* input = reinterpret_cast<const std::uint8_t*>(&value);
+    for (std::size_t index = 0; index < sizeof(value); ++index) {
+      data_[position + index] = input[index];
+    }
   }
 
   void u64_at(std::size_t position, std::uint64_t value) {
@@ -119,7 +122,10 @@ class DumpBuffer {
       ok_ = false;
       return;
     }
-    std::memcpy(data_ + position, &value, sizeof(value));
+    const std::uint8_t* input = reinterpret_cast<const std::uint8_t*>(&value);
+    for (std::size_t index = 0; index < sizeof(value); ++index) {
+      data_[position + index] = input[index];
+    }
   }
 
  private:
@@ -128,7 +134,12 @@ class DumpBuffer {
       ok_ = false;
       return;
     }
-    std::memcpy(data_ + position_, source, count);
+    // Byte loop instead of memcpy: gcc 11's -Wstringop-overflow cannot prove
+    // the bounds of a variable-size memcpy here and reports a false positive.
+    const std::uint8_t* input = static_cast<const std::uint8_t*>(source);
+    for (std::size_t index = 0; index < count; ++index) {
+      data_[position_ + index] = input[index];
+    }
     position_ += count;
   }
 
