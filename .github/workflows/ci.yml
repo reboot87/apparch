@@ -86,7 +86,9 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw "fixture was supposed to crash" }
           $dump = Get-ChildItem $demo -Filter *.dmp | Select-Object -First 1
           & "$bin/apparch_crash_report.exe" $dump.FullName --quiet
-          Get-Content (Get-ChildItem $demo -Filter *.html | Select-Object -First 1)
+          $html = Get-ChildItem $demo -Filter *.html | Select-Object -First 1
+          if (-not $html) { throw "no HTML report was generated" }
+          Write-Host "report: $($html.FullName)"
 
       - name: Upload crash report
         if: matrix.test

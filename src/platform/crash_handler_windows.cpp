@@ -103,6 +103,15 @@ std::filesystem::path write_dump(EXCEPTION_POINTERS* info,
                              static_cast<MINIDUMP_TYPE>(flags),
                              info != nullptr ? &exception_info : nullptr,
                              nullptr, nullptr) != FALSE;
+      if (!ok && info != nullptr) {
+        // Some dbghelp versions reject a hand-built EXCEPTION_POINTERS. The
+        // dump is still useful; the synthetic fault info is kept in the
+        // sidecar and merged back by the analyzer.
+        detail::state().last_write_error = GetLastError();
+        ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
+                               static_cast<MINIDUMP_TYPE>(flags), nullptr,
+                               nullptr, nullptr) != FALSE;
+      }
       CloseHandle(file);
 
       if (ok) {
@@ -202,6 +211,9 @@ bool install_crash_handler(const CrashOptions& options,
   g_previous_abort = std::signal(SIGABRT, on_abort);
 
   current.installed = true;
+  current.synthetic_code = 0;
+  current.synthetic_address = 0;
+  current.last_write_error = 0;
   g_state.store(0);
 
   if (logger) {
@@ -252,13 +264,22 @@ foundation::Result<std::filesystem::path> write_crash_dump(
   record.ExceptionAddress = caller_address();
   record.NumberParameters = 0;
 
+  detail::state().synthetic_code = record.ExceptionCode;
+  detail::state().synthetic_address =
+      reinterpret_cast<std::uint64_t>(record.ExceptionAddress);
+
   CONTEXT context{};
   RtlCaptureContext(&context);
 
   EXCEPTION_POINTERS pointers{&record, &context};
   std::filesystem::path path = write_dump(&pointers, reason, false);
   if (path.empty()) {
-    return foundation::Error{"failed to write crash dump"};
+    const unsigned long error = detail::state().last_write_error;
+    return foundation::Error{
+        error != 0
+            ? foundation::format("failed to write crash dump (dbghelp error {})",
+                                 error)
+            : std::string("failed to write crash dump")};
   }
   return path;
 }

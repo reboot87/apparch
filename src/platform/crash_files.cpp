@@ -105,6 +105,12 @@ bool write_sidecar(const std::filesystem::path& dump_path,
            foundation::JsonValue(foundation::iso8601(foundation::unix_millis())));
   root.set("backend",
            foundation::JsonValue(std::string(crash_backend_name())));
+  if (current.synthetic_code != 0) {
+    root.set("synthetic_code",
+             foundation::JsonValue(static_cast<std::int64_t>(current.synthetic_code)));
+    root.set("synthetic_address",
+             foundation::JsonValue(static_cast<std::int64_t>(current.synthetic_address)));
+  }
 
   foundation::JsonValue extra = foundation::JsonValue::object();
   {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -20,6 +21,12 @@ struct CrashState {
   std::size_t max_dumps = 20;
   bool full_memory = false;
   bool installed = false;
+
+  // On-demand dumps carry a synthesized exception in the sidecar when the
+  // platform refuses to write a hand-built EXCEPTION_POINTERS.
+  std::uint32_t synthetic_code = 0;
+  std::uint64_t synthetic_address = 0;
+  unsigned long last_write_error = 0;
 };
 
 CrashState& state();

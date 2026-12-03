@@ -18,7 +18,8 @@ struct SourceLocation {
 // Used as a default argument, so the compiler builtins resolve at the call
 // site. GCC/Clang capture file/line/function; other compilers fall back to no
 // source information and can use the APPARCH_LOG_*_TO macros instead.
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) || defined(__clang__) || \
+    (defined(_MSC_VER) && _MSC_VER >= 1911)
 #define APPARCH_CURRENT_LOCATION                                            \
   ::apparch::foundation::SourceLocation{__builtin_FILE(), __builtin_LINE(), \
                                         __builtin_FUNCTION()}

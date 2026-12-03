@@ -168,8 +168,8 @@ std::vector<MemoryRange> collect_memory(const DumpImage& dump) {
     const std::size_t capacity =
         (size - offsetof(MINIDUMP_MEMORY64_LIST, MemoryRanges)) /
         sizeof(MINIDUMP_MEMORY_DESCRIPTOR64);
-    const std::size_t count =
-        std::min<std::size_t>(list64->NumberOfMemoryRanges, capacity);
+    const std::size_t count = std::min<std::size_t>(
+        static_cast<std::size_t>(list64->NumberOfMemoryRanges), capacity);
     std::uint64_t offset = list64->BaseRva;
     for (std::size_t index = 0; index < count; ++index) {
       const MINIDUMP_MEMORY_DESCRIPTOR64& item = list64->MemoryRanges[index];
@@ -189,6 +189,10 @@ std::vector<MemoryRange> collect_memory(const DumpImage& dump) {
 // Thread contexts and stack walking
 // ---------------------------------------------------------------------------
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)  // CONTEXT is over-aligned on ARM64
+#endif
 struct ThreadContext {
   std::uint16_t arch = 0;
   bool valid = false;
@@ -197,6 +201,9 @@ struct ThreadContext {
   CONTEXT native{};
   WOW64_CONTEXT wow64{};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 template <typename T>
 bool load_context(const DumpImage& dump,
@@ -818,6 +825,16 @@ void merge_sidecar(const std::filesystem::path& dump_path, CrashReport& report) 
   report.app_name = root["app_name"].as_string();
   report.app_version = root["app_version"].as_string();
   report.reason = root["reason"].as_string();
+
+  // On-demand dumps may have been written without an exception stream. The
+  // writer stores the synthesized fault in the sidecar so the report still
+  // shows where the dump was requested from.
+  if (report.code == 0 && root.contains("synthetic_code")) {
+    report.code = static_cast<std::uint32_t>(root["synthetic_code"].as_int());
+    report.exception_name = exception_name(report.code);
+    report.exception_address = static_cast<std::uint64_t>(
+        root["synthetic_address"].as_int());
+  }
 
   const foundation::JsonValue& extra = root["annotations"];
   if (extra.is_object()) {
