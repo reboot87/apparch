@@ -150,8 +150,7 @@ jobs:
         shell: msys2 {0}
         run: ctest --test-dir build/windows-x64-mingw --output-on-failure
 
-  # Non-Windows code paths (crash_handler_null / crash_analyzer_null) only
-  # compile here, so this is the first real check that the API stays portable.
+  # Exercises the built-in Linux signal backend and compact minidump analyzer.
   linux:
     name: linux ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -194,6 +193,27 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build/${{ matrix.name }} --output-on-failure
+
+  # Proves that crash capture is opt-in: normal programs build and test with
+  # APPARCH_ENABLE_CRASH=OFF, without dbghelp/Crashpad/signal handlers.
+  no-crash:
+    name: no-crash build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -S . -B build/no-crash -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DAPPARCH_ENABLE_CRASH=OFF
+
+      - name: Build
+        run: cmake --build build/no-crash
+
+      - name: Test
+        run: ctest --test-dir build/no-crash --output-on-failure
 
   macos:
     name: macos clang
@@ -296,7 +316,7 @@ jobs:
             "-DCMAKE_TOOLCHAIN_FILE=$($toolchain.FullName)"
 
       - name: Build the crash module
-        run: cmake --build build/crashpad --target apparch_platform --config Release
+        run: cmake --build build/crashpad --target apparch_crash --config Release
 
       - name: Confirm the Crashpad backend is compiled in
         shell: pwsh

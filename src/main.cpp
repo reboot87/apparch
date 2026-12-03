@@ -4,7 +4,9 @@
 #include "foundation/log.hpp"
 #include "foundation/log_format.hpp"
 #include "foundation/path.hpp"
+#if APPARCH_ENABLE_CRASH
 #include "platform/crash_handler.hpp"
+#endif
 #include "platform/store_factory.hpp"
 
 int main() {
@@ -30,6 +32,7 @@ int main() {
     return 1;
   }
 
+#if APPARCH_ENABLE_CRASH
   // Crash capture goes in before anything else can fail. The dump directory
   // lives next to the data so a user can find it and attach it to a report.
   platform::CrashOptions crash;
@@ -38,6 +41,7 @@ int main() {
   crash.app_version = "0.2.0";
   platform::install_crash_handler(crash, app_log);
   platform::set_crash_annotation("data_dir", root.string());
+#endif
 
   const auto config = foundation::Config::load(root / "apparch.ini");
   if (!config.ok()) {
