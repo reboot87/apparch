@@ -44,7 +44,11 @@ set(APPARCH_FORMAT_BACKEND "0" CACHE STRING
 set_property(CACHE APPARCH_FORMAT_BACKEND PROPERTY STRINGS "0" "1")
 
 if(APPARCH_FORMAT_BACKEND STREQUAL "1")
-  find_package(fmt CONFIG REQUIRED)
+  # Try CONFIG first, then fall back to basic find_package
+  find_package(fmt CONFIG QUIET)
+  if(NOT fmt_FOUND)
+    find_package(fmt REQUIRED)
+  endif()
   target_link_libraries(apparch_foundation PRIVATE fmt::fmt)
 endif()
 
