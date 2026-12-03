@@ -23,7 +23,11 @@ if (-not $RunId) {
 }
 
 Write-Host "Run: $RunId"
-gh run view $RunId --json displayTitle,status,conclusion,headSha --jq '"  " + .status + " / " + (.conclusion // "pending") + "  " + .headSha[0:7] + "  " + .displayTitle'
+# PowerShell 5.1 re-splits quoted native arguments, so format in PowerShell
+# instead of passing a jq expression with embedded quotes to gh.
+$meta = gh run view $RunId --json displayTitle,status,conclusion,headSha | ConvertFrom-Json
+$sha = if ($meta.headSha.Length -ge 7) { $meta.headSha.Substring(0, 7) } else { $meta.headSha }
+Write-Host "  $($meta.status) / $($meta.conclusion)  $sha  $($meta.displayTitle)"
 
 $dest = Join-Path $OutDir $RunId
 if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
