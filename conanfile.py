@@ -31,8 +31,10 @@ class AppArchConan(ConanFile):
 
     def requirements(self):
         if self.options.with_fmt:
-            self.requires("fmt/[>=10 <12]")
+            self.requires("fmt/[>=10 <11]")
         if self.options.with_spdlog:
+            # spdlog 1.14+ pins fmt 10.x, so keep the fmt range consistent
+            # when both backends are enabled at once.
             self.requires("spdlog/[>=1.12 <2]")
         if self.options.with_json:
             self.requires("nlohmann_json/[>=3.11 <4]")

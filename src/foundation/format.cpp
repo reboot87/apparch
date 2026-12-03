@@ -7,10 +7,10 @@
 #include <string_view>
 
 #if defined(APPARCH_FORMAT_BACKEND) && APPARCH_FORMAT_BACKEND == 1
-// Include both core and format headers to ensure fmt::format_context is complete
-#include <fmt/core.h>
+// dynamic_format_arg_store's full definition lives in fmt/args.h; fmt/format.h
+// only forward-declares it, which makes the stack object an incomplete type.
+#include <fmt/args.h>
 #include <fmt/format.h>
-#include <fmt/ostream.h>
 #else
 #include "detail/format_builtin.hpp"
 #include <sstream>

@@ -182,7 +182,14 @@ APPARCH_TEST_CASE("logging source location and sinks") {
   const std::string content((std::istreambuf_iterator<char>(input)),
                             std::istreambuf_iterator<char>());
   APPARCH_CHECK(content.find("hello log") != std::string::npos);
-  APPARCH_CHECK(content.find("[INFO]") != std::string::npos);
+  // spdlog's %l is lowercase ("info"), the builtin backend uses uppercase
+  // ("INFO"); both are valid, so compare level names case-insensitively.
+  {
+    const std::string level_needle = "[info]";
+    const auto found = content.find("[INFO]") != std::string::npos ||
+                       content.find(level_needle) != std::string::npos;
+    APPARCH_CHECK(found);
+  }
   APPARCH_CHECK(content.find("test_core.cpp") != std::string::npos);
   APPARCH_CHECK(content.find(std::to_string(expected_line)) != std::string::npos);
   APPARCH_CHECK(content.find("test_case_") != std::string::npos);
@@ -191,12 +198,22 @@ APPARCH_TEST_CASE("logging source location and sinks") {
   APPARCH_CHECK(
       foundation::add_rotating_file_sink(rotating_path.string(), 64U, 2U));
   foundation::set_pattern("%v");
+  // Both backends roll once cumulative output exceeds max_size.
   for (int i = 0; i < 20; ++i) {
     foundation::log(foundation::LogLevel::kInfo, "rotate payload");
   }
   foundation::remove_all_sinks();
   APPARCH_CHECK(std::filesystem::exists(rotating_path));
-  APPARCH_CHECK(std::filesystem::exists(rotating_path.string() + ".1"));
+  // Builtin backend names rotated files "rotating.log.1"; spdlog names them
+  // "rotating.1.log" (index before extension). Accept either.
+  bool rotated = std::filesystem::exists(rotating_path.string() + ".1");
+  if (!rotated) {
+    auto stem = rotating_path.stem().string();
+    auto ext = rotating_path.extension().string();
+    auto indexed = rotating_path.parent_path() / (stem + ".1" + ext);
+    rotated = std::filesystem::exists(indexed);
+  }
+  APPARCH_CHECK(rotated);
 
   foundation::set_pattern("[%l] %v");
   foundation::add_console_sink(true);
