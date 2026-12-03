@@ -8,6 +8,7 @@
 
 #if defined(APPARCH_FORMAT_BACKEND) && APPARCH_FORMAT_BACKEND == 1
 #include <fmt/format.h>
+#include <fmt/ostream.h>
 #else
 #include "detail/format_builtin.hpp"
 #include <sstream>
@@ -55,7 +56,8 @@ void append_format_arg(std::ostringstream& out, std::string_view pattern,
 std::string format(std::string_view pattern,
                    std::initializer_list<FormatArg> arguments) {
 #if defined(APPARCH_FORMAT_BACKEND) && APPARCH_FORMAT_BACKEND == 1
-  fmt::dynamic_format_arg_store<fmt::format_context> store;
+  using Context = fmt::basic_format_context<fmt::appender, char>;
+  fmt::dynamic_format_arg_store<Context> store;
   for (const FormatArg& argument : arguments) {
     switch (argument.kind()) {
       case FormatArg::Kind::kInt:
