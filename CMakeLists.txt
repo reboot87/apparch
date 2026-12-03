@@ -59,6 +59,12 @@ endif()
 option(APPARCH_ENABLE_CRASH "Build the crash capture/analysis library and tools" ON)
 add_compile_definitions(APPARCH_ENABLE_CRASH=${APPARCH_ENABLE_CRASH})
 
+# Alternate backend switches: force builtin implementations instead of
+# fmt/spdlog/nlohmann. These are exposed at the root so CI can toggle them.
+option(APPARCH_FORMAT_BACKEND "Use builtin format instead of fmt" OFF)
+option(APPARCH_LOG_BACKEND "Use builtin log instead of spdlog" OFF)
+option(APPARCH_JSON_BACKEND "Use builtin json instead of nlohmann" OFF)
+
 # Layers: foundation <- platform/domain <- application <- ui
 add_subdirectory(src/foundation)
 add_subdirectory(src/platform)
