@@ -766,15 +766,15 @@ void symbolize_frames(std::vector<CrashThread>& threads,
   const bool dbghelp = symbolizer.start(modules);
   if (dbghelp) {
     report.notes.push_back(foundation::format(
-        "dbghelp loaded {} of {} module(s) for symbol lookup",
+        "dbghelp 已为符号查找加载 {}/{} 个模块",
         symbolizer.loaded(), modules.size()));
     if (symbolizer.loaded() == 0) {
       report.notes.push_back(
-          "no module image was found locally; only module+offset is available");
+          "本地未找到模块映像，只能显示模块名+偏移");
     }
   } else {
     report.notes.push_back(
-        "dbghelp symbol handler unavailable; using addr2line fallback");
+        "dbghelp 符号处理器不可用，改用 addr2line");
   }
 
   Addr2Line addr2line;
@@ -799,8 +799,8 @@ void symbolize_frames(std::vector<CrashThread>& threads,
 
   if (unresolved != 0) {
     report.notes.push_back(foundation::format(
-        "{} frame(s) resolved to module+offset only "
-        "(build with debug info, or set APPARCH_ADDR2LINE / _NT_SYMBOL_PATH)",
+        "{} 个栈帧只解析到模块+偏移"
+        "（请带调试信息编译，或设置 APPARCH_ADDR2LINE / _NT_SYMBOL_PATH）",
         unresolved));
   }
 }
@@ -818,7 +818,7 @@ void merge_sidecar(const std::filesystem::path& dump_path, CrashReport& report) 
   }
   auto parsed = foundation::JsonValue::parse(text);
   if (!parsed.ok() || !parsed.value().is_object()) {
-    report.notes.push_back("sidecar metadata is not valid JSON");
+    report.notes.push_back("旁路元数据不是合法的 JSON");
     return;
   }
   const foundation::JsonValue& root = parsed.value();
@@ -923,7 +923,7 @@ foundation::Result<CrashReport> analyze_minidump(
     }
   }
   if (report.modules.empty()) {
-    report.notes.push_back("dump has no module list; addresses stay raw");
+    report.notes.push_back("转储文件不含模块列表，地址保持原始值");
   } else {
     report.process = report.modules.front().name;
   }
@@ -952,8 +952,7 @@ foundation::Result<CrashReport> analyze_minidump(
     }
   } else {
     report.notes.push_back(
-        "no exception stream: this dump was written on demand, so the crash "
-        "address is the instruction pointer of the reporting thread");
+        "转储中没有异常流：这是按需转储，崩溃地址取自请求转储线程的指令指针");
   }
 
   // Threads.
@@ -981,8 +980,7 @@ foundation::Result<CrashReport> analyze_minidump(
                                         report.modules));
     }
     report.threads.push_back(std::move(thread));
-    report.notes.push_back("dump has no thread list; only the exception site "
-                           "is reported");
+    report.notes.push_back("转储中没有线程列表，只报告异常发生位置");
   } else {
     const std::vector<MemoryRange> ranges = collect_memory(dump);
     t_active_ranges = &ranges;
@@ -1071,8 +1069,7 @@ foundation::Result<CrashReport> analyze_minidump(
 
   if (scanned_threads != 0) {
     report.notes.push_back(foundation::format(
-        "{} thread(s) used stack scanning because no unwind information was "
-        "available",
+        "{} 个线程因缺少展开信息而改用栈扫描",
         scanned_threads));
   }
 

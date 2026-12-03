@@ -13,7 +13,9 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 if(MSVC)
-  add_compile_options(/W4 /WX /permissive- /EHsc)
+  # Chinese report strings are UTF-8 source literals; /utf-8 keeps MSVC from
+  # interpreting them in the active code page.
+  add_compile_options(/W4 /WX /permissive- /EHsc /utf-8)
 else()
   add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 endif()

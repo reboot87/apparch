@@ -66,9 +66,46 @@ std::string location_text(const CrashFrame& frame) {
 
 std::string module_text(const CrashFrame& frame) {
   if (!frame.in_module) {
-    return "unknown";
+    return "未知模块";
   }
   return frame.module + "+" + hex(frame.module_offset);
+}
+
+// Keep the Windows exception identifier (tests and tools key on it) and add
+// a Chinese explanation for the reader.
+std::string exception_label(const CrashReport& report) {
+  const char* meaning = nullptr;
+  switch (report.code) {
+    case 0xC0000005U: meaning = "内存访问违例"; break;
+    case 0xC0000007U: meaning = "断点异常"; break;
+    case 0xC0000008U: meaning = "无效句柄"; break;
+    case 0xC00000FDU: meaning = "栈溢出"; break;
+    case 0xC0000094U: meaning = "除零错误"; break;
+    case 0xC0000374U: meaning = "堆损坏"; break;
+    case 0xE0000001U: meaning = "按需转储（程序未崩溃）"; break;
+    default: break;
+  }
+  if (meaning == nullptr || report.exception_name.empty()) {
+    return report.exception_name;
+  }
+  return report.exception_name + "（" + meaning + "）";
+}
+
+std::string access_label(const CrashReport& report) {
+  if (report.access_kind == "read") return "读取";
+  if (report.access_kind == "write") return "写入";
+  if (report.access_kind == "execute") return "执行";
+  return report.access_kind;
+}
+
+std::string reason_label(std::string_view reason) {
+  if (reason == "unhandled-exception") return "未处理异常";
+  if (reason == "watchdog") return "看门狗按需转储";
+  if (reason == "terminate") return "std::terminate 终止";
+  if (reason == "abort") return "abort 中止";
+  if (reason == "purecall") return "纯虚函数调用";
+  if (reason == "invalid-parameter") return "非法参数";
+  return std::string(reason);
 }
 
 std::string function_text(const CrashFrame& frame) {
@@ -85,7 +122,7 @@ const CrashThread* crashed_thread(const CrashReport& report) {
 std::string summary_line(const CrashReport& report) {
   const CrashThread* thread = crashed_thread(report);
   if (thread == nullptr || thread->frames.empty()) {
-    return "no stack frame could be recovered";
+    return "未能恢复任何栈帧";
   }
   const CrashFrame& frame = thread->frames.front();
   std::string text = module_text(frame);
@@ -110,38 +147,36 @@ std::string render_text_report(const CrashReport& report) {
     out += pad_right(label, 14) + value + "\n";
   };
 
-  out += "apparch crash report\n";
-  out += "====================\n";
-  line("dump", report.dump_path);
-  line("time", report.dump_time);
-  line("os", report.os);
-  line("process", report.process);
+  out += "apparch 崩溃报告\n";
+  out += "==================\n";
+  line("转储文件", report.dump_path);
+  line("时间", report.dump_time);
+  line("系统", report.os);
+  line("进程", report.process);
   if (!report.app_name.empty()) {
-    line("app", report.app_version.empty()
+    line("应用", report.app_version.empty()
                      ? report.app_name
                      : report.app_name + " " + report.app_version);
   }
-  line("reason", report.reason);
-  line("exception",
-       foundation::format("{} ({})", report.exception_name,
-                          hex(report.code)));
-  line("fault addr", hex_padded(report.exception_address));
+  line("原因", reason_label(report.reason));
+  line("异常", exception_label(report) + " (" + hex(report.code) + ")");
+  line("故障地址", hex_padded(report.exception_address));
   if (!report.access_kind.empty()) {
-    line("access", report.access_kind + " at " + hex(report.access_address));
+    line("访问", access_label(report) + " " + hex(report.access_address));
   }
   if (!report.exception_module.empty()) {
-    line("location", report.exception_module + "+" +
+    line("崩溃模块", report.exception_module + "+" +
                          hex(report.exception_module_offset));
   }
-  line("crash at", summary_line(report));
+  line("崩溃点", summary_line(report));
 
   for (std::size_t index = 0; index < report.threads.size(); ++index) {
     const CrashThread& thread = report.threads[index];
     out += "\n";
-    out += foundation::format("thread {} (id {}){}\n", index, thread.thread_id,
-                              thread.crashed ? "  <- crashed" : "");
+    out += foundation::format("线程 {}（ID {}）{}\n", index, thread.thread_id,
+                              thread.crashed ? "  ← 崩溃线程" : "");
     if (thread.frames.empty()) {
-      out += "  (no frames)\n";
+      out += "  （无栈帧）\n";
       continue;
     }
     for (std::size_t frame_index = 0; frame_index < thread.frames.size();
@@ -164,14 +199,14 @@ std::string render_text_report(const CrashReport& report) {
   }
 
   if (!report.annotations.empty()) {
-    out += "\nannotations\n";
+    out += "\n应用状态\n";
     for (const auto& item : report.annotations) {
       out += foundation::format("  {} = {}\n", item.first, item.second);
     }
   }
 
   if (!report.notes.empty()) {
-    out += "\nnotes\n";
+    out += "\n诊断说明\n";
     for (const std::string& note : report.notes) {
       out += "  - " + note + "\n";
     }
@@ -184,16 +219,16 @@ std::string render_html_report(const CrashReport& report) {
   out.reserve(16384);
 
   const std::string title = escape_html(
-      report.process.empty() ? std::string("crash report") : report.process);
+      report.process.empty() ? std::string("崩溃报告") : report.process);
 
   out += R"(<!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>)";
   out += title;
-  out += R"( - crash report</title>
+  out += R"( - 崩溃报告</title>
 <style>
 :root {
   --bg: #f6f7f9;
@@ -282,7 +317,7 @@ footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 3
 )";
 
   // Header.
-  out += "<header><div style=\"flex:1 1 auto\">\n<h1>Crash report";
+  out += "<header><div style=\"flex:1 1 auto\">\n<h1>崩溃报告";
   if (!report.process.empty()) {
     out += " &middot; " + escape_html(report.process);
   }
@@ -293,12 +328,12 @@ footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 3
     out += " &middot; " + escape_html(report.os);
   }
   out += "</div>\n</div>\n<div class=\"badge\">";
-  out += escape_html(report.exception_name);
+  out += escape_html(exception_label(report));
   out += " &middot; " + escape_html(hex(report.code));
   out += "</div>\n</header>\n";
 
-  // Crash location: the answer to "where did it die".
-  out += "<section class=\"card\">\n<h2>Crash location</h2>\n<div class=\"where\">";
+  // 崩溃位置：直接回答“死在哪里”。
+  out += "<section class=\"card\">\n<h2>崩溃位置</h2>\n<div class=\"where\">";
   {
     const CrashThread* thread = crashed_thread(report);
     if (thread != nullptr && !thread->frames.empty()) {
@@ -313,13 +348,13 @@ footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 3
       out += "<span class=\"mod\">" + escape_html(module_text(frame)) +
              " &nbsp;" + escape_html(hex_padded(frame.address)) + "</span>";
     } else {
-      out += "<span class=\"muted\">no stack frame could be recovered</span>";
+      out += "<span class=\"muted\">未能恢复任何栈帧</span>";
     }
   }
   out += "</div>\n</section>\n";
 
-  // Summary fields.
-  out += "<section class=\"card\">\n<h2>Summary</h2>\n<div class=\"grid\">\n";
+  // 摘要字段。
+  out += "<section class=\"card\">\n<h2>摘要</h2>\n<div class=\"grid\">\n";
   const auto field = [&out](const char* key, const std::string& value,
                             bool highlight = false) {
     if (value.empty()) {
@@ -333,42 +368,42 @@ footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 3
     out += "</div></div>\n";
   };
 
-  field("exception", report.exception_name + " (" + hex(report.code) + ")",
+  field("异常", exception_label(report) + " (" + hex(report.code) + ")",
         true);
-  field("fault address", hex_padded(report.exception_address), true);
+  field("故障地址", hex_padded(report.exception_address), true);
   if (!report.access_kind.empty()) {
-    field("access", report.access_kind + " at " + hex(report.access_address), true);
+    field("访问", access_label(report) + " " + hex(report.access_address), true);
   }
-  field("module", report.exception_module.empty()
+  field("崩溃模块", report.exception_module.empty()
                       ? std::string()
                       : report.exception_module + "+" +
                             hex(report.exception_module_offset));
-  field("process", report.process);
-  field("app", report.app_version.empty() ? report.app_name
+  field("进程", report.process);
+  field("应用", report.app_version.empty() ? report.app_name
                                           : report.app_name + " " +
                                                 report.app_version);
-  field("reason", report.reason);
-  field("dump", report.dump_path);
-  field("generated", report.generated_at);
+  field("原因", reason_label(report.reason));
+  field("转储文件", report.dump_path);
+  field("生成时间", report.generated_at);
   out += "</div>\n</section>\n";
 
-  // Stack traces.
-  out += "<section class=\"card\">\n<h2>Stack traces</h2>\n";
+  // 调用栈。
+  out += "<section class=\"card\">\n<h2>调用栈</h2>\n";
   for (std::size_t index = 0; index < report.threads.size(); ++index) {
     const CrashThread& thread = report.threads[index];
     const bool primary = index == report.crashed_thread;
     if (!primary) {
-      out += "<details><summary>thread " + std::to_string(index) + " (id " +
-             std::to_string(thread.thread_id) + ", " +
-             std::to_string(thread.frames.size()) + " frame(s))</summary>\n";
+      out += "<details><summary>线程 " + std::to_string(index) + "（ID " +
+             std::to_string(thread.thread_id) + "，" +
+             std::to_string(thread.frames.size()) + " 帧）</summary>\n";
     } else {
-      out += "<div style=\"margin-bottom:6px\" class=\"sub\">thread " +
-             std::to_string(index) + " (id " + std::to_string(thread.thread_id) +
-             ") &middot; crashed</div>\n";
+      out += "<div style=\"margin-bottom:6px\" class=\"sub\">线程 " +
+             std::to_string(index) + "（ID " + std::to_string(thread.thread_id) +
+             "） &middot; 崩溃线程</div>\n";
     }
 
-    out += "<table>\n<thead><tr><th></th><th>Address</th><th>Module + offset</th>"
-           "<th>Function</th><th>Source</th></tr></thead>\n<tbody>\n";
+    out += "<table>\n<thead><tr><th></th><th>地址</th><th>模块 + 偏移</th>"
+           "<th>函数</th><th>源码</th></tr></thead>\n<tbody>\n";
     for (std::size_t frame_index = 0; frame_index < thread.frames.size();
          ++frame_index) {
       const CrashFrame& frame = thread.frames[frame_index];
@@ -387,7 +422,7 @@ footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 3
       out += "</tr>\n";
     }
     if (thread.frames.empty()) {
-      out += "<tr><td colspan=\"5\" class=\"muted\">no frames</td></tr>\n";
+      out += "<tr><td colspan=\"5\" class=\"muted\">无栈帧</td></tr>\n";
     }
     out += "</tbody>\n</table>\n";
     if (!primary) {
@@ -398,7 +433,7 @@ footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 3
 
   // Annotations.
   if (!report.annotations.empty()) {
-    out += "<section class=\"card\">\n<h2>Application state</h2>\n<div class=\"grid\">\n";
+    out += "<section class=\"card\">\n<h2>应用状态</h2>\n<div class=\"grid\">\n";
     for (const auto& item : report.annotations) {
       field(item.first.c_str(), item.second);
     }
@@ -407,32 +442,32 @@ footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 3
 
   // Modules.
   if (!report.modules.empty()) {
-    out += "<section class=\"card\">\n<h2>Modules (" +
-           std::to_string(report.modules.size()) + ")</h2>\n<details><summary>show</summary>\n";
-    out += "<table>\n<thead><tr><th>Module</th><th>Base</th><th>Size</th>"
-           "<th>Symbols</th></tr></thead>\n<tbody>\n";
+    out += "<section class=\"card\">\n<h2>模块（" +
+           std::to_string(report.modules.size()) + "）</h2>\n<details><summary>展开</summary>\n";
+    out += "<table>\n<thead><tr><th>模块</th><th>基址</th><th>大小</th>"
+           "<th>符号</th></tr></thead>\n<tbody>\n";
     for (const CrashModule& module : report.modules) {
       out += "<tr><td class=\"fn\">" + escape_html(module.name) + "</td>";
       out += "<td class=\"addr\">" + escape_html(hex_padded(module.base)) + "</td>";
       out += "<td class=\"addr\">" + escape_html(hex(module.size)) + "</td>";
       out += "<td>";
-      out += module.image_found ? "<span style=\"color:var(--ok)\">image found</span>"
-                                : "<span class=\"muted\">image missing</span>";
+      out += module.image_found ? "<span style=\"color:var(--ok)\">已找到映像</span>"
+                                : "<span class=\"muted\">映像缺失</span>";
       out += "</td></tr>\n";
     }
     out += "</tbody>\n</table>\n</details>\n</section>\n";
   }
 
-  // Notes.
+  // 诊断说明。
   if (!report.notes.empty()) {
-    out += "<section class=\"card\">\n<h2>Notes</h2>\n<ul class=\"notes\">\n";
+    out += "<section class=\"card\">\n<h2>诊断说明</h2>\n<ul class=\"notes\">\n";
     for (const std::string& note : report.notes) {
       out += "<li>" + escape_html(note) + "</li>\n";
     }
     out += "</ul>\n</section>\n";
   }
 
-  out += "<footer>generated by apparch crash analyzer &middot; ";
+  out += "<footer>由 apparch 崩溃分析器生成 &middot; ";
   out += escape_html(report.generated_at);
   out += "</footer>\n</div>\n</body>\n</html>\n";
   return out;
