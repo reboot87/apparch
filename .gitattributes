@@ -1,0 +1,11 @@
+# Shell scripts must keep LF even when cloned on Windows, otherwise bash
+# sees a CR in the shebang and fails to start.
+*.sh text eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+
+# Binary artifacts that must never be line-ending normalised.
+*.dmp binary
+*.pdb binary
+*.exe binary
+*.dll binary
