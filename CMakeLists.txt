@@ -65,6 +65,10 @@ option(APPARCH_FORMAT_BACKEND "Use builtin format instead of fmt" OFF)
 option(APPARCH_LOG_BACKEND "Use builtin log instead of spdlog" OFF)
 option(APPARCH_JSON_BACKEND "Use builtin json instead of nlohmann" OFF)
 
+# std::thread needs pthread on POSIX; Threads::Threads is a no-op on Windows.
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+
 # Layers: foundation <- platform/domain <- application <- ui
 add_subdirectory(src/foundation)
 add_subdirectory(src/platform)

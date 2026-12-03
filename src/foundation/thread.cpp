@@ -22,23 +22,36 @@ ThreadPool::ThreadPool(std::size_t thread_count) {
   }
 }
 
-ThreadPool::~ThreadPool() {
+ThreadPool::~ThreadPool() { shutdown(); }
+
+void ThreadPool::post(std::function<void()> task) {
+  if (!task) return;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_) return;
+    tasks_.push(std::move(task));
+  }
+  cv_.notify_one();
+}
+
+void ThreadPool::shutdown() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_) {
+      // Workers already joined (or joining); nothing to do.
+      return;
+    }
     stop_ = true;
   }
   cv_.notify_all();
   for (std::thread& worker : workers_) {
-    worker.join();
+    if (worker.joinable()) worker.join();
   }
 }
 
-void ThreadPool::post(std::function<void()> task) {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    tasks_.push(std::move(task));
-  }
-  cv_.notify_one();
+bool ThreadPool::stopped() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return stop_;
 }
 
 }  // namespace apparch::foundation

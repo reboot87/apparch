@@ -25,6 +25,7 @@ add_library(apparch_foundation STATIC
   ${APPARCH_JSON_SOURCE}
   string.cpp
   path.cpp
+  process.cpp
   thread.cpp
   config.cpp
   id.cpp
@@ -33,6 +34,9 @@ add_library(apparch_foundation STATIC
 )
 
 target_include_directories(apparch_foundation PUBLIC "${CMAKE_SOURCE_DIR}/src")
+# std::thread in thread.cpp needs pthread on POSIX. PUBLIC so consumers that
+# use Event/std::thread through our headers pick up the link flag too.
+target_link_libraries(apparch_foundation PUBLIC Threads::Threads)
 
 if(APPARCH_LOG_BACKEND STREQUAL "1")
   find_package(spdlog CONFIG REQUIRED)

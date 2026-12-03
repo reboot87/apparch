@@ -3,6 +3,7 @@
 #include "detail/crash_state.hpp"
 
 #include "foundation/env.hpp"
+#include "foundation/file.hpp"
 #include "foundation/json.hpp"
 #include "foundation/time.hpp"
 
@@ -175,12 +176,7 @@ std::string make_dump_name(std::string_view app_name, unsigned long pid,
 }
 
 std::string read_file(const std::filesystem::path& path) {
-  std::ifstream stream(path, std::ios::binary);
-  if (!stream) {
-    return {};
-  }
-  return std::string(std::istreambuf_iterator<char>(stream),
-                     std::istreambuf_iterator<char>());
+  return foundation::read_file(path);
 }
 
 bool write_sidecar(const std::filesystem::path& dump_path,

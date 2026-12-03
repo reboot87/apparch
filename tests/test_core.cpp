@@ -10,17 +10,23 @@
 #include "foundation/json.hpp"
 #include "foundation/log.hpp"
 #include "foundation/log_format.hpp"
+#include "foundation/process.hpp"
 #include "foundation/result.hpp"
 #include "foundation/scope.hpp"
 #include "foundation/string.hpp"
 #include "foundation/test.hpp"
+#include "foundation/thread.hpp"
 #include "foundation/time.hpp"
 #include "platform/store_factory.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 using namespace apparch;
 
@@ -113,6 +119,76 @@ APPARCH_TEST_CASE("event and scope") {
     auto guard = foundation::make_scope_guard([&cleanup]() { cleanup = 1; });
   }
   APPARCH_CHECK_EQ(cleanup, 1);
+}
+
+APPARCH_TEST_CASE("event scoped connection and reentrancy") {
+  foundation::Event<int> event;
+  int a = 0;
+  int b = 0;
+
+  // connect()'s return can be ignored (connection stays alive);
+  // connect_scoped() disconnects on destruction / move.
+  event.connect([&a](int value) { a += value; });
+  APPARCH_CHECK_EQ(event.size(), 1U);
+  {
+    auto scoped = event.connect_scoped([&a](int value) { a += value; });
+    APPARCH_CHECK(scoped.connected());
+    APPARCH_CHECK_EQ(event.size(), 2U);
+    event.emit(5);
+    APPARCH_CHECK_EQ(a, 10);
+  }
+  APPARCH_CHECK_EQ(event.size(), 1U);
+  event.disconnect_all();
+  APPARCH_CHECK_EQ(event.size(), 0U);
+  event.emit(5);
+  APPARCH_CHECK_EQ(a, 10);  // no further calls after disconnect_all
+
+  // Connecting/disconnecting from inside a handler must not invalidate
+  // iteration, and the new handler fires on the NEXT emit only.
+  foundation::Event<int>::ScopedConnection late;
+  event.connect([&](int value) {
+    b += value;
+    if (b == 2) {
+      event.disconnect_all();
+      late = event.connect_scoped([&a](int v) { a += v; });
+    }
+  });
+  event.emit(2);  // handler runs, disconnects all, connects 'late'
+  APPARCH_CHECK_EQ(b, 2);
+  APPARCH_CHECK_EQ(event.size(), 1U);
+  event.emit(7);  // only 'late' handler fires now (a was 10)
+  APPARCH_CHECK_EQ(a, 17);
+  late.disconnect();
+  APPARCH_CHECK_EQ(event.size(), 0U);
+}
+
+APPARCH_TEST_CASE("event concurrent emit and connect") {
+  foundation::Event<> event;
+  std::atomic<int> calls{0};
+  // Keep a connection alive for the whole test.
+  auto keep = event.connect([&calls]() { ++calls; });
+
+  constexpr int kThreads = 4;
+  constexpr int kRounds = 200;
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&]() {
+      for (int i = 0; i < kRounds; ++i) {
+        event.emit();
+      }
+    });
+  }
+  // Another thread churns connections while emits are in flight.
+  threads.emplace_back([&]() {
+    for (int i = 0; i < kRounds; ++i) {
+      auto temp = event.connect([]() {});
+      event.emit();
+      temp.disconnect();
+    }
+  });
+  for (auto& thread : threads) thread.join();
+  APPARCH_CHECK(calls.load() > 0);
+  APPARCH_CHECK(event.size() == 1U);  // only 'keep' remains
 }
 
 APPARCH_TEST_CASE("storage and workspace") {
@@ -395,6 +471,67 @@ APPARCH_TEST_CASE("json escapes and errors") {
   APPARCH_CHECK(!foundation::JsonValue::parse("[1,]").ok());
   APPARCH_CHECK(!foundation::JsonValue::parse("true false").ok());
   APPARCH_CHECK(!foundation::JsonValue::parse("\"\\uD800\"").ok());
+}
+
+APPARCH_TEST_CASE("foundation file read write and hex bytes") {
+  const auto root = std::filesystem::temp_directory_path() / "apparch-file-tests";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  auto cleanup = foundation::make_scope_guard(
+      [&root]() { std::filesystem::remove_all(root); });
+
+  const auto text_path = root / "nested" / "text.bin";
+  // 13 bytes: "hello" + NUL + 0xff + " bytes"
+  const std::string payload("hello\x00\xff bytes", 13);
+  bool ok = false;
+  (void)foundation::read_file(text_path, ok);
+  APPARCH_CHECK(!ok);  // missing file reports failure
+  APPARCH_CHECK(foundation::write_file(text_path, payload));
+  APPARCH_CHECK_EQ(foundation::read_file(text_path, ok), payload);
+  APPARCH_CHECK(ok);
+  APPARCH_CHECK_EQ(foundation::hex_bytes(payload),
+                   std::string("68656c6c6f00ff206279746573"));
+
+  const std::uint8_t raw[3] = {0x00U, 0xABU, 0xFFU};
+  APPARCH_CHECK_EQ(foundation::hex_bytes(raw, 3U), std::string("00abff"));
+}
+
+APPARCH_TEST_CASE("foundation process info") {
+  APPARCH_CHECK(foundation::process_id() > 0U);
+  // On Linux the executable is the test binary; on other platforms the name
+  // may be unavailable, so only check it is not a path.
+  const std::string name = foundation::process_name();
+  APPARCH_CHECK(name.find('/') == std::string::npos);
+  APPARCH_CHECK(name.find('\\') == std::string::npos);
+  APPARCH_CHECK(foundation::hardware_concurrency() <= 1024U);
+}
+
+APPARCH_TEST_CASE("thread pool submit and shutdown") {
+  {
+    foundation::ThreadPool pool(2U);
+    auto a = pool.submit([]() { return 6 * 7; });
+    auto b = pool.submit([]() { return std::string("ok"); });
+    auto c = pool.submit([]() { throw std::runtime_error("expected"); return 1; });
+    APPARCH_CHECK_EQ(a.get(), 42);
+    APPARCH_CHECK_EQ(b.get(), std::string("ok"));
+    bool threw = false;
+    try {
+      (void)c.get();
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    APPARCH_CHECK(threw);
+    APPARCH_CHECK(!pool.stopped());
+    pool.shutdown();
+    APPARCH_CHECK(pool.stopped());
+    pool.shutdown();  // idempotent
+  }
+  // Tasks posted after shutdown are dropped, not hung.
+  foundation::ThreadPool stopped(1U);
+  stopped.shutdown();
+  bool ran = false;
+  stopped.post([&ran]() { ran = true; });
+  APPARCH_CHECK(!ran);
 }
 
 int main() { return foundation::test::run_all(); }
