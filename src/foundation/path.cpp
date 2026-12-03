@@ -1,17 +1,19 @@
 #include "path.hpp"
 
-#include <cstdlib>
+#include "foundation/env.hpp"
 
 namespace apparch::foundation {
 
 std::filesystem::path data_dir(std::string_view app_name) {
   const std::string name(app_name);
 #if defined(_WIN32)
-  if (const char* local = std::getenv("LOCALAPPDATA")) {
+  const std::string local = get_env("LOCALAPPDATA");
+  if (!local.empty()) {
     return std::filesystem::path(local) / name;
   }
 #else
-  if (const char* home = std::getenv("HOME")) {
+  const std::string home = get_env("HOME");
+  if (!home.empty()) {
     return std::filesystem::path(home) / ("." + name);
   }
 #endif

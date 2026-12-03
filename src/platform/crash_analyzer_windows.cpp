@@ -2,6 +2,7 @@
 
 #include "detail/crash_state.hpp"
 
+#include "foundation/env.hpp"
 #include "foundation/format.hpp"
 #include "foundation/json.hpp"
 #include "foundation/time.hpp"
@@ -30,24 +31,6 @@
 
 namespace apparch::platform {
 namespace {
-
-// MSVC deprecates getenv (C4996) and /WX turns that into an error, so read the
-// variable through _dupenv_s there.
-std::string read_env(const char* name) {
-#if defined(_MSC_VER)
-  char* buffer = nullptr;
-  std::size_t length = 0;
-  if (_dupenv_s(&buffer, &length, name) != 0 || buffer == nullptr) {
-    return {};
-  }
-  std::string value(buffer);
-  std::free(buffer);
-  return value;
-#else
-  const char* value = std::getenv(name);
-  return value != nullptr ? std::string(value) : std::string();
-#endif
-}
 
 constexpr std::size_t kMaxFrames = 64;
 
@@ -421,7 +404,7 @@ std::string run_and_capture(const std::string& command) {
 class Addr2Line {
  public:
   Addr2Line() {
-    const std::string configured = read_env("APPARCH_ADDR2LINE");
+    const std::string configured = foundation::get_env("APPARCH_ADDR2LINE");
     if (!configured.empty()) {
       tools_.push_back(configured);
       return;
@@ -559,7 +542,7 @@ class Symbolizer {
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES |
                   SYMOPT_FAIL_CRITICAL_ERRORS);
 
-    std::string search_path = read_env("_NT_SYMBOL_PATH");
+    std::string search_path = foundation::get_env("_NT_SYMBOL_PATH");
     for (const CrashModule& module : modules) {
       if (!module.image_found) {
         continue;

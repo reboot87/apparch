@@ -231,12 +231,13 @@ jobs:
           $toolchain = Get-ChildItem -Path build/crashpad -Recurse -Filter conan_toolchain.cmake |
             Select-Object -First 1
           if (-not $toolchain) { throw "conan_toolchain.cmake was not generated" }
-          cmake -S . -B build/crashpad -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
+          # Do not override the generator: the Conan toolchain also sets
+          # CMAKE_GENERATOR_PLATFORM=x64, which Ninja rejects.
+          cmake -S . -B build/crashpad `
             "-DCMAKE_TOOLCHAIN_FILE=$($toolchain.FullName)"
 
       - name: Build the crash module
-        run: cmake --build build/crashpad --target apparch_platform
+        run: cmake --build build/crashpad --target apparch_platform --config Release
 
       - name: Confirm the Crashpad backend is compiled in
         shell: pwsh
