@@ -70,6 +70,11 @@ foreach(candidate IN LISTS candidates)
   endif()
 
   get_filename_component(name "${candidate}" NAME)
+  # MSVC writes one vc140.pdb per CMakeFiles directory; it is an incremental
+  # build artifact, not a symbol file needed by the analyzer.
+  if(name STREQUAL "vc140.pdb")
+    continue()
+  endif()
   get_filename_component(extension "${candidate}" EXT)
   string(TOLOWER "${extension}" extension)
   if(NOT extension STREQUAL "" AND
@@ -118,10 +123,17 @@ foreach(candidate IN LISTS candidates)
   endif()
 
   if(kind STREQUAL "pdb")
+    # PDB names repeat across targets, so prefix with a hash of the source
+    # path to keep every symbol file in the archive.
+    file_sha256(path_hash "${candidate}")
+    string(SUBSTRING "${path_hash}" 0 12 hash_prefix)
+    set(pdb_dest "${hash_prefix}-${name}")
     execute_process(
-      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${candidate}" "${APPARCH_SYMBOL_DIR}/${name}"
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${candidate}" "${APPARCH_SYMBOL_DIR}/${pdb_dest}"
       OUTPUT_QUIET
       ERROR_QUIET)
+    set(debug_rel "${pdb_dest}")
+    file_sha256(debug_hash "${APPARCH_SYMBOL_DIR}/${pdb_dest}")
   endif()
 
   escape_json(j_name "${name}")
