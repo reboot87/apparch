@@ -1,10 +1,10 @@
 #include "crash_analyzer.hpp"
 
-#include "foundation/file.hpp"
-#include "foundation/format.hpp"
-#include "foundation/hex.hpp"
-#include "foundation/json.hpp"
-#include "foundation/string.hpp"
+#include "foundation/system/file.hpp"
+#include "foundation/text/format.hpp"
+#include "foundation/text/hex.hpp"
+#include "foundation/text/json.hpp"
+#include "foundation/text/string.hpp"
 
 #include <algorithm>
 #include <cstdio>

@@ -1,4 +1,4 @@
-#include "log.hpp"
+#include "foundation/diagnostics/log.hpp"
 
 #include <algorithm>
 #include <cstdio>

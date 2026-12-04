@@ -1,6 +1,6 @@
-#include "json.hpp"
+#include "foundation/text/json.hpp"
 
-#include "foundation/detail/json_tree.hpp"
+#include "foundation/text/detail/json_tree.hpp"
 
 #include <cmath>
 #include <cstdint>

@@ -1,5 +1,5 @@
-#include "foundation/scope.hpp"
-#include "foundation/test.hpp"
+#include "foundation/core/scope.hpp"
+#include "foundation/diagnostics/test.hpp"
 #include "platform/crash_analyzer.hpp"
 #include "platform/crash_handler.hpp"
 

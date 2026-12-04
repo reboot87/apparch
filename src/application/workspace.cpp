@@ -1,7 +1,7 @@
 #include "workspace.hpp"
 
-#include "foundation/assert.hpp"
-#include "foundation/id.hpp"
+#include "foundation/core/assert.hpp"
+#include "foundation/system/id.hpp"
 
 namespace apparch::application {
 

@@ -6,8 +6,8 @@
 #include <vector>
 
 #include "domain/note.hpp"
-#include "foundation/log.hpp"
-#include "foundation/result.hpp"
+#include "foundation/diagnostics/log.hpp"
+#include "foundation/core/result.hpp"
 
 namespace apparch::application {
 

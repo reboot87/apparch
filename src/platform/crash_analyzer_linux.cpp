@@ -3,10 +3,10 @@
 #include "detail/crash_state.hpp"
 #include "detail/minidump_format.hpp"
 
-#include "foundation/bytes.hpp"
-#include "foundation/format.hpp"
-#include "foundation/json.hpp"
-#include "foundation/time.hpp"
+#include "foundation/core/bytes.hpp"
+#include "foundation/text/format.hpp"
+#include "foundation/text/json.hpp"
+#include "foundation/system/time.hpp"
 
 #include <algorithm>
 #include <chrono>

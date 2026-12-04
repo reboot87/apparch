@@ -2,8 +2,8 @@
 
 #include "detail/crash_state.hpp"
 
-#include "foundation/log_format.hpp"
-#include "foundation/path.hpp"
+#include "foundation/diagnostics/log_format.hpp"
+#include "foundation/system/path.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX

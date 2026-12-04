@@ -1,9 +1,9 @@
 #include "application/kv_note_repository.hpp"
 #include "application/workspace.hpp"
-#include "foundation/config.hpp"
-#include "foundation/log.hpp"
-#include "foundation/log_format.hpp"
-#include "foundation/path.hpp"
+#include "foundation/system/config.hpp"
+#include "foundation/diagnostics/log.hpp"
+#include "foundation/diagnostics/log_format.hpp"
+#include "foundation/system/path.hpp"
 #if APPARCH_ENABLE_CRASH
 #include "platform/crash_handler.hpp"
 #endif

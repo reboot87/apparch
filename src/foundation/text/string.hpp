@@ -32,4 +32,11 @@ std::size_t utf8_length(std::string_view input) noexcept;
 std::string url_encode(std::string_view input);
 std::string url_decode(std::string_view input);
 
+// Additional case / whitespace helpers.
+std::string to_upper(std::string_view input);
+std::string ltrim(std::string_view input);
+std::string rtrim(std::string_view input);
+std::size_t replace_all(std::string& input, std::string_view from,
+                        std::string_view to);
+
 }  // namespace apparch::foundation

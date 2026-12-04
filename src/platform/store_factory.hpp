@@ -3,8 +3,8 @@
 #include <filesystem>
 #include <memory>
 
-#include "foundation/config.hpp"
-#include "foundation/log.hpp"
+#include "foundation/system/config.hpp"
+#include "foundation/diagnostics/log.hpp"
 #include "kv_store.hpp"
 
 namespace apparch::platform {

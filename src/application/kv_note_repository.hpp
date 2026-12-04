@@ -4,7 +4,7 @@
 #include <string>
 
 #include "domain/note.hpp"
-#include "foundation/log.hpp"
+#include "foundation/diagnostics/log.hpp"
 #include "platform/kv_store.hpp"
 
 namespace apparch::application {

@@ -2,7 +2,7 @@
 
 #include "detail/crash_state.hpp"
 
-#include "foundation/log_format.hpp"
+#include "foundation/diagnostics/log_format.hpp"
 
 // Fallback backend for platforms without a crash capture implementation yet
 // (Linux, macOS, Android). The API stays identical, so call sites do not need

@@ -1,7 +1,7 @@
 #include "kv_note_repository.hpp"
 
-#include "foundation/assert.hpp"
-#include "foundation/string.hpp"
+#include "foundation/core/assert.hpp"
+#include "foundation/text/string.hpp"
 
 namespace apparch::application {
 

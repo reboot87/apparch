@@ -1,6 +1,6 @@
-#include "format.hpp"
+#include "foundation/text/format.hpp"
 
-#include "format_arg.hpp"
+#include "foundation/text/format_arg.hpp"
 
 #include <initializer_list>
 #include <string>
@@ -12,7 +12,7 @@
 #include <fmt/args.h>
 #include <fmt/format.h>
 #else
-#include "detail/format_builtin.hpp"
+#include "foundation/text/detail/format_builtin.hpp"
 #include <sstream>
 #endif
 

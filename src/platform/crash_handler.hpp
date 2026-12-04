@@ -1,7 +1,7 @@
 #pragma once
 
-#include "foundation/log.hpp"
-#include "foundation/result.hpp"
+#include "foundation/diagnostics/log.hpp"
+#include "foundation/core/result.hpp"
 
 #include <cstddef>
 #include <filesystem>

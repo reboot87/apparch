@@ -1,4 +1,4 @@
-#include "foundation/log.hpp"
+#include "foundation/diagnostics/log.hpp"
 #include "platform/crash_handler.hpp"
 
 #include <cstdio>

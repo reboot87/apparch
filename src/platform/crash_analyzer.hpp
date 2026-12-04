@@ -1,6 +1,6 @@
 #pragma once
 
-#include "foundation/result.hpp"
+#include "foundation/core/result.hpp"
 
 #include <cstddef>
 #include <cstdint>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "foundation/format_arg.hpp"
+#include "foundation/text/format_arg.hpp"
 
 #include <initializer_list>
 #include <string>

@@ -2,11 +2,11 @@
 
 #include "detail/crash_state.hpp"
 
-#include "foundation/env.hpp"
-#include "foundation/format.hpp"
-#include "foundation/hex.hpp"
-#include "foundation/json.hpp"
-#include "foundation/time.hpp"
+#include "foundation/system/env.hpp"
+#include "foundation/text/format.hpp"
+#include "foundation/text/hex.hpp"
+#include "foundation/text/json.hpp"
+#include "foundation/system/time.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX

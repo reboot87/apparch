@@ -1,8 +1,8 @@
 #include "store_factory.hpp"
 
-#include "foundation/assert.hpp"
-#include "foundation/log.hpp"
-#include "foundation/log_format.hpp"
+#include "foundation/core/assert.hpp"
+#include "foundation/diagnostics/log.hpp"
+#include "foundation/diagnostics/log_format.hpp"
 
 #if defined(APPARCH_HAS_SQLITE)
 #include "sqlite_kv_store.hpp"

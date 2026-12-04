@@ -1,4 +1,4 @@
-#include "log.hpp"
+#include "foundation/diagnostics/log.hpp"
 
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/null_sink.h>

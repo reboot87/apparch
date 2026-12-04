@@ -1,4 +1,4 @@
-#include "string.hpp"
+#include "foundation/text/string.hpp"
 
 #include <cctype>
 
@@ -24,6 +24,45 @@ std::string to_lower(std::string_view input) {
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   }
   return result;
+}
+
+std::string to_upper(std::string_view input) {
+  std::string result(input);
+  for (char& c : result) {
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  return result;
+}
+
+std::string ltrim(std::string_view input) {
+  std::size_t first = 0;
+  while (first < input.size() &&
+         std::isspace(static_cast<unsigned char>(input[first])) != 0) {
+    ++first;
+  }
+  return std::string(input.substr(first));
+}
+
+std::string rtrim(std::string_view input) {
+  std::size_t last = input.size();
+  while (last > 0 &&
+         std::isspace(static_cast<unsigned char>(input[last - 1])) != 0) {
+    --last;
+  }
+  return std::string(input.substr(0, last));
+}
+
+std::size_t replace_all(std::string& input, std::string_view from,
+                        std::string_view to) {
+  if (from.empty()) return 0U;
+  std::size_t count = 0;
+  std::size_t at = 0;
+  while ((at = input.find(from.data(), at, from.size())) != std::string::npos) {
+    input.replace(at, from.size(), to.data(), to.size());
+    at += to.size();
+    ++count;
+  }
+  return count;
 }
 
 std::string pad_left(std::string_view input, std::size_t width, char fill) {

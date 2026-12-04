@@ -3,8 +3,8 @@
 #include <string_view>
 #include <utility>
 
-#include "foundation/format.hpp"
-#include "foundation/log.hpp"
+#include "foundation/text/format.hpp"
+#include "foundation/diagnostics/log.hpp"
 
 namespace apparch::foundation {
 

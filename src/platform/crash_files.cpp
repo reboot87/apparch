@@ -2,10 +2,10 @@
 
 #include "detail/crash_state.hpp"
 
-#include "foundation/env.hpp"
-#include "foundation/file.hpp"
-#include "foundation/json.hpp"
-#include "foundation/time.hpp"
+#include "foundation/system/env.hpp"
+#include "foundation/system/file.hpp"
+#include "foundation/text/json.hpp"
+#include "foundation/system/time.hpp"
 
 #include <algorithm>
 #include <cctype>

@@ -1,4 +1,4 @@
-#include "config.hpp"
+#include "foundation/system/config.hpp"
 
 #include <fstream>
 

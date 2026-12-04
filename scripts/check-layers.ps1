@@ -23,9 +23,11 @@ foreach ($layer in $layers) {
     foreach ($match in $matches) {
       $target = $match.Groups[1].Value
       if (-not $index.ContainsKey($target)) { continue }
-      if ($index[$target] -ge $index[$layer]) {
+      # Same-layer includes are legal (e.g. foundation/text/json.cpp includes
+      # foundation/text/json.hpp). Only higher layers are forbidden.
+      if ($index[$target] -gt $index[$layer]) {
         $relative = $file.FullName.Substring($root.Length + 1)
-        $violations += "$relative -> $target/ (same or higher layer)"
+        $violations += "$relative -> $target/ (higher layer)"
       }
     }
   }

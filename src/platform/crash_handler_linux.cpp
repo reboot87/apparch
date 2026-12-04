@@ -3,9 +3,9 @@
 #include "detail/crash_state.hpp"
 #include "detail/minidump_format.hpp"
 
-#include "foundation/format.hpp"
-#include "foundation/log_format.hpp"
-#include "foundation/path.hpp"
+#include "foundation/text/format.hpp"
+#include "foundation/diagnostics/log_format.hpp"
+#include "foundation/system/path.hpp"
 
 #include <atomic>
 #include <csignal>

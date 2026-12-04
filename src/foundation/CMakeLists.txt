@@ -3,9 +3,9 @@ set(APPARCH_LOG_BACKEND "0" CACHE STRING
 set_property(CACHE APPARCH_LOG_BACKEND PROPERTY STRINGS "0" "1")
 
 if(APPARCH_LOG_BACKEND STREQUAL "1")
-  set(APPARCH_LOG_SOURCE log_spdlog.cpp)
+  set(APPARCH_LOG_SOURCE diagnostics/log_spdlog.cpp)
 else()
-  set(APPARCH_LOG_SOURCE log_builtin.cpp)
+  set(APPARCH_LOG_SOURCE diagnostics/log_builtin.cpp)
 endif()
 
 set(APPARCH_JSON_BACKEND "0" CACHE STRING
@@ -13,24 +13,26 @@ set(APPARCH_JSON_BACKEND "0" CACHE STRING
 set_property(CACHE APPARCH_JSON_BACKEND PROPERTY STRINGS "0" "1")
 
 if(APPARCH_JSON_BACKEND STREQUAL "1")
-  set(APPARCH_JSON_SOURCE json_nlohmann.cpp)
+  set(APPARCH_JSON_SOURCE text/json_nlohmann.cpp)
 else()
-  set(APPARCH_JSON_SOURCE json.cpp)
+  set(APPARCH_JSON_SOURCE text/json.cpp)
 endif()
 
+# Sources are grouped by the category directories defined in FOUNDATION.md.
 add_library(apparch_foundation STATIC
   ${APPARCH_LOG_SOURCE}
-  format.cpp
-  json_common.cpp
+  diagnostics/metrics.cpp
+  text/format.cpp
+  text/json_common.cpp
   ${APPARCH_JSON_SOURCE}
-  string.cpp
-  path.cpp
-  process.cpp
-  thread.cpp
-  config.cpp
-  id.cpp
-  time.cpp
-  file.cpp
+  text/string.cpp
+  system/path.cpp
+  system/process.cpp
+  system/thread.cpp
+  system/config.cpp
+  system/id.cpp
+  system/time.cpp
+  system/file.cpp
 )
 
 target_include_directories(apparch_foundation PUBLIC "${CMAKE_SOURCE_DIR}/src")

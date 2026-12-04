@@ -12,7 +12,7 @@
 #include <variant>
 #include <vector>
 
-#include "foundation/json.hpp"
+#include "foundation/text/json.hpp"
 
 namespace apparch::foundation {
 namespace detail {

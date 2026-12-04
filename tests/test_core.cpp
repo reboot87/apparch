@@ -1,22 +1,28 @@
 #include "application/kv_note_repository.hpp"
 #include "application/workspace.hpp"
-#include "foundation/bytes.hpp"
-#include "foundation/config.hpp"
-#include "foundation/event.hpp"
-#include "foundation/file.hpp"
-#include "foundation/format.hpp"
-#include "foundation/hex.hpp"
-#include "foundation/id.hpp"
-#include "foundation/json.hpp"
-#include "foundation/log.hpp"
-#include "foundation/log_format.hpp"
-#include "foundation/process.hpp"
-#include "foundation/result.hpp"
-#include "foundation/scope.hpp"
-#include "foundation/string.hpp"
-#include "foundation/test.hpp"
-#include "foundation/thread.hpp"
-#include "foundation/time.hpp"
+#include "foundation/core/bit_flags.hpp"
+#include "foundation/core/bytes.hpp"
+#include "foundation/core/noncopyable.hpp"
+#include "foundation/system/config.hpp"
+#include "foundation/diagnostics/event.hpp"
+#include "foundation/diagnostics/metrics.hpp"
+#include "foundation/diagnostics/stopwatch.hpp"
+#include "foundation/system/file.hpp"
+#include "foundation/text/format.hpp"
+#include "foundation/text/base64.hpp"
+#include "foundation/text/hex.hpp"
+#include "foundation/system/id.hpp"
+#include "foundation/system/path.hpp"
+#include "foundation/text/json.hpp"
+#include "foundation/diagnostics/log.hpp"
+#include "foundation/diagnostics/log_format.hpp"
+#include "foundation/system/process.hpp"
+#include "foundation/core/result.hpp"
+#include "foundation/core/scope.hpp"
+#include "foundation/text/string.hpp"
+#include "foundation/diagnostics/test.hpp"
+#include "foundation/system/thread.hpp"
+#include "foundation/system/time.hpp"
 #include "platform/store_factory.hpp"
 
 #include <atomic>
@@ -26,9 +32,14 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace apparch;
+
+// File-scope enum so APPARCH_BIT_FLAGS' free operators are found by ADL.
+enum class TestPerm : unsigned { kRead = 1U, kWrite = 2U, kExec = 4U };
+APPARCH_BIT_FLAGS(TestPerm)
 
 APPARCH_TEST_CASE("string helpers") {
   APPARCH_CHECK_EQ(foundation::trim("  hi \n"), std::string("hi"));
@@ -532,6 +543,121 @@ APPARCH_TEST_CASE("thread pool submit and shutdown") {
   bool ran = false;
   stopped.post([&ran]() { ran = true; });
   APPARCH_CHECK(!ran);
+}
+
+APPARCH_TEST_CASE("core noncopyable and bit flags") {
+  static_assert(!std::is_copy_constructible_v<foundation::Noncopyable>);
+  static_assert(!std::is_copy_assignable_v<foundation::Noncopyable>);
+
+  foundation::Flags<TestPerm> p = TestPerm::kRead | TestPerm::kWrite;
+  APPARCH_CHECK(p.contains(TestPerm::kRead));
+  APPARCH_CHECK(p.contains(TestPerm::kWrite));
+  APPARCH_CHECK(!p.contains(TestPerm::kExec));
+  p |= TestPerm::kExec;
+  APPARCH_CHECK(p.contains(TestPerm::kExec));
+  p &= ~(TestPerm::kWrite | TestPerm::kExec);
+  APPARCH_CHECK(p.contains(TestPerm::kRead));
+  APPARCH_CHECK(!p.contains(TestPerm::kWrite));
+}
+
+APPARCH_TEST_CASE("result combinators") {
+  foundation::Result<int> good(42);
+  foundation::Result<int> bad(foundation::Error{"nope"});
+  APPARCH_CHECK(good.ok());
+  APPARCH_CHECK_EQ(good.value_or(0), 42);
+  APPARCH_CHECK_EQ(bad.value_or(7), 7);
+
+  auto doubled = good.and_then([](int v) -> foundation::Result<int> {
+    return foundation::Result<int>(v * 2);
+  });
+  APPARCH_CHECK(doubled.ok());
+  APPARCH_CHECK_EQ(doubled.value(), 84);
+  auto still_bad = bad.and_then([](int v) -> foundation::Result<int> {
+    return foundation::Result<int>(v * 2);
+  });
+  APPARCH_CHECK(!still_bad.ok());
+
+  auto recovered = bad.or_else([](const foundation::Error&) {
+    return foundation::Result<int>(99);
+  });
+  APPARCH_CHECK(recovered.ok());
+  APPARCH_CHECK_EQ(recovered.value(), 99);
+
+  foundation::Result<void> void_ok;
+  APPARCH_CHECK(void_ok.ok());
+  foundation::Result<void> void_err(foundation::Error{"e"});
+  APPARCH_CHECK(!void_err.ok());
+}
+
+APPARCH_TEST_CASE("text extras: case, trim, replace_all, base64") {
+  APPARCH_CHECK_EQ(foundation::to_upper("aBc"), std::string("ABC"));
+  APPARCH_CHECK_EQ(foundation::ltrim("  hi \t"), std::string("hi \t"));
+  APPARCH_CHECK_EQ(foundation::rtrim("  hi \t"), std::string("  hi"));
+  std::string text = "a-b-a-b";
+  APPARCH_CHECK_EQ(foundation::replace_all(text, "a", "X"), 2U);
+  APPARCH_CHECK_EQ(text, std::string("X-b-X-b"));
+  APPARCH_CHECK_EQ(foundation::replace_all(text, "", "z"), 0U);
+
+  APPARCH_CHECK_EQ(foundation::base64_encode("Man"), std::string("TWFu"));
+  APPARCH_CHECK_EQ(foundation::base64_encode("Ma"), std::string("TWE="));
+  APPARCH_CHECK_EQ(foundation::base64_encode("M"), std::string("TQ=="));
+  std::string decoded;
+  APPARCH_CHECK(foundation::base64_decode("TWFu", decoded));
+  APPARCH_CHECK_EQ(decoded, std::string("Man"));
+  APPARCH_CHECK(!foundation::base64_decode("TWF@", decoded));  // invalid char
+}
+
+APPARCH_TEST_CASE("system file queries and path helpers") {
+  const auto root = std::filesystem::temp_directory_path() / "apparch-sys-tests";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  auto cleanup = foundation::make_scope_guard(
+      [&root]() { std::filesystem::remove_all(root); });
+
+  const auto a = root / "a.txt";
+  APPARCH_CHECK(foundation::write_file(a, "hello"));
+  APPARCH_CHECK(foundation::file_exists(a));
+  APPARCH_CHECK(!foundation::file_exists(root / "missing"));
+  APPARCH_CHECK_EQ(foundation::file_size(a), 5U);
+
+  const auto b = root / "sub" / "b.txt";
+  APPARCH_CHECK(foundation::copy_file(a, b));
+  APPARCH_CHECK_EQ(foundation::read_file(b), std::string("hello"));
+  APPARCH_CHECK(!foundation::copy_file(a, b));  // exists, no overwrite
+  APPARCH_CHECK(foundation::copy_file(a, b, true));
+  const auto c = root / "moved.txt";
+  APPARCH_CHECK(foundation::move_file(b, c));
+  APPARCH_CHECK(!foundation::file_exists(b));
+  APPARCH_CHECK(foundation::file_exists(c));
+
+  const auto p = foundation::expand_home("~/apparch-test");
+  APPARCH_CHECK(p.is_absolute());
+  APPARCH_CHECK(foundation::absolute_lexical("a/../b").filename() == "b");
+}
+
+APPARCH_TEST_CASE("diagnostics stopwatch and metrics") {
+  foundation::Stopwatch watch;
+  APPARCH_CHECK(watch.elapsed_millis() >= 0);
+  watch.reset();
+
+  int finished = 0;
+  {
+    auto sw = foundation::make_scoped_stopwatch(
+        [&finished](std::int64_t) { finished = 1; });
+    APPARCH_CHECK_EQ(finished, 0);
+  }
+  APPARCH_CHECK_EQ(finished, 1);
+
+  foundation::Metrics::clear();
+  foundation::Metrics::increment("events", 3);
+  foundation::Metrics::increment("events", 2);
+  foundation::Metrics::set("gauge", 10);
+  APPARCH_CHECK_EQ(foundation::Metrics::get("events"), 5);
+  APPARCH_CHECK_EQ(foundation::Metrics::get("gauge"), 10);
+  const auto snap = foundation::Metrics::snapshot();
+  APPARCH_CHECK_EQ(snap.size(), 2U);
+  foundation::Metrics::clear();
+  APPARCH_CHECK(foundation::Metrics::snapshot().empty());
 }
 
 int main() { return foundation::test::run_all(); }
