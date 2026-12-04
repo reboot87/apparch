@@ -87,32 +87,50 @@ endif()
 add_executable(apparch_plugin_info tools/plugin_info_main.cpp)
 target_link_libraries(apparch_plugin_info PRIVATE apparch_foundation)
 
+# Decodes an image with a plugin decoder; the end-to-end demo of the drop-in
+# workflow (add a library to the plugin directory, gain a format).
+add_executable(apparch_image_info tools/image_info_main.cpp)
+target_link_libraries(apparch_image_info PRIVATE apparch_platform)
+
 enable_testing()
 add_executable(apparch_tests tests/test_core.cpp)
 target_link_libraries(apparch_tests PRIVATE apparch_application apparch_foundation)
 add_test(NAME apparch_unit_tests COMMAND apparch_tests)
 
-# Test plugins. They speak only the C ABI from foundation/system/plugin_abi.h,
-# so they deliberately do not link apparch_foundation: a plugin that needed the
-# host's C++ runtime would defeat the point of the ABI boundary.
-set(APPARCH_TEST_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugins")
+# Plugins are MODULE libraries collected in one directory: dropping a library
+# there is all a deployment needs to add a feature. They speak only the C ABI
+# headers and deliberately do not link apparch_foundation - a plugin that needed
+# the host's C++ runtime would defeat the point of the ABI boundary.
+set(APPARCH_PLUGIN_OUTPUT_DIR "${CMAKE_BINARY_DIR}/plugins")
+
+# Real plugin: BMP image decoder, used by apparch_image_info and the tests.
+add_library(apparch_image_bmp MODULE plugins/image_bmp/image_bmp.cpp)
+
+# Fixtures for the plugin tests: one valid plugin, one with a mismatched ABI.
 add_library(apparch_test_plugin MODULE tests/test_plugin.cpp)
 add_library(apparch_test_bad_abi_plugin MODULE tests/test_plugin.cpp)
-foreach(plugin_target apparch_test_plugin apparch_test_bad_abi_plugin)
+target_compile_definitions(apparch_test_bad_abi_plugin PRIVATE
+  APPARCH_TEST_PLUGIN_BAD_ABI=1)
+
+foreach(plugin_target
+    apparch_image_bmp
+    apparch_test_plugin
+    apparch_test_bad_abi_plugin)
   target_include_directories(${plugin_target} PRIVATE "${CMAKE_SOURCE_DIR}/src")
   # DLLs land in RUNTIME_OUTPUT_DIRECTORY on Windows while .so/.dylib use
   # LIBRARY_OUTPUT_DIRECTORY; point both at one directory so a single scan of
   # that folder sees every plugin.
   set_target_properties(${plugin_target} PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY "${APPARCH_TEST_PLUGIN_DIR}"
-    RUNTIME_OUTPUT_DIRECTORY "${APPARCH_TEST_PLUGIN_DIR}")
+    LIBRARY_OUTPUT_DIRECTORY "${APPARCH_PLUGIN_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${APPARCH_PLUGIN_OUTPUT_DIR}")
 endforeach()
-target_compile_definitions(apparch_test_bad_abi_plugin PRIVATE
-  APPARCH_TEST_PLUGIN_BAD_ABI=1)
-add_dependencies(apparch_tests apparch_test_plugin apparch_test_bad_abi_plugin)
+
+add_dependencies(apparch_tests
+  apparch_test_plugin apparch_test_bad_abi_plugin apparch_image_bmp)
 target_compile_definitions(apparch_tests PRIVATE
   APPARCH_TEST_PLUGIN_PATH="$<TARGET_FILE:apparch_test_plugin>"
-  APPARCH_TEST_BAD_PLUGIN_PATH="$<TARGET_FILE:apparch_test_bad_abi_plugin>")
+  APPARCH_TEST_BAD_PLUGIN_PATH="$<TARGET_FILE:apparch_test_bad_abi_plugin>"
+  APPARCH_TEST_IMAGE_PLUGIN_PATH="$<TARGET_FILE:apparch_image_bmp>")
 
 if(APPARCH_ENABLE_CRASH)
   # Dump analyzer: apparch_crash_report <dump.dmp> writes text + HTML.

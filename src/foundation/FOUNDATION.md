@@ -111,3 +111,16 @@ apparch_plugin_entry(void) {
 - `create()` 得到的实例必须在插件卸载前 `destroy()`（用 `FeatureHandle` 自动完成），
   因为对象的代码在库里，卸载后再销毁会跳到已释放的内存。
 - `abi_version` 只在删除、重排或改变字段语义时递增。
+
+### 参考实现：图片解码
+
+`platform/image_decoder_abi.h` + `plugins/image_bmp/` 把同一套机制用在图片解码上，
+可作为新插件的模板：
+
+- `plugins/image_bmp/` 只 include 两个 C ABI 头，不链接宿主，实现 24/32 位未压缩
+  BMP（含自底向上/自顶向下翻转、行 4 字节对齐、BGR→RGB）。
+- 宿主侧 `platform/image.hpp` 的 `ImageDecoders::scan(dir)` 复用 `PluginHost`：
+  只保留暴露 `image.decode` 特性的插件，其余插件正常加载但不参与解码；
+  解码器还有自己的 `APPARCH_IMAGE_DECODER_ABI_VERSION`，与插件 ABI 版本独立校验。
+- 插件构建为 MODULE 输出到 `<build>/plugins`，`apparch_image_info <file>` 默认从
+  二进制所在目录找解码器，放进去就能用。

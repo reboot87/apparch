@@ -25,10 +25,12 @@
 #include "foundation/diagnostics/test.hpp"
 #include "foundation/system/thread.hpp"
 #include "foundation/system/time.hpp"
+#include "platform/image.hpp"
 #include "platform/store_factory.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -44,6 +46,63 @@ using namespace apparch;
 // File-scope enum so APPARCH_BIT_FLAGS' free operators are found by ADL.
 enum class TestPerm : unsigned { kRead = 1U, kWrite = 2U, kExec = 4U };
 APPARCH_BIT_FLAGS(TestPerm)
+
+namespace {
+
+void put_u16(std::vector<std::uint8_t>& out, std::size_t offset,
+             std::uint16_t value) {
+  out[offset] = static_cast<std::uint8_t>(value & 0xFFU);
+  out[offset + 1] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+}
+
+void put_u32(std::vector<std::uint8_t>& out, std::size_t offset,
+             std::uint32_t value) {
+  out[offset] = static_cast<std::uint8_t>(value & 0xFFU);
+  out[offset + 1] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+  out[offset + 2] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
+  out[offset + 3] = static_cast<std::uint8_t>((value >> 24U) & 0xFFU);
+}
+
+// Builds an uncompressed 24-bit BMP in memory so the test needs no fixture.
+// Pixel (x, y) carries R = 200 + x, G = 20 * y, B = 30 * x, which makes a wrong
+// row order or a channel swap visible in the assertions.
+std::vector<std::uint8_t> make_test_bmp(std::uint32_t width,
+                                        std::uint32_t height, bool top_down) {
+  constexpr std::uint32_t kBytesPerPixel = 3U;
+  constexpr std::uint32_t kPixelOffset = 54U;
+  const std::uint32_t stride = ((width * kBytesPerPixel) + 3U) / 4U * 4U;
+  std::vector<std::uint8_t> bytes(
+      kPixelOffset + static_cast<std::size_t>(stride) * height, 0U);
+
+  bytes[0] = 'B';
+  bytes[1] = 'M';
+  put_u32(bytes, 2U, static_cast<std::uint32_t>(bytes.size()));
+  put_u32(bytes, 10U, kPixelOffset);
+  put_u32(bytes, 14U, 40U);  // BITMAPINFOHEADER
+  put_u32(bytes, 18U, width);
+  put_u32(bytes, 22U,
+          top_down ? static_cast<std::uint32_t>(
+                         -static_cast<std::int32_t>(height))
+                   : height);
+  put_u16(bytes, 26U, 1U);   // planes
+  put_u16(bytes, 28U, 24U);  // bits per pixel
+  put_u32(bytes, 30U, 0U);   // BI_RGB
+  put_u32(bytes, 34U, stride * height);
+
+  for (std::uint32_t y = 0; y < height; ++y) {
+    const std::uint32_t stored_y = top_down ? y : (height - 1U - y);
+    for (std::uint32_t x = 0; x < width; ++x) {
+      const std::size_t offset =
+          kPixelOffset + static_cast<std::size_t>(stored_y) * stride + x * 3U;
+      bytes[offset + 0] = static_cast<std::uint8_t>(30U * x);   // B
+      bytes[offset + 1] = static_cast<std::uint8_t>(20U * y);   // G
+      bytes[offset + 2] = static_cast<std::uint8_t>(200U + x);  // R
+    }
+  }
+  return bytes;
+}
+
+}  // namespace
 
 APPARCH_TEST_CASE("string helpers") {
   APPARCH_CHECK_EQ(foundation::trim("  hi \n"), std::string("hi"));
@@ -781,6 +840,71 @@ APPARCH_TEST_CASE("shared library and plugin host") {
 #endif
 
   std::filesystem::remove_all(scratch);
+}
+
+APPARCH_TEST_CASE("image decoder plugin") {
+#if defined(APPARCH_TEST_IMAGE_PLUGIN_PATH)
+  const std::filesystem::path plugin_path(APPARCH_TEST_IMAGE_PLUGIN_PATH);
+
+  const std::vector<std::uint8_t> bottom_up = make_test_bmp(4U, 3U, false);
+  const std::vector<std::uint8_t> top_down = make_test_bmp(4U, 3U, true);
+
+  platform::ImageDecoders decoders =
+      platform::ImageDecoders::scan(plugin_path.parent_path());
+  APPARCH_CHECK(decoders.size() >= 1U);
+  // The non-image plugin in the same directory is loaded but offers no decoder.
+  APPARCH_CHECK(decoders.host().find("test") != nullptr);
+  APPARCH_CHECK(decoders.find("counter") == nullptr);
+
+  const platform::ImageDecoder* decoder = decoders.find("bmp");
+  APPARCH_CHECK(decoder != nullptr);
+  if (decoder == nullptr) {
+    return;
+  }
+  APPARCH_CHECK(decoder->can_decode(bottom_up.data(), bottom_up.size()));
+
+  auto image = decoder->decode(bottom_up);
+  APPARCH_CHECK(image.ok());
+  if (!image.ok()) {
+    return;
+  }
+  APPARCH_CHECK_EQ(image.value().width, 4U);
+  APPARCH_CHECK_EQ(image.value().height, 3U);
+  APPARCH_CHECK_EQ(image.value().channels, 3U);
+  APPARCH_CHECK_EQ(image.value().pixels.size(), 36U);
+
+  const std::uint8_t* origin = image.value().at(0U, 0U);
+  APPARCH_CHECK(origin != nullptr);
+  if (origin != nullptr) {
+    APPARCH_CHECK(origin[0] == 200U);  // R
+    APPARCH_CHECK(origin[1] == 0U);    // G
+    APPARCH_CHECK(origin[2] == 0U);    // B
+  }
+  const std::uint8_t* far_corner = image.value().at(3U, 2U);
+  APPARCH_CHECK(far_corner != nullptr);
+  if (far_corner != nullptr) {
+    APPARCH_CHECK(far_corner[0] == 203U);
+    APPARCH_CHECK(far_corner[1] == 40U);
+    APPARCH_CHECK(far_corner[2] == 90U);
+  }
+
+  // A negative height means top-down storage; the result must be identical.
+  auto flipped = decoder->decode(top_down);
+  APPARCH_CHECK(flipped.ok());
+  if (flipped.ok()) {
+    APPARCH_CHECK(flipped.value().pixels == image.value().pixels);
+  }
+
+  // Content sniffing picks the decoder without naming it.
+  APPARCH_CHECK(decoders.detect(bottom_up.data(), bottom_up.size()) != nullptr);
+  APPARCH_CHECK(decoders.decode(bottom_up).ok());
+
+  // Garbage is rejected with a message instead of a crash.
+  const std::vector<std::uint8_t> garbage(64U, 0x7FU);
+  APPARCH_CHECK(!decoder->can_decode(garbage.data(), garbage.size()));
+  APPARCH_CHECK(!decoder->decode(garbage).ok());
+  APPARCH_CHECK(!decoders.decode(garbage).ok());
+#endif
 }
 
 int main() { return foundation::test::run_all(); }
