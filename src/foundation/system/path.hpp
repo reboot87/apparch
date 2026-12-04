@@ -15,4 +15,8 @@ std::filesystem::path expand_home(const std::filesystem::path& path);
 // Returns a normalized absolute path without requiring the path to exist.
 std::filesystem::path absolute_lexical(const std::filesystem::path& path);
 
+// Directory containing the running executable; empty when unknown. This is
+// where plugins and resources shipped next to the binary live.
+std::filesystem::path executable_dir();
+
 }  // namespace apparch::foundation

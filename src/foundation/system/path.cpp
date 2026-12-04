@@ -1,6 +1,7 @@
 #include "foundation/system/path.hpp"
 
 #include "foundation/system/env.hpp"
+#include "foundation/system/process.hpp"
 
 namespace apparch::foundation {
 
@@ -55,6 +56,11 @@ std::filesystem::path absolute_lexical(const std::filesystem::path& path) {
     }
   }
   return normalized;
+}
+
+std::filesystem::path executable_dir() {
+  const std::filesystem::path path = executable_path();
+  return path.empty() ? std::filesystem::path() : path.parent_path();
 }
 
 }  // namespace apparch::foundation

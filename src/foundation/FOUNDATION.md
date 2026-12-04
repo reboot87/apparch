@@ -35,9 +35,12 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 | 文件 | 职责 |
 |---|---|
 | `system/file.hpp` | `read_file` / `write_file` / `atomic_write` + copy/move/size/exists |
-| `system/path.hpp` | `data_dir` / `ensure_dir` + expand_home / canonical |
+| `system/path.hpp` | `data_dir` / `ensure_dir` + expand_home / canonical / `executable_dir` |
 | `system/env.hpp` | 跨平台环境变量读取 |
-| `system/process.hpp` | `process_id` / `process_name` / `hardware_concurrency` |
+| `system/process.hpp` | `process_id` / `executable_path` / `process_name` / `hardware_concurrency` |
+| `system/shared_library.hpp` | `SharedLibrary`:dlopen/LoadLibrary 的 RAII 包装 + `symbol<T>()` |
+| `system/plugin_abi.h` | 插件 C ABI:描述符、特性表、入口符号(纯 C,插件不链接本库) |
+| `system/plugin.hpp` | `Plugin` / `PluginHost`:加载、ABI 校验、特性注册、目录扫描 |
 | `system/thread.hpp` | `ThreadPool` + shutdown/submit |
 | `system/time.hpp` | `unix_millis` / `iso8601` + 计时器 |
 | `system/config.hpp` | `Config` 配置加载 |
@@ -60,3 +63,49 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
   （`diagnostics` → `text`/`system` → `core`),不允许反向。
 - 公共头不 include 第三方头；第三方只在 `*.cpp` 或 `detail/` 中出现。
 - 每个新能力必须有对应 `tests/test_core.cpp` 测试。
+
+## 插件系统（按需携带动态库）
+
+目标：某个功能需要时才随程序分发对应的动态库，把库放进插件目录即可运行，
+不需要重新编译主程序。
+
+三层职责：
+
+1. **`SharedLibrary`（原语）** — `dlopen`/`LoadLibrary` 的 RAII 包装。公共头
+   不暴露 `windows.h`/`dlfcn.h`；`symbol<T>()` 用 `memcpy` 搬运函数指针，
+   避开数据指针与函数指针互转的可移植性问题。
+2. **`plugin_abi.h`（契约）** — 纯 C 结构，跨编译器/标准库稳定：
+   - `abi_version` 必须与宿主一致；`struct_size` 允许新插件比宿主大，
+     宿主只读自己认识的字段（纯追加字段不需要升 `abi_version`）。
+   - `name` / `version` / `description` 元数据。
+   - `on_load` 返回非 0 中止加载；`on_unload` 在卸载前调用。
+   - `features[]` 的 `create` / `destroy` 都在插件内执行，宿主只传不透明指针，
+     绝不自己分配或释放插件对象。
+3. **`Plugin` / `PluginHost`（宿主）** — `scan(dir)` 只接受平台命名约定的库
+   （`.dll` / `.so` / `.dylib`），ABI 不符、缺入口符号、重复插件名的库被跳过并
+   写入 `errors()`，不会中断启动。
+
+写一个插件（完整示例见 `tests/test_plugin.cpp`）：
+
+```cpp
+#include "foundation/system/plugin_abi.h"
+
+extern "C" APPARCH_PLUGIN_EXPORT const apparch_plugin_descriptor*
+apparch_plugin_entry(void) {
+  static const apparch_plugin_descriptor kDescriptor = /* ... */;
+  return &kDescriptor;
+}
+```
+
+插件只 include 这个 C 头，**不链接 `apparch_foundation`**——一旦依赖宿主的 C++
+运行时，ABI 边界就失去意义。
+
+部署形态：
+
+- 插件目录默认取 `executable_dir()`（二进制同目录），也可由调用方显式指定。
+- `apparch_plugin_info [dir]` 打印已加载插件的元数据/特性，以及被拒库的原因。
+
+约束：
+
+- `create()` 得到的实例必须在插件卸载前 `destroy()`，因为对象的代码在库里。
+- `abi_version` 只在删除、重排或改变字段语义时递增。

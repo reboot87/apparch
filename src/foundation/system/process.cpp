@@ -3,6 +3,12 @@
 #include <thread>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #elif defined(__linux__)
 #include <unistd.h>
@@ -21,28 +27,45 @@ std::uint64_t process_id() noexcept {
 #endif
 }
 
-std::string process_name() {
+std::filesystem::path executable_path() {
 #if defined(_WIN32)
-  char path[MAX_PATH] = {};
-  const DWORD length = ::GetModuleFileNameA(nullptr, path, MAX_PATH);
-  if (length == 0U || length >= MAX_PATH) {
-    return {};
+  // The buffer grows until GetModuleFileNameW reports a non-truncated result.
+  std::wstring buffer(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD length =
+        ::GetModuleFileNameW(nullptr, buffer.data(),
+                             static_cast<DWORD>(buffer.size()));
+    if (length == 0U) {
+      return {};
+    }
+    if (static_cast<std::size_t>(length) < buffer.size()) {
+      buffer.resize(static_cast<std::size_t>(length));
+      return std::filesystem::path(buffer);
+    }
+    buffer.resize(buffer.size() * 2U);
   }
-  const std::string full(path, length);
-  const auto slash = full.find_last_of("\\/");
-  return slash == std::string::npos ? full : full.substr(slash + 1U);
 #elif defined(__linux__)
-  char path[PATH_MAX] = {};
-  const ssize_t length = ::readlink("/proc/self/exe", path, sizeof(path) - 1U);
-  if (length <= 0) {
-    return {};
+  std::string buffer(PATH_MAX, '\0');
+  for (;;) {
+    const ssize_t length =
+        ::readlink("/proc/self/exe", buffer.data(), buffer.size());
+    if (length <= 0) {
+      return {};
+    }
+    if (static_cast<std::size_t>(length) < buffer.size()) {
+      buffer.resize(static_cast<std::size_t>(length));
+      return std::filesystem::path(buffer);
+    }
+    buffer.resize(buffer.size() * 2U);
   }
-  const std::string full(path, static_cast<std::size_t>(length));
-  const auto slash = full.find_last_of('/');
-  return slash == std::string::npos ? full : full.substr(slash + 1U);
 #else
   return {};
 #endif
+}
+
+std::string process_name() {
+  const std::filesystem::path path = executable_path();
+  return path.empty() ? std::string() : path.filename().string();
 }
 
 unsigned hardware_concurrency() noexcept {

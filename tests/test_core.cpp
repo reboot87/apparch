@@ -13,6 +13,8 @@
 #include "foundation/text/hex.hpp"
 #include "foundation/system/id.hpp"
 #include "foundation/system/path.hpp"
+#include "foundation/system/plugin.hpp"
+#include "foundation/system/shared_library.hpp"
 #include "foundation/text/json.hpp"
 #include "foundation/diagnostics/log.hpp"
 #include "foundation/diagnostics/log_format.hpp"
@@ -25,6 +27,7 @@
 #include "foundation/system/time.hpp"
 #include "platform/store_factory.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -658,6 +661,89 @@ APPARCH_TEST_CASE("diagnostics stopwatch and metrics") {
   APPARCH_CHECK_EQ(snap.size(), 2U);
   foundation::Metrics::clear();
   APPARCH_CHECK(foundation::Metrics::snapshot().empty());
+}
+
+APPARCH_TEST_CASE("shared library and plugin host") {
+  // Platform naming helpers drive the scan filter.
+  const std::string library_name = foundation::shared_library_name("demo");
+  APPARCH_CHECK(library_name.find("demo") != std::string::npos);
+  APPARCH_CHECK(foundation::ends_with(library_name,
+                                      foundation::shared_library_extension()));
+
+  // A missing file reports an error instead of aborting.
+  APPARCH_CHECK(
+      !foundation::SharedLibrary::open("apparch-no-such-library-42").ok());
+
+  const std::filesystem::path exe_dir = foundation::executable_dir();
+  APPARCH_CHECK(!exe_dir.empty());
+
+  // A plain text file is neither a library nor a plugin.
+  const std::filesystem::path scratch =
+      std::filesystem::temp_directory_path() / "apparch-plugin-tests";
+  std::filesystem::remove_all(scratch);
+  APPARCH_CHECK(foundation::ensure_dir(scratch));
+  const std::filesystem::path text_file = scratch / "not-a-plugin.txt";
+  APPARCH_CHECK(foundation::write_file(text_file, "hello"));
+  APPARCH_CHECK(!foundation::SharedLibrary::open(text_file).ok());
+  APPARCH_CHECK(!foundation::Plugin::load(text_file).ok());
+
+#if defined(APPARCH_TEST_PLUGIN_PATH)
+  const std::filesystem::path plugin_path(APPARCH_TEST_PLUGIN_PATH);
+
+  // The primitive: open the library and find the documented entry symbol.
+  auto library = foundation::SharedLibrary::open(plugin_path);
+  APPARCH_CHECK(library.ok());
+  if (library.ok()) {
+    APPARCH_CHECK(library.value().has_symbol(APPARCH_PLUGIN_ENTRY_SYMBOL));
+    APPARCH_CHECK(!library.value().has_symbol("apparch_no_such_symbol"));
+  }
+
+  // Loading through the ABI validates the descriptor and exposes metadata.
+  auto plugin = foundation::Plugin::load(plugin_path);
+  APPARCH_CHECK(plugin.ok());
+  if (plugin.ok()) {
+    APPARCH_CHECK_EQ(plugin.value().info().name, std::string("test"));
+    APPARCH_CHECK_EQ(plugin.value().info().version, std::string("1.0.0"));
+    APPARCH_CHECK_EQ(plugin.value().info().features.size(), 1U);
+    APPARCH_CHECK(plugin.value().has_feature("counter"));
+    APPARCH_CHECK(!plugin.value().has_feature("missing"));
+
+    void* instance = plugin.value().create("counter");
+    APPARCH_CHECK(instance != nullptr);
+    plugin.value().destroy("counter", instance);
+    APPARCH_CHECK(plugin.value().create("missing") == nullptr);
+  }
+
+  // An ABI mismatch is rejected before any plugin code runs.
+  auto bad =
+      foundation::Plugin::load(std::filesystem::path(APPARCH_TEST_BAD_PLUGIN_PATH));
+  APPARCH_CHECK(!bad.ok());
+  APPARCH_CHECK(bad.error().message.find("ABI") != std::string::npos);
+
+  // Scanning the plugin folder loads the valid plugin and reports the rejected
+  // one, so a broken drop-in never takes the host down.
+  foundation::PluginHost host;
+  APPARCH_CHECK(host.scan(plugin_path.parent_path()) >= 1U);
+  APPARCH_CHECK(host.find("test") != nullptr);
+  APPARCH_CHECK(host.find_feature("counter") != nullptr);
+  APPARCH_CHECK(!host.errors().empty());
+
+  const std::vector<std::string> features = host.feature_names();
+  APPARCH_CHECK(std::find(features.begin(), features.end(), "counter") !=
+                features.end());
+
+  void* from_host = host.create("counter");
+  APPARCH_CHECK(from_host != nullptr);
+  if (const foundation::Plugin* owner = host.find_feature("counter")) {
+    owner->destroy("counter", from_host);
+  }
+  APPARCH_CHECK(host.create("absent") == nullptr);
+
+  host.unload_all();
+  APPARCH_CHECK(host.empty());
+#endif
+
+  std::filesystem::remove_all(scratch);
 }
 
 int main() { return foundation::test::run_all(); }

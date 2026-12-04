@@ -33,12 +33,20 @@ add_library(apparch_foundation STATIC
   system/id.cpp
   system/time.cpp
   system/file.cpp
+  system/shared_library.cpp
+  system/plugin.cpp
 )
 
 target_include_directories(apparch_foundation PUBLIC "${CMAKE_SOURCE_DIR}/src")
 # std::thread in thread.cpp needs pthread on POSIX. PUBLIC so consumers that
 # use Event/std::thread through our headers pick up the link flag too.
 target_link_libraries(apparch_foundation PUBLIC Threads::Threads)
+
+# dlopen/dlsym live in libdl on glibc older than 2.34; CMAKE_DL_LIBS is empty
+# on Windows, where the loader is part of kernel32.
+if(CMAKE_DL_LIBS)
+  target_link_libraries(apparch_foundation PUBLIC ${CMAKE_DL_LIBS})
+endif()
 
 if(APPARCH_LOG_BACKEND STREQUAL "1")
   find_package(spdlog CONFIG REQUIRED)

@@ -1,0 +1,276 @@
+#include "foundation/system/plugin.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <system_error>
+#include <utility>
+
+#include "foundation/system/shared_library.hpp"
+
+namespace apparch::foundation {
+
+struct Plugin::Impl {
+  SharedLibrary library;
+  const apparch_plugin_descriptor* descriptor = nullptr;
+  PluginInfo info;
+};
+
+namespace {
+
+const apparch_plugin_feature* find_feature(
+    const apparch_plugin_descriptor* descriptor, std::string_view name) {
+  if (descriptor == nullptr || descriptor->features == nullptr) {
+    return nullptr;
+  }
+  for (std::uint32_t i = 0; i < descriptor->feature_count; ++i) {
+    const apparch_plugin_feature& feature = descriptor->features[i];
+    if (feature.name != nullptr && name == feature.name) {
+      return &feature;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+Plugin::~Plugin() { unload(); }
+
+Plugin::Plugin(Plugin&& other) noexcept : impl_(std::move(other.impl_)) {}
+
+Plugin& Plugin::operator=(Plugin&& other) noexcept {
+  if (this != &other) {
+    unload();
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
+
+Result<Plugin> Plugin::load(const std::filesystem::path& library_path) {
+  auto library = SharedLibrary::open(library_path);
+  if (!library) {
+    return Result<Plugin>(library.error());
+  }
+
+  auto entry =
+      library.value().symbol<apparch_plugin_entry_fn>(APPARCH_PLUGIN_ENTRY_SYMBOL);
+  if (!entry) {
+    return Result<Plugin>(Error{"'" + library_path.string() +
+                                "' is not an apparch plugin: " +
+                                entry.error().message});
+  }
+
+  const apparch_plugin_descriptor* descriptor = entry.value()();
+  if (descriptor == nullptr) {
+    return Result<Plugin>(Error{"plugin '" + library_path.string() +
+                                "' returned a null descriptor"});
+  }
+  if (descriptor->abi_version != APPARCH_PLUGIN_ABI_VERSION) {
+    return Result<Plugin>(
+        Error{"plugin '" + library_path.string() + "' requires ABI " +
+              std::to_string(descriptor->abi_version) +
+              " but this host provides " +
+              std::to_string(APPARCH_PLUGIN_ABI_VERSION)});
+  }
+  if (descriptor->struct_size < sizeof(apparch_plugin_descriptor)) {
+    return Result<Plugin>(
+        Error{"plugin '" + library_path.string() +
+              "' descriptor is smaller than the host's (" +
+              std::to_string(descriptor->struct_size) + " < " +
+              std::to_string(sizeof(apparch_plugin_descriptor)) + ")"});
+  }
+  if (descriptor->name == nullptr) {
+    return Result<Plugin>(
+        Error{"plugin '" + library_path.string() + "' has no name"});
+  }
+  if (descriptor->feature_count > 0U && descriptor->features == nullptr) {
+    return Result<Plugin>(Error{"plugin '" + std::string(descriptor->name) +
+                                "' declares features without a feature table"});
+  }
+  if (descriptor->on_load != nullptr) {
+    const int code = descriptor->on_load();
+    if (code != 0) {
+      return Result<Plugin>(Error{"plugin '" + std::string(descriptor->name) +
+                                  "' on_load failed with code " +
+                                  std::to_string(code)});
+    }
+  }
+
+  auto impl = std::make_unique<Impl>();
+  impl->library = std::move(library.value());
+  impl->descriptor = descriptor;
+  impl->info.path = library_path;
+  impl->info.name = descriptor->name;
+  impl->info.version = descriptor->version != nullptr ? descriptor->version : "";
+  impl->info.description =
+      descriptor->description != nullptr ? descriptor->description : "";
+  impl->info.features.reserve(descriptor->feature_count);
+  for (std::uint32_t i = 0; i < descriptor->feature_count; ++i) {
+    const apparch_plugin_feature& feature = descriptor->features[i];
+    if (feature.name != nullptr) {
+      impl->info.features.emplace_back(feature.name);
+    }
+  }
+
+  Plugin plugin;
+  plugin.impl_ = std::move(impl);
+  return Result<Plugin>(std::move(plugin));
+}
+
+bool Plugin::loaded() const noexcept { return impl_ != nullptr; }
+
+const PluginInfo& Plugin::info() const noexcept {
+  static const PluginInfo kEmpty;
+  return impl_ != nullptr ? impl_->info : kEmpty;
+}
+
+const apparch_plugin_descriptor* Plugin::descriptor() const noexcept {
+  return impl_ != nullptr ? impl_->descriptor : nullptr;
+}
+
+bool Plugin::has_feature(std::string_view feature) const noexcept {
+  return find_feature(descriptor(), feature) != nullptr;
+}
+
+void* Plugin::create(std::string_view feature) const {
+  const apparch_plugin_feature* entry = find_feature(descriptor(), feature);
+  if (entry == nullptr || entry->create == nullptr) {
+    return nullptr;
+  }
+  return entry->create();
+}
+
+void Plugin::destroy(std::string_view feature, void* instance) const noexcept {
+  if (instance == nullptr) {
+    return;
+  }
+  const apparch_plugin_feature* entry = find_feature(descriptor(), feature);
+  if (entry != nullptr && entry->destroy != nullptr) {
+    entry->destroy(instance);
+  }
+}
+
+void Plugin::unload() noexcept {
+  if (impl_ == nullptr) {
+    return;
+  }
+  if (impl_->descriptor != nullptr && impl_->descriptor->on_unload != nullptr) {
+    impl_->descriptor->on_unload();
+  }
+  impl_->descriptor = nullptr;
+  impl_->library.close();
+  impl_.reset();
+}
+
+PluginHost::~PluginHost() { unload_all(); }
+
+PluginHost::PluginHost(PluginHost&& other) noexcept
+    : plugins_(std::move(other.plugins_)), errors_(std::move(other.errors_)) {
+  other.plugins_.clear();
+  other.errors_.clear();
+}
+
+PluginHost& PluginHost::operator=(PluginHost&& other) noexcept {
+  if (this != &other) {
+    unload_all();
+    plugins_ = std::move(other.plugins_);
+    errors_ = std::move(other.errors_);
+    other.plugins_.clear();
+    other.errors_.clear();
+  }
+  return *this;
+}
+
+Result<void> PluginHost::load(const std::filesystem::path& library_path) {
+  auto plugin = Plugin::load(library_path);
+  if (!plugin) {
+    return Result<void>(plugin.error());
+  }
+  const std::string name = plugin.value().info().name;
+  if (find(name) != nullptr) {
+    return Result<void>(Error{"duplicate plugin name '" + name + "' from " +
+                              library_path.string()});
+  }
+  plugins_.push_back(std::move(plugin.value()));
+  return Result<void>();
+}
+
+std::size_t PluginHost::scan(const std::filesystem::path& directory) {
+  errors_.clear();
+
+  std::error_code ec;
+  std::filesystem::directory_iterator iterator(directory, ec);
+  if (ec) {
+    errors_.push_back("cannot scan '" + directory.string() + "': " +
+                      ec.message());
+    return 0U;
+  }
+
+  const std::string extension(shared_library_extension());
+  std::vector<std::filesystem::path> candidates;
+  for (const auto& entry : iterator) {
+    std::error_code type_ec;
+    if (!entry.is_regular_file(type_ec)) {
+      continue;
+    }
+    const std::filesystem::path path = entry.path();
+    if (path.extension().string() != extension) {
+      continue;
+    }
+    candidates.push_back(path);
+  }
+  std::sort(candidates.begin(), candidates.end());
+
+  std::size_t loaded = 0;
+  for (const std::filesystem::path& path : candidates) {
+    auto result = load(path);
+    if (result) {
+      ++loaded;
+    } else {
+      errors_.push_back(result.error().message);
+    }
+  }
+  return loaded;
+}
+
+void PluginHost::unload_all() noexcept {
+  while (!plugins_.empty()) {
+    plugins_.back().unload();
+    plugins_.pop_back();
+  }
+}
+
+const Plugin* PluginHost::find(std::string_view name) const noexcept {
+  for (const Plugin& plugin : plugins_) {
+    if (plugin.info().name == name) {
+      return &plugin;
+    }
+  }
+  return nullptr;
+}
+
+const Plugin* PluginHost::find_feature(std::string_view feature) const noexcept {
+  for (const Plugin& plugin : plugins_) {
+    if (plugin.has_feature(feature)) {
+      return &plugin;
+    }
+  }
+  return nullptr;
+}
+
+void* PluginHost::create(std::string_view feature) const {
+  const Plugin* owner = find_feature(feature);
+  return owner != nullptr ? owner->create(feature) : nullptr;
+}
+
+std::vector<std::string> PluginHost::feature_names() const {
+  std::vector<std::string> names;
+  for (const Plugin& plugin : plugins_) {
+    names.insert(names.end(), plugin.info().features.begin(),
+                 plugin.info().features.end());
+  }
+  std::sort(names.begin(), names.end());
+  names.erase(std::unique(names.begin(), names.end()), names.end());
+  return names;
+}
+
+}  // namespace apparch::foundation
