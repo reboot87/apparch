@@ -21,6 +21,40 @@ struct PluginInfo {
   std::vector<std::string> features;
 };
 
+class Plugin;
+
+// RAII owner for an instance created by a plugin feature. Destruction calls the
+// plugin's own destroy(), so the instance is never freed by the host.
+//
+// The owning plugin must outlive the handle: destroy() runs code inside the
+// library, so unloading first would jump into freed memory.
+class FeatureHandle {
+ public:
+  FeatureHandle() noexcept = default;
+  FeatureHandle(const Plugin* owner, std::string feature, void* instance);
+  ~FeatureHandle();
+
+  FeatureHandle(FeatureHandle&& other) noexcept;
+  FeatureHandle& operator=(FeatureHandle&& other) noexcept;
+  FeatureHandle(const FeatureHandle&) = delete;
+  FeatureHandle& operator=(const FeatureHandle&) = delete;
+
+  void* get() const noexcept { return instance_; }
+  template <typename T>
+  T* as() const noexcept {
+    return static_cast<T*>(instance_);
+  }
+  explicit operator bool() const noexcept { return instance_ != nullptr; }
+
+  // Destroys the instance now; the handle becomes empty.
+  void reset() noexcept;
+
+ private:
+  const Plugin* owner_ = nullptr;
+  std::string feature_;
+  void* instance_ = nullptr;
+};
+
 // One loaded plugin library. Move-only; the library is unloaded on destruction
 // or unload(). Every instance created through create() must be destroyed before
 // the plugin is unloaded, because its code lives inside the library.
@@ -46,6 +80,9 @@ class Plugin {
   // Creates an instance of a feature. nullptr when the feature is missing or
   // its factory returned null. Release it with destroy().
   void* create(std::string_view feature) const;
+  // Same as create(), but the instance is released automatically on scope exit.
+  // Prefer this over the raw pointer.
+  FeatureHandle create_handle(std::string_view feature) const;
   void destroy(std::string_view feature, void* instance) const noexcept;
 
   // Runs on_unload (when set) and releases the library. Idempotent.
@@ -91,6 +128,8 @@ class PluginHost {
 
   // Creates an instance from the first plugin providing `feature`.
   void* create(std::string_view feature) const;
+  // RAII variant of create(); empty when no plugin provides the feature.
+  FeatureHandle create_handle(std::string_view feature) const;
   // All feature names across loaded plugins, deduplicated and sorted.
   std::vector<std::string> feature_names() const;
 

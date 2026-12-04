@@ -36,6 +36,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace apparch;
@@ -712,6 +713,19 @@ APPARCH_TEST_CASE("shared library and plugin host") {
     APPARCH_CHECK(instance != nullptr);
     plugin.value().destroy("counter", instance);
     APPARCH_CHECK(plugin.value().create("missing") == nullptr);
+
+    // The RAII handle releases the instance through the plugin's own destroy().
+    {
+      foundation::FeatureHandle handle = plugin.value().create_handle("counter");
+      APPARCH_CHECK(handle);
+      APPARCH_CHECK(handle.get() != nullptr);
+      foundation::FeatureHandle moved = std::move(handle);
+      APPARCH_CHECK(moved);
+      APPARCH_CHECK(!handle);
+      moved.reset();
+      APPARCH_CHECK(!moved);
+    }
+    APPARCH_CHECK(!plugin.value().create_handle("missing"));
   }
 
   // An ABI mismatch is rejected before any plugin code runs.
@@ -738,6 +752,13 @@ APPARCH_TEST_CASE("shared library and plugin host") {
     owner->destroy("counter", from_host);
   }
   APPARCH_CHECK(host.create("absent") == nullptr);
+
+  // Handles must be released before the library is unloaded.
+  {
+    foundation::FeatureHandle handle = host.create_handle("counter");
+    APPARCH_CHECK(handle);
+    APPARCH_CHECK(!host.create_handle("absent"));
+  }
 
   host.unload_all();
   APPARCH_CHECK(host.empty());

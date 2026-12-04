@@ -33,6 +33,41 @@ const apparch_plugin_feature* find_feature(
 
 }  // namespace
 
+FeatureHandle::FeatureHandle(const Plugin* owner, std::string feature,
+                             void* instance)
+    : owner_(owner), feature_(std::move(feature)), instance_(instance) {}
+
+FeatureHandle::~FeatureHandle() { reset(); }
+
+FeatureHandle::FeatureHandle(FeatureHandle&& other) noexcept
+    : owner_(other.owner_),
+      feature_(std::move(other.feature_)),
+      instance_(other.instance_) {
+  other.owner_ = nullptr;
+  other.instance_ = nullptr;
+}
+
+FeatureHandle& FeatureHandle::operator=(FeatureHandle&& other) noexcept {
+  if (this != &other) {
+    reset();
+    owner_ = other.owner_;
+    feature_ = std::move(other.feature_);
+    instance_ = other.instance_;
+    other.owner_ = nullptr;
+    other.instance_ = nullptr;
+  }
+  return *this;
+}
+
+void FeatureHandle::reset() noexcept {
+  if (instance_ != nullptr && owner_ != nullptr) {
+    owner_->destroy(feature_, instance_);
+  }
+  instance_ = nullptr;
+  owner_ = nullptr;
+  feature_.clear();
+}
+
 Plugin::~Plugin() { unload(); }
 
 Plugin::Plugin(Plugin&& other) noexcept : impl_(std::move(other.impl_)) {}
@@ -137,6 +172,14 @@ void* Plugin::create(std::string_view feature) const {
     return nullptr;
   }
   return entry->create();
+}
+
+FeatureHandle Plugin::create_handle(std::string_view feature) const {
+  void* instance = create(feature);
+  if (instance == nullptr) {
+    return FeatureHandle();
+  }
+  return FeatureHandle(this, std::string(feature), instance);
 }
 
 void Plugin::destroy(std::string_view feature, void* instance) const noexcept {
@@ -260,6 +303,14 @@ const Plugin* PluginHost::find_feature(std::string_view feature) const noexcept 
 void* PluginHost::create(std::string_view feature) const {
   const Plugin* owner = find_feature(feature);
   return owner != nullptr ? owner->create(feature) : nullptr;
+}
+
+FeatureHandle PluginHost::create_handle(std::string_view feature) const {
+  const Plugin* owner = find_feature(feature);
+  if (owner == nullptr) {
+    return FeatureHandle();
+  }
+  return owner->create_handle(feature);
 }
 
 std::vector<std::string> PluginHost::feature_names() const {

@@ -83,7 +83,8 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
      绝不自己分配或释放插件对象。
 3. **`Plugin` / `PluginHost`（宿主）** — `scan(dir)` 只接受平台命名约定的库
    （`.dll` / `.so` / `.dylib`），ABI 不符、缺入口符号、重复插件名的库被跳过并
-   写入 `errors()`，不会中断启动。
+   写入 `errors()`，不会中断启动。`FeatureHandle` 是实例的 RAII 持有者，析构时
+   回调插件自己的 `destroy()`，优先于裸 `create()`/`destroy()` 配对。
 
 写一个插件（完整示例见 `tests/test_plugin.cpp`）：
 
@@ -107,5 +108,6 @@ apparch_plugin_entry(void) {
 
 约束：
 
-- `create()` 得到的实例必须在插件卸载前 `destroy()`，因为对象的代码在库里。
+- `create()` 得到的实例必须在插件卸载前 `destroy()`（用 `FeatureHandle` 自动完成），
+  因为对象的代码在库里，卸载后再销毁会跳到已释放的内存。
 - `abi_version` 只在删除、重排或改变字段语义时递增。
