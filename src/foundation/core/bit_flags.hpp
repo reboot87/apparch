@@ -67,6 +67,9 @@ class Flags {
   Underlying bits_;
 };
 
+// Defines Enum|Enum, Enum&Enum, Flags|Enum and Flags&Enum. The Flags/Enum forms
+// must go through the compound operators: writing `a | b` there would resolve
+// back to the same overload, which clang reports as -Winfinite-recursion.
 #define APPARCH_BIT_FLAGS(Enum)                                             \
   constexpr ::apparch::foundation::Flags<Enum> operator|(Enum a, Enum b) { \
     return ::apparch::foundation::Flags<Enum>(a) | b;                      \
@@ -76,11 +79,11 @@ class Flags {
   }                                                                         \
   constexpr ::apparch::foundation::Flags<Enum> operator|(                 \
       ::apparch::foundation::Flags<Enum> a, Enum b) {                       \
-    return a | b;                                                            \
+    return a |= b;                                                          \
   }                                                                         \
   constexpr ::apparch::foundation::Flags<Enum> operator&(                 \
       ::apparch::foundation::Flags<Enum> a, Enum b) {                       \
-    return a & b;                                                            \
+    return a &= b;                                                          \
   }
 
 }  // namespace apparch::foundation

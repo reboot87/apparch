@@ -526,7 +526,15 @@ APPARCH_TEST_CASE("thread pool submit and shutdown") {
     foundation::ThreadPool pool(2U);
     auto a = pool.submit([]() { return 6 * 7; });
     auto b = pool.submit([]() { return std::string("ok"); });
-    auto c = pool.submit([]() { throw std::runtime_error("expected"); return 1; });
+    // The return statement has to stay reachable: a lambda that only throws
+    // makes MSVC report C4702 (unreachable code) here and inside submit().
+    bool should_throw = true;
+    auto c = pool.submit([&should_throw]() {
+      if (should_throw) {
+        throw std::runtime_error("expected");
+      }
+      return 1;
+    });
     APPARCH_CHECK_EQ(a.get(), 42);
     APPARCH_CHECK_EQ(b.get(), std::string("ok"));
     bool threw = false;
@@ -557,6 +565,14 @@ APPARCH_TEST_CASE("core noncopyable and bit flags") {
   APPARCH_CHECK(p.contains(TestPerm::kRead));
   APPARCH_CHECK(p.contains(TestPerm::kWrite));
   APPARCH_CHECK(!p.contains(TestPerm::kExec));
+  // Flags|Enum and Flags&Enum used to resolve back to themselves; clang flags
+  // that as -Winfinite-recursion, so keep a runtime assertion on them.
+  const foundation::Flags<TestPerm> with_exec = p | TestPerm::kExec;
+  APPARCH_CHECK(with_exec.contains(TestPerm::kExec));
+  APPARCH_CHECK(with_exec.contains(TestPerm::kRead));
+  const foundation::Flags<TestPerm> only_read = p & TestPerm::kRead;
+  APPARCH_CHECK(only_read.contains(TestPerm::kRead));
+  APPARCH_CHECK((p & TestPerm::kExec).empty());
   p |= TestPerm::kExec;
   APPARCH_CHECK(p.contains(TestPerm::kExec));
   p &= ~(TestPerm::kWrite | TestPerm::kExec);

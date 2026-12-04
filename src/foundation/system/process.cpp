@@ -1,5 +1,7 @@
 #include "foundation/system/process.hpp"
 
+#include <cstring>
+#include <system_error>
 #include <thread>
 
 #if defined(_WIN32)
@@ -10,9 +12,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif defined(__linux__)
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
 #include <unistd.h>
+#elif defined(__linux__)
 #include <limits.h>
+#include <unistd.h>
 #endif
 
 namespace apparch::foundation {
@@ -58,6 +63,19 @@ std::filesystem::path executable_path() {
     }
     buffer.resize(buffer.size() * 2U);
   }
+#elif defined(__APPLE__)
+  // _NSGetExecutablePath reports the required size when the buffer is too small.
+  std::string buffer(1024, '\0');
+  std::uint32_t size = static_cast<std::uint32_t>(buffer.size());
+  while (::_NSGetExecutablePath(buffer.data(), &size) != 0) {
+    buffer.resize(size, '\0');
+  }
+  buffer.resize(std::strlen(buffer.c_str()));
+  // The value may be relative or contain symlinks; resolve it when possible.
+  std::error_code ec;
+  const std::filesystem::path resolved =
+      std::filesystem::weakly_canonical(std::filesystem::path(buffer), ec);
+  return ec ? std::filesystem::path(buffer) : resolved;
 #else
   return {};
 #endif

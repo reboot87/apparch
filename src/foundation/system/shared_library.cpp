@@ -82,6 +82,17 @@ std::string shared_library_name(std::string_view base) {
   return name;
 }
 
+bool is_shared_library_path(const std::filesystem::path& path) {
+  const std::string extension = path.extension().string();
+#if defined(_WIN32)
+  return extension == ".dll";
+#elif defined(__APPLE__)
+  return extension == ".so" || extension == ".dylib";
+#else
+  return extension == ".so";
+#endif
+}
+
 SharedLibrary::~SharedLibrary() { close(); }
 
 SharedLibrary::SharedLibrary(SharedLibrary&& other) noexcept

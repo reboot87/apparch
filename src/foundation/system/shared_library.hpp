@@ -16,6 +16,11 @@ namespace apparch::foundation {
 std::string shared_library_name(std::string_view base);
 std::string_view shared_library_extension() noexcept;
 
+// True when `path` looks like a loadable library on this platform. Used to
+// filter directory scans: Windows ".dll", Linux ".so", macOS both ".so"
+// (CMake MODULE libraries) and ".dylib" (SHARED libraries).
+bool is_shared_library_path(const std::filesystem::path& path);
+
 // RAII wrapper around dlopen/LoadLibrary. Move-only; the library is unloaded on
 // destruction. The platform handle stays opaque so this header never pulls in
 // windows.h or dlfcn.h.

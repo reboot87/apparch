@@ -248,7 +248,6 @@ std::size_t PluginHost::scan(const std::filesystem::path& directory) {
     return 0U;
   }
 
-  const std::string extension(shared_library_extension());
   std::vector<std::filesystem::path> candidates;
   for (const auto& entry : iterator) {
     std::error_code type_ec;
@@ -256,7 +255,7 @@ std::size_t PluginHost::scan(const std::filesystem::path& directory) {
       continue;
     }
     const std::filesystem::path path = entry.path();
-    if (path.extension().string() != extension) {
+    if (!is_shared_library_path(path)) {
       continue;
     }
     candidates.push_back(path);
