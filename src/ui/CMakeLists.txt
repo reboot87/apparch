@@ -2,7 +2,10 @@
 # Only the Win32 view exists today; everything else falls back to a stub so the
 # whole project still builds on Linux, macOS and Android.
 if(WIN32)
-  set(APPARCH_UI_SOURCE win32/file_manager_win32.cpp)
+  set(APPARCH_UI_SOURCE
+    win32/file_manager_win32.cpp
+    win32/tools.cpp
+  )
 else()
   set(APPARCH_UI_SOURCE null/file_manager_null.cpp)
 endif()

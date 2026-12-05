@@ -68,7 +68,32 @@ foundation::Result<void> FileBrowser::load(
   current_ = directory;
   last_error_.clear();
   apply_sort();
+  apply_filter();
   return foundation::Result<void>();
+}
+
+void FileBrowser::apply_filter() {
+  if (filter_.empty()) {
+    return;
+  }
+  const std::string needle = foundation::to_lower(filter_);
+  entries_.erase(
+      std::remove_if(entries_.begin(), entries_.end(),
+                     [&needle](const FileEntry& entry) {
+                       return !foundation::contains(
+                           foundation::to_lower(entry.name), needle);
+                     }),
+      entries_.end());
+}
+
+void FileBrowser::set_filter(std::string_view text) {
+  filter_ = std::string(text);
+  // Re-list so narrowing and widening the filter always start from the full
+  // directory rather than from an already-filtered vector.
+  const foundation::Result<void> reloaded = load(current_);
+  if (!reloaded) {
+    last_error_ = reloaded.error().message;
+  }
 }
 
 foundation::Result<void> FileBrowser::navigate(
@@ -180,6 +205,25 @@ foundation::Result<void> FileBrowser::create_folder(std::string_view name) {
   return refresh();
 }
 
+foundation::Result<void> FileBrowser::create_file(std::string_view name) {
+  if (!valid_entry_name(name)) {
+    return failure(foundation::ErrorCode::kInvalidArgument,
+                   std::string(__func__) + ": " + "名字不能为空，也不能包含路径分隔符");
+  }
+  const std::filesystem::path target =
+      current_ / std::filesystem::u8path(std::string(name));
+  if (foundation::file_exists(target)) {
+    return failure(foundation::ErrorCode::kAlreadyExists, std::string(__func__) + ": " + "同名项已存在");
+  }
+  if (!foundation::write_file(target, "")) {
+    return failure(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "无法创建文件");
+  }
+  if (logger_) {
+    logger_->info(APPARCH_HERE, "created {}", target.string().c_str());
+  }
+  return refresh();
+}
+
 foundation::Result<void> FileBrowser::rename_entry(
     const std::filesystem::path& source, std::string_view new_name) {
   if (!valid_entry_name(new_name)) {
@@ -232,6 +276,41 @@ foundation::Result<void> FileBrowser::copy_into(
   // Copying into the folder being shown must be visible immediately; copying
   // somewhere else leaves the current listing untouched.
   return target_directory == current_ ? refresh() : foundation::Result<void>();
+}
+
+foundation::Result<void> FileBrowser::move_into(
+    const std::filesystem::path& source,
+    const std::filesystem::path& target_directory) {
+  if (!foundation::file_exists(source)) {
+    return failure(foundation::ErrorCode::kNotFound,
+                   std::string(__func__) + ": 源项不存在");
+  }
+  const std::filesystem::path target = target_directory / source.filename();
+  if (foundation::file_exists(target)) {
+    return failure(foundation::ErrorCode::kAlreadyExists,
+                   std::string(__func__) + ": 目标位置已有同名项");
+  }
+  if (!foundation::move_file(source, target)) {
+    return failure(foundation::ErrorCode::kIo, std::string(__func__) + ": 移动失败");
+  }
+  if (logger_) {
+    logger_->info(APPARCH_HERE, "moved {} -> {}", source.string().c_str(),
+                  target.string().c_str());
+  }
+  return target_directory == current_ ? refresh() : foundation::Result<void>();
+}
+
+foundation::Result<void> FileBrowser::remove_empty_directory(
+    const std::filesystem::path& target) {
+  if (!foundation::remove_path(target)) {
+    return failure(foundation::ErrorCode::kIo,
+                   std::string(__func__) + ": 目录非空或删除失败");
+  }
+  if (logger_) {
+    logger_->info(APPARCH_HERE, "removed empty directory {}",
+                  target.string().c_str());
+  }
+  return refresh();
 }
 
 }  // namespace apparch::application

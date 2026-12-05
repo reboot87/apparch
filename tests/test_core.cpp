@@ -1013,6 +1013,17 @@ APPARCH_TEST_CASE("file browser write operations") {
   APPARCH_CHECK(!traversal.ok());
   APPARCH_CHECK(traversal.error().is(foundation::ErrorCode::kInvalidArgument));
 
+  APPARCH_CHECK(browser.create_file("empty.txt").ok());
+  APPARCH_CHECK(foundation::file_exists(scratch / "empty.txt"));
+  APPARCH_CHECK(foundation::file_size(scratch / "empty.txt") == 0U);
+  APPARCH_CHECK(find("empty.txt") != nullptr);
+  const auto fileDuplicate = browser.create_file("empty.txt");
+  APPARCH_CHECK(!fileDuplicate.ok());
+  APPARCH_CHECK(fileDuplicate.error().is(foundation::ErrorCode::kAlreadyExists));
+  const auto fileSeparator = browser.create_file("x/y.txt");
+  APPARCH_CHECK(!fileSeparator.ok());
+  APPARCH_CHECK(fileSeparator.error().is(foundation::ErrorCode::kInvalidArgument));
+
   const application::FileEntry* docs = find("docs");
   APPARCH_CHECK(docs != nullptr);
   if (docs != nullptr) {
@@ -1038,6 +1049,59 @@ APPARCH_TEST_CASE("file browser write operations") {
     APPARCH_CHECK(!foundation::file_exists(scratch / "note.txt"));
     APPARCH_CHECK(find("note.txt") == nullptr);
   }
+
+  std::filesystem::remove_all(scratch);
+}
+
+APPARCH_TEST_CASE("file browser move, empty directory and filter") {
+  const std::filesystem::path scratch =
+      std::filesystem::temp_directory_path() / "apparch-move-tests";
+  std::filesystem::remove_all(scratch);
+  APPARCH_CHECK(foundation::ensure_dir(scratch));
+  application::FileBrowser browser(foundation::create_logger("move-tests"),
+                                   scratch);
+
+  APPARCH_CHECK(browser.create_folder("src").ok());
+  APPARCH_CHECK(browser.create_folder("dst").ok());
+  // Files live in the listed directory; src stays non-empty for the
+  // remove_path test at the end.
+  APPARCH_CHECK(foundation::write_file(scratch / "a.txt", "a"));
+  APPARCH_CHECK(foundation::write_file(scratch / "Abc.txt", "b"));
+  APPARCH_CHECK(foundation::write_file(scratch / "src" / "keep.txt", "k"));
+  APPARCH_CHECK(browser.refresh().ok());
+
+  const auto moved = browser.move_into(scratch / "a.txt", scratch / "dst");
+  APPARCH_CHECK(moved.ok());
+  APPARCH_CHECK(foundation::file_exists(scratch / "dst" / "a.txt"));
+  APPARCH_CHECK(!foundation::file_exists(scratch / "a.txt"));
+
+  // A same-name target is never overwritten; a vanished source is not found.
+  const auto again = browser.move_into(scratch / "a.txt", scratch / "dst");
+  APPARCH_CHECK(!again.ok());
+  APPARCH_CHECK(again.error().is(foundation::ErrorCode::kNotFound));
+
+  // Filter is case-insensitive and does not mutate the filesystem.
+  browser.set_filter("abc");
+  APPARCH_CHECK_EQ(browser.entries().size(), std::size_t(1));
+  APPARCH_CHECK(foundation::file_exists(scratch / "Abc.txt"));
+  browser.set_filter("");
+  APPARCH_CHECK(browser.entries().size() > 1U);
+
+  APPARCH_CHECK(browser.sort_key() == application::SortKey::kName);
+  browser.sort_by(application::SortKey::kSize, false);
+  APPARCH_CHECK(browser.sort_key() == application::SortKey::kSize);
+  APPARCH_CHECK(!browser.ascending());
+
+  // remove_path only takes an empty directory; remove_all is the explicit
+  // "take the whole tree" operation and is tested separately.
+  APPARCH_CHECK(browser.create_folder("empty").ok());
+  const auto emptied = browser.remove_empty_directory(scratch / "empty");
+  APPARCH_CHECK(emptied.ok());
+  APPARCH_CHECK(!foundation::file_exists(scratch / "empty"));
+  const auto non_empty = browser.remove_empty_directory(scratch / "src");
+  APPARCH_CHECK(!non_empty.ok());
+  APPARCH_CHECK(non_empty.error().is(foundation::ErrorCode::kIo));
+  APPARCH_CHECK(foundation::file_exists(scratch / "src"));
 
   std::filesystem::remove_all(scratch);
 }

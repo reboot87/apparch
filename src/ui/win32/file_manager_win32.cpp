@@ -16,8 +16,14 @@
 #include <string>
 #include <vector>
 
+#include "ui/win32/tools.hpp"
+#include "ui/win32/win32_utf8.hpp"
+
 namespace apparch::ui {
 namespace {
+
+using win32::narrow;
+using win32::widen;
 
 constexpr int kMenuCreateFolder = 1001;
 constexpr int kMenuRename = 1002;
@@ -28,9 +34,23 @@ constexpr int kMenuRefresh = 1006;
 constexpr int kMenuUp = 1007;
 constexpr int kMenuExit = 1008;
 constexpr int kMenuOpen = 1009;
+constexpr int kMenuProperties = 1010;
+constexpr int kMenuEdit = 1011;
+constexpr int kMenuPathTool = 1012;
+constexpr int kMenuCut = 1013;
+constexpr int kMenuRemoveEmpty = 1014;
+constexpr int kMenuSortName = 1015;
+constexpr int kMenuSortSize = 1016;
+constexpr int kMenuSortModified = 1017;
+constexpr int kMenuCreateFile = 1018;
 constexpr int kListId = 2001;
 constexpr int kStatusId = 2002;
 constexpr int kNameEditId = 3001;
+constexpr int kPathEditId = 3002;
+constexpr int kSearchEditId = 3003;
+constexpr int kButtonGo = 4001;
+constexpr int kButtonUp = 4002;
+constexpr int kButtonRefresh = 4003;
 
 constexpr wchar_t kWindowClass[] = L"AppArchFileManager";
 
@@ -40,38 +60,19 @@ struct ViewState {
   HWND window = nullptr;
   HWND list = nullptr;
   HWND status = nullptr;
+  HWND path_edit = nullptr;
+  HWND search_edit = nullptr;
+  HWND go_button = nullptr;
+  HWND up_button = nullptr;
+  HWND refresh_button = nullptr;
   HMENU context_menu = nullptr;
-  // Copy/paste is in-process: the clipboard holds a path, not a row, so the
+  // Copy/cut is in-process: the clipboard holds a path, not a row, so the
   // source keeps working after the listing is refreshed.
   std::filesystem::path clipboard;
+  bool clipboard_cut = false;
   // Transient one-line note ("已复制 ..."), cleared by the next reload.
   std::wstring hint;
 };
-
-std::wstring widen(const std::string& text) {
-  if (text.empty()) {
-    return {};
-  }
-  const int size = MultiByteToWideChar(
-      CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
-  std::wstring result(static_cast<std::size_t>(size), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                      result.data(), size);
-  return result;
-}
-
-std::string narrow(const std::wstring& text) {
-  if (text.empty()) {
-    return {};
-  }
-  const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(),
-                                       static_cast<int>(text.size()), nullptr,
-                                       0, nullptr, nullptr);
-  std::string result(static_cast<std::size_t>(size), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                      result.data(), size, nullptr, nullptr);
-  return result;
-}
 
 const application::FileEntry* selected_entry(ViewState& state) {
   const int index = ListView_GetNextItem(state.list, -1, LVNI_SELECTED);
@@ -152,6 +153,10 @@ void reload_view(ViewState& state) {
   populate(state);
   update_status(state);
   update_title(state);
+  if (state.path_edit != nullptr) {
+    const std::wstring path = state.browser->current().wstring();
+    SetWindowTextW(state.path_edit, path.c_str());
+  }
 }
 
 void report_error(ViewState& state) {
@@ -368,6 +373,21 @@ void create_folder(ViewState& state) {
   }
 }
 
+void create_file(ViewState& state) {
+  std::wstring name;
+  if (!prompt_text(state.window, L"新建文件", name)) {
+    return;
+  }
+  const foundation::Result<void> created =
+      state.browser->create_file(narrow(name));
+  reload_view(state);
+  if (created) {
+    select_name(state, name);
+  } else {
+    report_error(state);
+  }
+}
+
 void rename_selected(ViewState& state) {
   const application::FileEntry* entry = selected_entry(state);
   if (entry == nullptr) {
@@ -415,13 +435,15 @@ void remove_selected(ViewState& state) {
   }
 }
 
-void copy_selected(ViewState& state) {
+void copy_selected(ViewState& state, bool cut = false) {
   const application::FileEntry* entry = selected_entry(state);
   if (entry == nullptr) {
     return;
   }
   state.clipboard = entry->path;
-  state.hint = L"已复制 " + state.clipboard.filename().wstring();
+  state.clipboard_cut = cut;
+  state.hint = std::wstring(cut ? L"已剪切 " : L"已复制 ") +
+               state.clipboard.filename().wstring();
   update_status(state);
 }
 
@@ -430,14 +452,104 @@ void paste_into_current(ViewState& state) {
     return;
   }
   const std::wstring name = state.clipboard.filename().wstring();
-  const foundation::Result<void> copied =
-      state.browser->copy_into(state.clipboard, state.browser->current());
+  const foundation::Result<void> applied =
+      state.clipboard_cut
+          ? state.browser->move_into(state.clipboard, state.browser->current())
+          : state.browser->copy_into(state.clipboard, state.browser->current());
+  if (applied && state.clipboard_cut) {
+    // A move consumes the clipboard; a copy can be pasted repeatedly.
+    state.clipboard.clear();
+    state.clipboard_cut = false;
+  }
   reload_view(state);
-  if (copied) {
+  if (applied) {
     select_name(state, name);
   } else {
     report_error(state);
   }
+}
+
+void remove_empty_selected(ViewState& state) {
+  const application::FileEntry* entry = selected_entry(state);
+  if (entry == nullptr || !entry->is_directory) {
+    return;
+  }
+  const std::filesystem::path path = entry->path;
+  std::wstring prompt = L"只删除空目录 \"";
+  prompt += path.filename().wstring();
+  prompt += L"\"。如果里面有内容，操作会失败。确定继续？";
+  if (MessageBoxW(state.window, prompt.c_str(), L"删除空目录",
+                  MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+    return;
+  }
+  const foundation::Result<void> removed =
+      state.browser->remove_empty_directory(path);
+  reload_view(state);
+  if (!removed) {
+    report_error(state);
+  }
+}
+
+void go_to_path(ViewState& state) {
+  wchar_t buffer[2048] = {};
+  GetWindowTextW(state.path_edit, buffer, 2048);
+  const std::filesystem::path target = std::filesystem::u8path(narrow(buffer));
+  if (state.browser->navigate(target)) {
+    reload_view(state);
+  } else {
+    update_status(state);
+    report_error(state);
+  }
+}
+
+void apply_search(ViewState& state) {
+  wchar_t buffer[512] = {};
+  GetWindowTextW(state.search_edit, buffer, 512);
+  state.browser->set_filter(narrow(buffer));
+  reload_view(state);
+}
+
+void sort_column(ViewState& state, int column) {
+  application::SortKey key = application::SortKey::kName;
+  if (column == 1) {
+    key = application::SortKey::kSize;
+  } else if (column == 2) {
+    key = application::SortKey::kModified;
+  }
+  // Clicking the active column flips direction; a new column starts ascending.
+  const bool ascending =
+      state.browser->sort_key() != key ? true : !state.browser->ascending();
+  state.browser->sort_by(key, ascending);
+  reload_view(state);
+}
+
+void show_properties_selected(ViewState& state) {
+  const application::FileEntry* entry = selected_entry(state);
+  if (entry != nullptr) {
+    win32::show_properties(state.window, entry->path, entry->is_directory);
+  }
+}
+
+void show_editor_selected(ViewState& state) {
+  const application::FileEntry* entry = selected_entry(state);
+  if (entry != nullptr && !entry->is_directory) {
+    win32::show_editor(state.window, entry->path);
+  }
+}
+
+void show_sort_menu(ViewState& state, HMENU menu) {
+  CheckMenuItem(menu, kMenuSortName,
+                state.browser->sort_key() == application::SortKey::kName
+                    ? MF_CHECKED
+                    : MF_UNCHECKED);
+  CheckMenuItem(menu, kMenuSortSize,
+                state.browser->sort_key() == application::SortKey::kSize
+                    ? MF_CHECKED
+                    : MF_UNCHECKED);
+  CheckMenuItem(menu, kMenuSortModified,
+                state.browser->sort_key() == application::SortKey::kModified
+                    ? MF_CHECKED
+                    : MF_UNCHECKED);
 }
 
 void update_menu_state(ViewState& state, HMENU menu) {
@@ -445,10 +557,22 @@ void update_menu_state(ViewState& state, HMENU menu) {
     return;
   }
   const UINT item = selected_entry(state) != nullptr ? MF_ENABLED : MF_GRAYED;
+  const UINT directory =
+      selected_entry(state) != nullptr && selected_entry(state)->is_directory
+          ? MF_ENABLED
+          : MF_GRAYED;
+  const UINT file =
+      selected_entry(state) != nullptr && !selected_entry(state)->is_directory
+          ? MF_ENABLED
+          : MF_GRAYED;
   EnableMenuItem(menu, kMenuOpen, item);
   EnableMenuItem(menu, kMenuRename, item);
   EnableMenuItem(menu, kMenuDelete, item);
   EnableMenuItem(menu, kMenuCopy, item);
+  EnableMenuItem(menu, kMenuCut, item);
+  EnableMenuItem(menu, kMenuProperties, item);
+  EnableMenuItem(menu, kMenuEdit, file);
+  EnableMenuItem(menu, kMenuRemoveEmpty, directory);
   EnableMenuItem(menu, kMenuPaste,
                  state.clipboard.empty() ? MF_GRAYED : MF_ENABLED);
 }
@@ -459,6 +583,8 @@ void show_context_menu(ViewState& state, POINT point) {
                  state.window, nullptr);
 }
 
+constexpr int kToolbarHeight = 62;
+
 void layout(ViewState& state, int width, int height) {
   int status_height = 0;
   if (state.status != nullptr) {
@@ -467,18 +593,70 @@ void layout(ViewState& state, int width, int height) {
     GetWindowRect(state.status, &rect);
     status_height = rect.bottom - rect.top;
   }
+  const int list_height = height - status_height - kToolbarHeight;
   if (state.list != nullptr) {
-    MoveWindow(state.list, 0, 0, width, height - status_height, TRUE);
+    MoveWindow(state.list, 0, kToolbarHeight, width,
+               list_height > 0 ? list_height : 0, TRUE);
+  }
+  if (state.path_edit != nullptr) {
+    MoveWindow(state.path_edit, 80, 8, width - 270, 22, TRUE);
+  }
+  if (state.search_edit != nullptr) {
+    MoveWindow(state.search_edit, 80, 36, width - 110, 22, TRUE);
+  }
+  if (state.go_button != nullptr) {
+    MoveWindow(state.go_button, width - 150, 7, 60, 24, TRUE);
+  }
+  if (state.up_button != nullptr) {
+    MoveWindow(state.up_button, width - 90, 7, 60, 24, TRUE);
+  }
+  if (state.refresh_button != nullptr) {
+    MoveWindow(state.refresh_button, width - 90, 35, 60, 24, TRUE);
   }
 }
 
 void create_children(ViewState& state) {
   HINSTANCE instance = GetModuleHandleW(nullptr);
 
+  // Path bar: typing a path and pressing 前往 calls navigate(), which runs it
+  // through absolute_lexical() — the same code the tests exercise.
+  CreateWindowExW(0, L"Static", L"路径", WS_CHILD | WS_VISIBLE, 12, 11, 60,
+                  20, state.window, reinterpret_cast<HMENU>(1), instance,
+                  nullptr);
+  state.path_edit = CreateWindowExW(
+      WS_EX_CLIENTEDGE, L"Edit", L"",
+      WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 80, 8, 400, 22, state.window,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPathEditId)), instance,
+      nullptr);
+  state.go_button = CreateWindowExW(
+      0, L"Button", L"前往", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+      590, 7, 60, 24, state.window,
+                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(kButtonGo)),
+                  instance, nullptr);
+  state.up_button = CreateWindowExW(
+      0, L"Button", L"上级", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+      650, 7, 60, 24, state.window,
+                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(kButtonUp)),
+                  instance, nullptr);
+
+  CreateWindowExW(0, L"Static", L"过滤", WS_CHILD | WS_VISIBLE, 12, 39, 60,
+                  20, state.window, reinterpret_cast<HMENU>(2), instance,
+                  nullptr);
+  state.search_edit = CreateWindowExW(
+      WS_EX_CLIENTEDGE, L"Edit", L"",
+      WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 80, 36, 400, 22, state.window,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSearchEditId)), instance,
+      nullptr);
+  state.refresh_button = CreateWindowExW(
+      0, L"Button", L"刷新", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+      650, 35, 60, 24, state.window,
+                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(kButtonRefresh)),
+                  instance, nullptr);
+
   state.list = CreateWindowExW(
       WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
       WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-      0, 0, 0, 0, state.window,
+      0, kToolbarHeight, 0, 0, state.window,
       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kListId)), instance, nullptr);
   ListView_SetExtendedListViewStyle(
       state.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -503,17 +681,64 @@ void create_children(ViewState& state) {
       instance, nullptr);
 
   const HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+  SendMessageW(state.path_edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+  SendMessageW(state.search_edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+  SendMessageW(state.go_button, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+  SendMessageW(state.up_button, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+  SendMessageW(state.refresh_button, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
   SendMessageW(state.list, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
   SendMessageW(state.status, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 }
 
-void handle_command(ViewState& state, int command) {
+void handle_command(ViewState& state, int command, WORD notification) {
+  // EN_CHANGE on the filter box fires on every keystroke; all other commands
+  // here are BN_CLICKED (0) or menu items.
+  if (command == kSearchEditId && notification == EN_CHANGE) {
+    apply_search(state);
+    return;
+  }
   switch (command) {
+    case kButtonGo:
+      go_to_path(state);
+      break;
+    case kButtonUp:
+      go_up(state);
+      break;
+    case kButtonRefresh:
+      refresh(state);
+      break;
+    case kMenuCut:
+      copy_selected(state, true);
+      break;
+    case kMenuProperties:
+      show_properties_selected(state);
+      break;
+    case kMenuEdit:
+      show_editor_selected(state);
+      break;
+    case kMenuPathTool:
+      win32::show_path_tool(state.window, state.browser->current());
+      break;
+    case kMenuRemoveEmpty:
+      remove_empty_selected(state);
+      break;
+    case kMenuSortName:
+      sort_column(state, 0);
+      break;
+    case kMenuSortSize:
+      sort_column(state, 1);
+      break;
+    case kMenuSortModified:
+      sort_column(state, 2);
+      break;
     case kMenuOpen:
       open_selected(state);
       break;
     case kMenuCreateFolder:
       create_folder(state);
+      break;
+    case kMenuCreateFile:
+      create_file(state);
       break;
     case kMenuRename:
       rename_selected(state);
@@ -570,7 +795,10 @@ void handle_key(ViewState& state, WPARAM key) {
   }
   switch (key) {
     case 'C':
-      copy_selected(state);
+      copy_selected(state, false);
+      break;
+    case 'X':
+      copy_selected(state, true);
       break;
     case 'V':
       paste_into_current(state);
@@ -578,7 +806,12 @@ void handle_key(ViewState& state, WPARAM key) {
     case 'N':
       if (shift) {
         create_folder(state);
+      } else {
+        create_file(state);
       }
+      break;
+    case 'P':
+      win32::show_path_tool(state.window, state.browser->current());
       break;
     default:
       break;
@@ -601,6 +834,10 @@ void handle_notify(ViewState& state, const NMHDR& header) {
   }
   if (header.code == LVN_KEYDOWN) {
     handle_key(state, reinterpret_cast<const NMLVKEYDOWN&>(header).wVKey);
+    return;
+  }
+  if (header.code == LVN_COLUMNCLICK) {
+    sort_column(state, reinterpret_cast<const NMLISTVIEW&>(header).iSubItem);
   }
 }
 
@@ -627,7 +864,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
       return 0;
     case WM_COMMAND:
       if (state != nullptr) {
-        handle_command(*state, LOWORD(wparam));
+        handle_command(*state, LOWORD(wparam), HIWORD(wparam));
       }
       return 0;
     case WM_NOTIFY:
@@ -637,7 +874,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
       return 0;
     case WM_INITMENUPOPUP:
       if (state != nullptr) {
-        update_menu_state(*state, reinterpret_cast<HMENU>(lparam));
+        HMENU popup = reinterpret_cast<HMENU>(lparam);
+        update_menu_state(*state, popup);
+        show_sort_menu(*state, popup);
       }
       return 0;
     case WM_DESTROY:
@@ -679,12 +918,18 @@ int run_file_manager(application::FileBrowser& browser,
   HMENU file_menu = CreatePopupMenu();
   AppendMenuW(file_menu, MF_STRING, kMenuOpen, L"打开\tEnter");
   AppendMenuW(file_menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(file_menu, MF_STRING, kMenuCreateFile, L"新建文件\tCtrl+N");
   AppendMenuW(file_menu, MF_STRING, kMenuCreateFolder, L"新建文件夹\tCtrl+Shift+N");
   AppendMenuW(file_menu, MF_STRING, kMenuRename, L"重命名\tF2");
   AppendMenuW(file_menu, MF_STRING, kMenuDelete, L"删除\tDelete");
+  AppendMenuW(file_menu, MF_STRING, kMenuRemoveEmpty, L"只删除空目录");
   AppendMenuW(file_menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(file_menu, MF_STRING, kMenuCut, L"剪切\tCtrl+X");
   AppendMenuW(file_menu, MF_STRING, kMenuCopy, L"复制\tCtrl+C");
   AppendMenuW(file_menu, MF_STRING, kMenuPaste, L"粘贴\tCtrl+V");
+  AppendMenuW(file_menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(file_menu, MF_STRING, kMenuProperties, L"属性");
+  AppendMenuW(file_menu, MF_STRING, kMenuEdit, L"查看/编辑文本");
   AppendMenuW(file_menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(file_menu, MF_STRING, kMenuRefresh, L"刷新\tF5");
   AppendMenuW(file_menu, MF_STRING, kMenuUp, L"上级\tBackspace");
@@ -692,16 +937,34 @@ int run_file_manager(application::FileBrowser& browser,
   AppendMenuW(file_menu, MF_STRING, kMenuExit, L"退出");
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file_menu), L"文件");
 
+  HMENU view_menu = CreatePopupMenu();
+  AppendMenuW(view_menu, MF_STRING, kMenuSortName, L"按名称排序");
+  AppendMenuW(view_menu, MF_STRING, kMenuSortSize, L"按大小排序");
+  AppendMenuW(view_menu, MF_STRING, kMenuSortModified, L"按修改时间排序");
+  AppendMenuW(view_menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(view_menu, MF_STRING, kMenuRefresh, L"刷新\tF5");
+  AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(view_menu), L"查看");
+
+  HMENU tools_menu = CreatePopupMenu();
+  AppendMenuW(tools_menu, MF_STRING, kMenuPathTool, L"路径工具\tCtrl+P");
+  AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(tools_menu), L"工具");
+
   state.context_menu = CreatePopupMenu();
   AppendMenuW(state.context_menu, MF_STRING, kMenuOpen, L"打开");
   AppendMenuW(state.context_menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(state.context_menu, MF_STRING, kMenuCreateFile, L"新建文件");
   AppendMenuW(state.context_menu, MF_STRING, kMenuCreateFolder, L"新建文件夹");
   AppendMenuW(state.context_menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(state.context_menu, MF_STRING, kMenuRename, L"重命名");
   AppendMenuW(state.context_menu, MF_STRING, kMenuDelete, L"删除");
+  AppendMenuW(state.context_menu, MF_STRING, kMenuRemoveEmpty, L"只删除空目录");
   AppendMenuW(state.context_menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(state.context_menu, MF_STRING, kMenuCut, L"剪切");
   AppendMenuW(state.context_menu, MF_STRING, kMenuCopy, L"复制");
   AppendMenuW(state.context_menu, MF_STRING, kMenuPaste, L"粘贴");
+  AppendMenuW(state.context_menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(state.context_menu, MF_STRING, kMenuProperties, L"属性");
+  AppendMenuW(state.context_menu, MF_STRING, kMenuEdit, L"查看/编辑文本");
 
   HWND window = CreateWindowExW(
       0, kWindowClass, L"apparch 文件管理",
