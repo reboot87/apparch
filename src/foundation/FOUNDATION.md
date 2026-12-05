@@ -39,7 +39,7 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 | `system/env.hpp` | 跨平台环境变量读取 |
 | `system/process.hpp` | `process_id` / `executable_path` / `process_name` / `hardware_concurrency` |
 | `system/shared_library.hpp` | `SharedLibrary`:dlopen/LoadLibrary 的 RAII 包装 + `symbol<T>()` |
-| `system/plugin_abi.h` | 插件 C ABI:描述符、特性表、入口符号(纯 C,插件不链接本库) |
+| `system/plugin_abi.h` | 插件 C ABI:描述符、特性表、入口符号(纯 C,跨编译器稳定) |
 | `system/plugin.hpp` | `Plugin` / `PluginHost`:加载、ABI 校验、特性注册、目录扫描 |
 | `system/thread.hpp` | `ThreadPool` + shutdown/submit |
 | `system/time.hpp` | `unix_millis` / `iso8601` + 计时器 |
@@ -98,8 +98,28 @@ apparch_plugin_entry(void) {
 }
 ```
 
-插件只 include 这个 C 头，**不链接 `apparch_foundation`**——一旦依赖宿主的 C++
-运行时，ABI 边界就失去意义。
+插件与宿主的**边界**只由这个 C 头定义：入口符号、描述符、以及"对象在插件里创建就在
+插件里销毁"的所有权规则。它约束的是跨越边界的那一次调用，不是插件能用的能力范围——
+插件是本仓库自己写的，不需要为了 ABI 干净把自己变哑巴。
+
+基础能力的取用分两档：
+
+1. **纯头文件能力，直接 include，零链接**：`core/bytes.hpp`（`BinaryReader` 小端读取）、
+   `core/result.hpp`、`core/scope.hpp`、`core/bit_flags.hpp`、`text/hex.hpp`、
+   `text/base64.hpp`。这一档是默认选择，绝大多数插件只需要它。
+2. **需要 `.cpp` 的能力**（`text/format`、`text/string`、`text/json`、`system/file`、
+   `system/path`）：`target_link_libraries(<plugin> PRIVATE apparch_foundation)`。
+   该库已开 `POSITION_INDEPENDENT_CODE`，可以直接链进 MODULE；静态链接只拉取被引用的
+   目标文件，不会把整个库塞进插件。
+
+唯一禁止的是两个**有状态单例**：
+
+- `get_logger()` / 命名 logger 注册表；
+- `Metrics::*` 注册表。
+
+静态链接会让插件拿到属于它自己的一份注册表，日志进不了宿主的 sink、计数器宿主也读不到。
+插件出错应该返回错误码，由宿主带着上下文（文件路径、插件名）记录日志——`error_text()`
+这类回调就是为此存在的。
 
 部署形态：
 
@@ -112,15 +132,14 @@ apparch_plugin_entry(void) {
   因为对象的代码在库里，卸载后再销毁会跳到已释放的内存。
 - `abi_version` 只在删除、重排或改变字段语义时递增。
 
-### 参考实现：图片解码
+### 写一个新插件
 
-`platform/image_decoder_abi.h` + `plugins/image_bmp/` 把同一套机制用在图片解码上，
-可作为新插件的模板：
+1. 在 `plugins/<名字>/` 下实现 `apparch_plugin_entry`，只 include `plugin_abi.h`
+   和你要实现的能力契约头（能力契约放在 `platform/`，纯 C，自带独立版本号）。
+2. 在根 `CMakeLists.txt` 里 `add_library(<target> MODULE ...)`，并把 target 加入
+   `foreach(plugin_target ...)`，输出目录会自动指向 `<build>/plugins`。
+3. 宿主侧用 `PluginHost::scan(dir)` 加载，按特性名 `find_feature`/`create_handle`
+   取实例；不认识的能力契约版本在 `from_handle` 里校验并拒绝。
 
-- `plugins/image_bmp/` 只 include 两个 C ABI 头，不链接宿主，实现 24/32 位未压缩
-  BMP（含自底向上/自顶向下翻转、行 4 字节对齐、BGR→RGB）。
-- 宿主侧 `platform/image.hpp` 的 `ImageDecoders::scan(dir)` 复用 `PluginHost`：
-  只保留暴露 `image.decode` 特性的插件，其余插件正常加载但不参与解码；
-  解码器还有自己的 `APPARCH_IMAGE_DECODER_ABI_VERSION`，与插件 ABI 版本独立校验。
-- 插件构建为 MODULE 输出到 `<build>/plugins`，`apparch_image_info <file>` 默认从
-  二进制所在目录找解码器，放进去就能用。
+插件目录默认取二进制所在目录，`apparch_plugin_info [dir]` 可以列出已加载插件的
+元数据和被拒库的原因。

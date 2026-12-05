@@ -38,6 +38,13 @@ add_library(apparch_foundation STATIC
 )
 
 target_include_directories(apparch_foundation PUBLIC "${CMAKE_SOURCE_DIR}/src")
+
+# Plugins may link this library statically (see FOUNDATION.md), and a MODULE
+# must be built from position-independent objects on Linux/MinGW. Without this
+# the failure only shows up later, as "recompile with -fPIC" at plugin link
+# time. MSVC has no equivalent flag and ignores the property.
+set_target_properties(apparch_foundation PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # std::thread in thread.cpp needs pthread on POSIX. PUBLIC so consumers that
 # use Event/std::thread through our headers pick up the link flag too.
 target_link_libraries(apparch_foundation PUBLIC Threads::Threads)

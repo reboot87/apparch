@@ -1,7 +1,6 @@
 add_library(apparch_platform STATIC
   file_kv_store.cpp
   store_factory.cpp
-  image.cpp
 )
 
 target_include_directories(apparch_platform PUBLIC "${CMAKE_SOURCE_DIR}/src")

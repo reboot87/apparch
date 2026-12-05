@@ -1,9 +1,11 @@
 // Minimal plugin used by the unit tests.
 //
-// It includes only the C ABI header and links nothing from the project: that is
-// exactly the contract a third-party plugin has to follow, so loading it proves
-// the boundary really is C-only. Building this same source with
-// APPARCH_TEST_PLUGIN_BAD_ABI produces a plugin the host must reject.
+// It includes only the C ABI header and links nothing from the project, which
+// proves the load path really is C-only: a library built without any knowledge
+// of the host can still be loaded and called. Real plugins may additionally use
+// header-only foundation helpers or link apparch_foundation (see FOUNDATION.md).
+// Building this same source with APPARCH_TEST_PLUGIN_BAD_ABI produces a plugin
+// the host must reject.
 
 #include "foundation/system/plugin_abi.h"
 
