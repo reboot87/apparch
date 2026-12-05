@@ -2,7 +2,10 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
+
+#include "foundation/core/result.hpp"
 
 namespace apparch::foundation {
 
@@ -10,17 +13,17 @@ namespace apparch::foundation {
 // locating resources next to the binary. Platform headers stay out of this
 // public header (pimpl-style free functions).
 
-// Returns the OS process id; 0 on failure (should not happen on supported OS).
-std::uint64_t process_id() noexcept;
+// Nullopt only on platforms where the OS does not expose a process id.
+std::optional<std::uint64_t> process_id() noexcept;
 
-// Full path of the running executable; empty when the platform cannot report
-// it. Windows: GetModuleFileNameW, Linux: /proc/self/exe.
-std::filesystem::path executable_path();
+// Full path of the running executable. Error carries the platform message
+// when the OS cannot report it.
+Result<std::filesystem::path> executable_path();
 
-// Executable file name without its directory. Empty on failure.
-std::string process_name();
+// Executable file name without its directory.
+Result<std::string> process_name();
 
-// Returns the number of logical CPUs, or 0 if unknown. Useful for sizing pools.
-unsigned hardware_concurrency() noexcept;
+// Nullopt when the runtime cannot report a CPU count.
+std::optional<unsigned> hardware_concurrency() noexcept;
 
 }  // namespace apparch::foundation

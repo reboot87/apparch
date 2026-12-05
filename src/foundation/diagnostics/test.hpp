@@ -9,6 +9,8 @@
 
 namespace apparch::foundation::test {
 
+// Test-only state. It intentionally lives only in test binaries and is not part
+// of production module state; production APIs use explicit ownership.
 struct TestCase {
   std::string name;
   std::function<void()> body;

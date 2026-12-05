@@ -35,29 +35,29 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 ### system — 系统、文件、时间与并发
 | 文件 | 职责 |
 |---|---|
-| `system/file.hpp` | `read_file` / `write_file` / `atomic_write` + copy/move/size/exists + `list_directory`（`DirEntry`：名字/大小/是否目录/修改时间） |
+| `system/file.hpp` | 全部返回 `Result`：`read_file` / `write_file` / `atomic_write` + copy/move/remove/`file_size`/`file_exists` + `list_directory`（`DirEntry`：名字/大小/是否目录/修改时间）。不存在返回 `kNotFound`，其余失败返回 `kIo` 并带平台码文本 |
 | `system/error_text.hpp` | `system_error_text` / `last_system_error` / `platform_error`：平台错误码与 UTF-8 文本 |
-| `system/path.hpp` | `data_dir` / `ensure_dir` / `home_dir` + expand_home / `absolute_lexical` / `executable_dir` |
+| `system/path.hpp` | `ensure_dir` / `absolute_lexical` / `executable_dir` 返回 `Result`；`home_dir` 返回 `optional`（HOME 可能不存在，属"结果可能不存在"而非失败）+ expand_home / `data_dir` |
 | `system/env.hpp` | 跨平台环境变量读取 |
-| `system/process.hpp` | `process_id` / `executable_path` / `process_name` / `hardware_concurrency` |
+| `system/process.hpp` | `process_id` / `hardware_concurrency` 返回 `optional`；`executable_path` / `process_name` 返回 `Result`（失败带平台码文本） |
 | `system/shared_library.hpp` | `SharedLibrary`:dlopen/LoadLibrary 的 RAII 包装 + `symbol<T>()` |
 | `system/plugin_abi.h` | 插件 C ABI:描述符、特性表、入口符号(纯 C,跨编译器稳定) |
-| `system/plugin.hpp` | `Plugin` / `PluginHost`:加载、ABI 校验、特性注册、目录扫描 |
+| `system/plugin.hpp` | `Plugin` / `PluginHost`：`create`/`create_handle` 返回 `Result`；`scan` 返回 `Result<ScanReport>`（loaded + errors）；`info()` 返回 `optional` |
 | `system/thread.hpp` | `ThreadPool` + shutdown/submit |
-| `system/time.hpp` | `unix_millis` / `iso8601` / `format_local_time`（文件时间 → "YYYY-MM-DD HH:MM"） |
+| `system/time.hpp` | `unix_millis` / `iso8601` / `format_local_time`（返回 `optional<string>`，文件时间 → "YYYY-MM-DD HH:MM"，转换失败是"结果不存在"而非系统错误） |
 | `system/config.hpp` | `Config` 配置加载 |
 | `system/id.hpp` | `new_uuid` |
 
 ### diagnostics — 日志、事件与自测
 | 文件 | 职责 |
 |---|---|
-| `diagnostics/log.hpp` | 日志公共 API(Logger/SourceLocation/registry) |
+| `diagnostics/log.hpp` | 日志公共 API(Logger/SourceLocation) + `LoggerRegistry` 显式实例（create/get/default_logger） |
 | `diagnostics/log_format.hpp` | 格式化日志糖(`logger.warn(...)`) |
 | `diagnostics/log_builtin.cpp` | 内置日志后端 |
 | `diagnostics/log_spdlog.cpp` | spdlog 后端适配器 |
 | `diagnostics/event.hpp` | 线程安全 `Event` / `ScopedConnection` |
-| `diagnostics/test.hpp` | 轻量自测框架(`APPARCH_TEST_CASE`) |
-| `diagnostics/metrics.hpp` | 计数器/计量器(新) |
+| `diagnostics/test.hpp` | 轻量自测框架(`APPARCH_TEST_CASE`)，内部全局注册表是 **test-only 例外** |
+| `diagnostics/metrics.hpp` | `MetricsRegistry` 显式实例：increment/set/get/snapshot |
 | `diagnostics/stopwatch.hpp` | RAII 计时器(新) |
 
 ## 约定
@@ -97,6 +97,18 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 - 同一失败在不同平台/后端必须给同一个 `code`，即使 `message` 的措辞不同。
 - `Result::value()` 在错误态是契约违反，调用前必须 `ok()` 判断。
 
+## 返回值语义
+
+| 情形 | 返回类型 | 禁止做法 |
+|---|---|---|
+| 可预期失败（打开/读写/网络/解析等） | `Result<T>` / `Result<void>` | `bool` + 输出参数、`0`/`-1`/`nullptr` 哨兵、空对象 |
+| 结果可能不存在（HOME 目录、进程 id 为 0 平台、时间格式化失败等），失败不是"错误" | `std::optional<T>` | 空字符串、空路径、静态空对象 |
+| 只会因契约违反而失败（纯函数、内存充足前提下的操作） | 直接返回 `T` | 任何错误通道 |
+
+- 禁止用空对象、`0`、`-1`、`nullptr` 隐式表达"失败了"——调用方无法与合法值区分。
+- 失败必须带上下文：`message` 以 `__func__` 开头，平台调用失败时平台码与文本进 `message`。
+- `bool` 返回只允许用在语义本来就是"是/否查询"且查询本身不会失败的场合。
+
 
 ## 插件系统（按需携带动态库）
 
@@ -115,10 +127,12 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
    - `on_load` 返回非 0 中止加载；`on_unload` 在卸载前调用。
    - `features[]` 的 `create` / `destroy` 都在插件内执行，宿主只传不透明指针，
      绝不自己分配或释放插件对象。
-3. **`Plugin` / `PluginHost`（宿主）** — `scan(dir)` 只接受平台命名约定的库
-   （`.dll` / `.so` / `.dylib`），ABI 不符、缺入口符号、重复插件名的库被跳过并
-   写入 `errors()`，不会中断启动。`FeatureHandle` 是实例的 RAII 持有者，析构时
-   回调插件自己的 `destroy()`，优先于裸 `create()`/`destroy()` 配对。
+3. **`Plugin` / `PluginHost`（宿主）** — `scan(dir)` 返回 `Result<ScanReport>`，
+   只接受平台命名约定的库（`.dll` / `.so` / `.dylib`）；ABI 不符、缺入口符号、
+   重复插件名的库被跳过并写入 `ScanReport::errors`，不会中断启动。
+   `create(feature)` / `create_handle(feature)` 返回 `Result`，未知特性是
+   `kNotFound`。`FeatureHandle` 是实例的 RAII 持有者，析构时回调插件自己的
+   `destroy()`，优先于裸 `create()`/`destroy()` 配对。
 
 写一个插件（完整示例见 `tests/test_plugin.cpp`）：
 
@@ -146,14 +160,16 @@ apparch_plugin_entry(void) {
    该库已开 `POSITION_INDEPENDENT_CODE`，可以直接链进 MODULE；静态链接只拉取被引用的
    目标文件，不会把整个库塞进插件。
 
-唯一禁止的是两个**有状态单例**：
+日志与计数器都是**显式实例**，不再是进程级全局注册表：
 
-- `get_logger()` / 命名 logger 注册表；
-- `Metrics::*` 注册表。
+- `LoggerRegistry`：宿主创建一个实例，`create("name")` 建命名 logger，
+  `default_logger()` 提供缺省。组件构造时注入 `LoggerPtr`，不自己找全局。
+- `MetricsRegistry`：显式实例，`increment/set/get/snapshot`。
 
-静态链接会让插件拿到属于它自己的一份注册表，日志进不了宿主的 sink、计数器宿主也读不到。
-插件出错应该返回错误码，由宿主带着上下文（文件路径、插件名）记录日志——`error_text()`
-这类回调就是为此存在的。
+插件**不得**静态链接引用这两个注册表实例的翻译单元：静态链接会让插件拿到属于它
+自己的一份注册表副本，日志进不了宿主的 sink、计数器宿主也读不到。插件出错应该
+返回错误码，由宿主带着上下文（文件路径、插件名）记录日志——`error_text()` 这类
+回调就是为此存在的。
 
 部署形态：
 

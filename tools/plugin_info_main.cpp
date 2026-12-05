@@ -41,30 +41,42 @@ int main(int argc, char** argv) {
   if (argc > 1) {
     directory = argv[1];
   } else {
-    directory = foundation::executable_dir();
-  }
-  if (directory.empty()) {
-    std::fprintf(stderr, "cannot determine the plugin directory\n");
-    return 2;
+    const foundation::Result<std::filesystem::path> located =
+        foundation::executable_dir();
+    if (!located) {
+      std::fprintf(stderr, "cannot determine the plugin directory: %s\n",
+                   located.error().message.c_str());
+      return 2;
+    }
+    directory = located.value();
   }
 
   foundation::PluginHost host;
-  const std::size_t loaded = host.scan(directory);
+  const foundation::Result<foundation::ScanReport> scan = host.scan(directory);
+  if (!scan) {
+    std::fprintf(stderr, "cannot scan plugins: %s\n",
+                 scan.error().message.c_str());
+    return 2;
+  }
 
   std::printf("plugin directory: %s\n", directory.string().c_str());
-  std::printf("loaded: %zu\n", loaded);
+  std::printf("loaded: %zu\n", scan.value().loaded);
   for (const foundation::Plugin& plugin : host.plugins()) {
-    const foundation::PluginInfo& info = plugin.info();
-    std::printf("  %s %s\n", info.name.c_str(), info.version.c_str());
-    if (!info.description.empty()) {
-      std::printf("    %s\n", info.description.c_str());
+    const std::optional<foundation::PluginInfo> info = plugin.info();
+    if (!info) {
+      continue;
     }
-    std::printf("    path: %s\n", info.path.string().c_str());
-    for (const std::string& feature : info.features) {
+    std::printf("  %s %s\n", info.value().name.c_str(),
+                info.value().version.c_str());
+    if (!info.value().description.empty()) {
+      std::printf("    %s\n", info.value().description.c_str());
+    }
+    std::printf("    path: %s\n", info.value().path.string().c_str());
+    for (const std::string& feature : info.value().features) {
       std::printf("    feature: %s\n", feature.c_str());
     }
   }
-  for (const std::string& error : host.errors()) {
+  for (const std::string& error : scan.value().errors) {
     std::fprintf(stderr, "skipped: %s\n", error.c_str());
   }
 

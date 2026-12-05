@@ -45,7 +45,8 @@ int main(int argc, char** argv) {
   options.process_role = "crash-fixture";
   options.max_dumps = 5;
 
-  auto logger = foundation::create_logger("crash");
+  foundation::LoggerRegistry loggers;
+  auto logger = loggers.create("crash");
   logger->set_pattern("[%n][%l] %v");
 
   if (!platform::install_crash_handler(options, logger)) {

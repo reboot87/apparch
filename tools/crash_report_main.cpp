@@ -118,17 +118,22 @@ int main(int argc, char** argv) {
       target = dump;
       target.replace_extension(".html");
     }
-    if (!platform::write_html_report(report.value(), target)) {
-      std::fprintf(stderr, "cannot write %s\n", target.string().c_str());
+    const foundation::Result<void> written =
+        platform::write_html_report(report.value(), target);
+    if (!written) {
+      std::fprintf(stderr, "cannot write %s: %s\n", target.string().c_str(),
+                   written.error().message.c_str());
       return 1;
     }
     std::printf("\nHTML report: %s\n", target.string().c_str());
   }
 
   if (!json.empty()) {
-    if (!foundation::atomic_write(json,
-                                  platform::render_json_report(report.value()))) {
-      std::fprintf(stderr, "cannot write %s\n", json.string().c_str());
+    const foundation::Result<void> written = foundation::atomic_write(
+        json, platform::render_json_report(report.value()));
+    if (!written) {
+      std::fprintf(stderr, "cannot write %s: %s\n", json.string().c_str(),
+                   written.error().message.c_str());
       return 1;
     }
     std::printf("JSON report: %s\n", json.string().c_str());

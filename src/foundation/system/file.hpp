@@ -10,39 +10,41 @@
 
 namespace apparch::foundation {
 
-// Reads a whole file as bytes. Returns an empty string both for an empty file
-// and for a missing/unreadable file; use read_file(path, &ok) to distinguish.
-std::string read_file(const std::filesystem::path& path);
-std::string read_file(const std::filesystem::path& path, bool& ok);
+// Reads a whole file as bytes. Failure (missing file, permission, I/O) is an
+// Error; an empty successful result is a genuinely empty file.
+Result<std::string> read_file(const std::filesystem::path& path);
 
-// Writes content to a file, truncating it. Returns false on any I/O error.
-bool write_file(const std::filesystem::path& target, std::string_view content);
+// Writes content to a file, truncating it. Creates missing parent directories.
+Result<void> write_file(const std::filesystem::path& target,
+                        std::string_view content);
 
 // Writes a temporary file then renames it into place, so readers never see a
-// partially written file. Returns false on any filesystem error.
-bool atomic_write(const std::filesystem::path& target, std::string_view content);
+// partially written file.
+Result<void> atomic_write(const std::filesystem::path& target,
+                          std::string_view content);
 
-// Filesystem queries and copy/move. All return false / 0 on error.
-bool file_exists(const std::filesystem::path& path) noexcept;
-std::uintmax_t file_size(const std::filesystem::path& path) noexcept;
-bool copy_file(const std::filesystem::path& from,
-               const std::filesystem::path& to, bool overwrite = false);
-bool move_file(const std::filesystem::path& from,
-               const std::filesystem::path& to);
+// Filesystem queries and copy/move. All fallible operations return Result so
+// "absent" and "could not check" are never collapsed into one value.
+Result<bool> file_exists(const std::filesystem::path& path);
+Result<std::uintmax_t> file_size(const std::filesystem::path& path);
+Result<void> copy_file(const std::filesystem::path& from,
+                       const std::filesystem::path& to, bool overwrite = false);
+Result<void> move_file(const std::filesystem::path& from,
+                       const std::filesystem::path& to);
 
 // Removes a file or an empty directory. Fails for a non-empty directory, so a
 // single call can never take a whole tree with it by accident.
-bool remove_path(const std::filesystem::path& path);
+Result<void> remove_path(const std::filesystem::path& path);
 
 // Removes a file or a directory with all of its contents. Deliberately a
 // separate name from remove_path(): the consequence is different.
-bool remove_all(const std::filesystem::path& path);
+Result<void> remove_all(const std::filesystem::path& path);
 
 // Copies a file or an entire directory tree. `to` is the destination path
 // itself, not a parent directory. Existing destinations are kept unless
 // `overwrite` is set.
-bool copy_path(const std::filesystem::path& from,
-               const std::filesystem::path& to, bool overwrite = false);
+Result<void> copy_path(const std::filesystem::path& from,
+                       const std::filesystem::path& to, bool overwrite = false);
 
 // One entry returned by list_directory(). `size` is 0 for directories, and
 // `modified` is left at its epoch value when the timestamp cannot be read.

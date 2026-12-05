@@ -43,7 +43,8 @@ std::string iso8601(std::int64_t millis) {
          zero_padded(utc.tm_sec, 2) + 'Z';
 }
 
-std::string format_local_time(std::filesystem::file_time_type time) {
+std::optional<std::string> format_local_time(
+    std::filesystem::file_time_type time) {
   using namespace std::chrono;
   // file_clock and system_clock share an epoch in practice but not a type;
   // shifting by the difference of their now() is the portable C++17 bridge.
@@ -54,15 +55,16 @@ std::string format_local_time(std::filesystem::file_time_type time) {
 
   std::tm local{};
 #if defined(_WIN32)
-  if (localtime_s(&local, &seconds) != 0) return {};
+  if (localtime_s(&local, &seconds) != 0) return std::nullopt;
 #else
-  if (localtime_r(&seconds, &local) == nullptr) return {};
+  if (localtime_r(&seconds, &local) == nullptr) return std::nullopt;
 #endif
-  return zero_padded(local.tm_year + 1900, 4) + '-' +
-         zero_padded(local.tm_mon + 1, 2) + '-' +
-         zero_padded(local.tm_mday, 2) + ' ' +
-         zero_padded(local.tm_hour, 2) + ':' +
-         zero_padded(local.tm_min, 2);
+  return std::optional<std::string>(
+      zero_padded(local.tm_year + 1900, 4) + '-' +
+      zero_padded(local.tm_mon + 1, 2) + '-' +
+      zero_padded(local.tm_mday, 2) + ' ' +
+      zero_padded(local.tm_hour, 2) + ':' +
+      zero_padded(local.tm_min, 2));
 }
 
 }  // namespace apparch::foundation

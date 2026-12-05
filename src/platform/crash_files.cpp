@@ -175,7 +175,7 @@ std::string make_dump_name(std::string_view app_name, unsigned long pid,
   return name;
 }
 
-std::string read_file(const std::filesystem::path& path) {
+foundation::Result<std::string> read_file(const std::filesystem::path& path) {
   return foundation::read_file(path);
 }
 

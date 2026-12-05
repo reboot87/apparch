@@ -13,11 +13,12 @@ int main() {
   using namespace apparch;
 
   // Loggers are created once at the composition root and injected explicitly.
-  // The name becomes %n in the pattern, so every line shows its owner.
-  auto app_log = foundation::create_logger("app");
-  auto storage_log = foundation::create_logger("storage");
-  auto workspace_log = foundation::create_logger("workspace");
-  auto repository_log = foundation::create_logger("repository");
+  // The registry itself is injected by ownership here, not a process-wide global.
+  foundation::LoggerRegistry loggers;
+  auto app_log = loggers.create("app");
+  auto storage_log = loggers.create("storage");
+  auto workspace_log = loggers.create("workspace");
+  auto repository_log = loggers.create("repository");
   const auto configure = [](const foundation::LoggerPtr& logger) {
     logger->set_pattern("[%n][%l] %v");
   };
@@ -27,8 +28,10 @@ int main() {
   configure(repository_log);
 
   const auto root = foundation::data_dir("apparch") / "data";
-  if (!foundation::ensure_dir(root)) {
-    app_log->error("cannot create data directory");
+  const foundation::Result<void> prepared = foundation::ensure_dir(root);
+  if (!prepared) {
+    app_log->error("cannot create data directory: {}",
+                   prepared.error().message.c_str());
     return 1;
   }
 

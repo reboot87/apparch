@@ -19,21 +19,27 @@ struct MetricCounter {
 using MetricCounterPtr = std::shared_ptr<MetricCounter>;
 }  // namespace detail
 
-// Thread-safe named counters/gauges for lightweight instrumentation. Registry
-// is process-wide; snapshots give consistent point-in-time views. No third-party
-// dependency and no dynamic allocation on the hot increment path.
-class Metrics {
+// Thread-safe named counters/gauges for lightweight instrumentation. Ownership
+// is explicit: create one instance at a composition root and inject it where
+// metrics are needed. Snapshots give consistent point-in-time views. No
+// third-party dependency and no dynamic allocation on the hot increment path.
+class MetricsRegistry {
  public:
   struct Snapshot {
     std::string name;
     std::int64_t value;
   };
 
-  static void increment(std::string_view name, std::int64_t by = 1);
-  static void set(std::string_view name, std::int64_t value);
-  static std::int64_t get(std::string_view name);
-  static std::vector<Snapshot> snapshot();
-  static void clear();
+  void increment(std::string_view name, std::int64_t by = 1);
+  void set(std::string_view name, std::int64_t value);
+  std::int64_t get(std::string_view name);
+  std::vector<Snapshot> snapshot();
+  void clear();
+
+ private:
+  detail::MetricCounterPtr counter_for(std::string_view name);
+  std::mutex mutex_;
+  std::unordered_map<std::string, detail::MetricCounterPtr> counters_;
 };
 
 }  // namespace apparch::foundation

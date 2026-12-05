@@ -89,8 +89,8 @@ std::string render_json_report(const CrashReport& report);
 
 // Self-contained HTML (no external CSS/JS), adapts to light and dark themes.
 std::string render_html_report(const CrashReport& report);
-bool write_html_report(const CrashReport& report,
-                       const std::filesystem::path& output);
+foundation::Result<void> write_html_report(
+    const CrashReport& report, const std::filesystem::path& output);
 
 // Convenience: analyze a dump and write report.html next to it.
 foundation::Result<std::filesystem::path> analyze_to_html(

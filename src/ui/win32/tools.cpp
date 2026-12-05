@@ -107,10 +107,13 @@ std::wstring path_tool_answer(int command, const std::wstring& raw) {
       result = foundation::expand_home(path);
       text = "expand_home: " + result.string();
       break;
-    case 201:
-      result = foundation::absolute_lexical(path);
-      text = "absolute_lexical: " + result.string();
+    case 201: {
+      const foundation::Result<std::filesystem::path> absolute =
+          foundation::absolute_lexical(path);
+      text = absolute ? "absolute_lexical: " + absolute.value().string()
+                      : "absolute_lexical: error: " + absolute.error().message;
       break;
+    }
     case 202:
       result = path.parent_path();
       text = "parent_path: " + result.string();
@@ -123,27 +126,40 @@ std::wstring path_tool_answer(int command, const std::wstring& raw) {
       result = path.extension();
       text = "extension: " + result.string();
       break;
-    case 205:
-      result = foundation::home_dir();
-      text = "home_dir: " + result.string();
+    case 205: {
+      const std::optional<std::filesystem::path> home = foundation::home_dir();
+      text = home ? "home_dir: " + home.value().string()
+                  : "home_dir: <unset>";
       break;
-    case 206:
-      result = foundation::executable_dir();
-      text = "executable_dir: " + result.string();
+    }
+    case 206: {
+      const foundation::Result<std::filesystem::path> directory =
+          foundation::executable_dir();
+      text = directory ? "executable_dir: " + directory.value().string()
+                       : "executable_dir: error: " + directory.error().message;
       break;
+    }
     case 207:
       result = foundation::data_dir("apparch");
       text = "data_dir(\"apparch\"): " + result.string();
       break;
-    case 208:
-      text = std::string("file_exists: ") +
-             (foundation::file_exists(path) ? "true" : "false");
+    case 208: {
+      const foundation::Result<bool> exists = foundation::file_exists(path);
+      text = "file_exists: " +
+             (exists ? (exists.value() ? std::string("true") : std::string("false"))
+                     : "error: " + exists.error().message);
       break;
-    case 209:
-      text = "file_size: " + std::to_string(foundation::file_size(path)) +
-             " B (" + foundation::format_size(foundation::file_size(path)) +
-             ")";
+    }
+    case 209: {
+      const foundation::Result<std::uintmax_t> size = foundation::file_size(path);
+      if (!size) {
+        text = "file_size: error: " + size.error().message;
+      } else {
+        text = "file_size: " + std::to_string(size.value()) + " B (" +
+               foundation::format_size(size.value()) + ")";
+      }
       break;
+    }
     case 210:
       text.clear();
       break;
@@ -249,9 +265,13 @@ struct EditorState {
   HWND status = nullptr;
 };
 
-std::wstring read_utf8_file(const std::filesystem::path& path, bool& ok) {
-  const std::string content = foundation::read_file(path, ok);
-  return widen(content);
+foundation::Result<std::wstring> read_utf8_file(
+    const std::filesystem::path& path) {
+  const foundation::Result<std::string> content = foundation::read_file(path);
+  if (!content) {
+    return foundation::Result<std::wstring>(content.error());
+  }
+  return foundation::Result<std::wstring>(widen(content.value()));
 }
 
 void set_editor_status(EditorState* state, const wchar_t* text) {
@@ -284,10 +304,16 @@ LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam,
       const HFONT font =
           static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
       SendMessageW(state->text, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-      bool ok = false;
-      const std::wstring content = read_utf8_file(state->path, ok);
-      SetWindowTextW(state->text, content.c_str());
-      set_editor_status(state, ok ? L"已读取" : L"读取失败，按保存会覆盖为新内容");
+      const foundation::Result<std::wstring> content =
+          read_utf8_file(state->path);
+      SetWindowTextW(state->text, content ? content.value().c_str() : L"");
+      if (content) {
+        set_editor_status(state, L"已读取");
+      } else {
+        const std::wstring message =
+            L"读取失败，按保存会覆盖为新内容: " + widen(content.error().message);
+        set_editor_status(state, message.c_str());
+      }
       return 0;
     }
     case WM_COMMAND: {
@@ -300,22 +326,34 @@ LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam,
         break;
       }
       if (command == 200) {
-        bool ok = false;
-        const std::wstring content = read_utf8_file(state->path, ok);
-        SetWindowTextW(state->text, content.c_str());
-        set_editor_status(state, ok ? L"已重新读取" : L"读取失败");
+        const foundation::Result<std::wstring> content =
+            read_utf8_file(state->path);
+        SetWindowTextW(state->text, content ? content.value().c_str() : L"");
+        if (content) {
+          set_editor_status(state, L"已重新读取");
+        } else {
+          const std::wstring message =
+              L"读取失败: " + widen(content.error().message);
+          set_editor_status(state, message.c_str());
+        }
         return 0;
       }
       if (command == 201 || command == 202) {
         const int length = GetWindowTextLengthW(state->text);
         std::wstring buffer(static_cast<std::size_t>(length), L'\0');
         GetWindowTextW(state->text, buffer.data(), length + 1);
-        const bool ok = command == 201
-                            ? foundation::write_file(state->path, narrow(buffer))
-                            : foundation::atomic_write(state->path,
-                                                       narrow(buffer));
-        set_editor_status(state, ok ? (command == 201 ? L"已保存" : L"已原子保存")
-                                    : L"保存失败");
+        const foundation::Result<void> saved =
+            command == 201
+                ? foundation::write_file(state->path, narrow(buffer))
+                : foundation::atomic_write(state->path, narrow(buffer));
+        if (saved) {
+          set_editor_status(state,
+                            command == 201 ? L"已保存" : L"已原子保存");
+        } else {
+          const std::wstring message =
+              L"保存失败: " + widen(saved.error().message);
+          set_editor_status(state, message.c_str());
+        }
         return 0;
       }
       break;
@@ -337,18 +375,23 @@ void show_properties(HWND owner, const std::filesystem::path& path,
   std::wstring text = L"路径: " + path.wstring() + L"\n";
   text += L"名称: " + path.filename().wstring() + L"\n";
   text += std::wstring(L"类型: ") + (is_directory ? L"目录" : L"文件") + L"\n";
+  const foundation::Result<bool> exists = foundation::file_exists(path);
   text += std::wstring(L"存在: ") +
-          (foundation::file_exists(path) ? L"是" : L"否") + L"\n";
+          (exists ? (exists.value() ? L"是" : L"否") : L"无法检查") + L"\n";
+  const foundation::Result<std::uintmax_t> size = foundation::file_size(path);
   text += L"大小: " +
-          widen(std::to_string(foundation::file_size(path)) + " B (" +
-                foundation::format_size(foundation::file_size(path)) + ")") +
+          (size ? widen(std::to_string(size.value()) + " B (" +
+                        foundation::format_size(size.value()) + ")")
+                : L"<不可读>") +
           L"\n";
   text += L"父目录: " + path.parent_path().wstring() + L"\n";
   text += L"扩展名: " + path.extension().wstring() + L"\n";
   std::error_code ec;
   const auto modified = std::filesystem::last_write_time(path, ec);
-  text += ec ? std::wstring(L"修改时间: <不可读>")
-             : L"修改时间: " + widen(foundation::format_local_time(modified));
+  const std::optional<std::string> formatted =
+      ec ? std::nullopt : foundation::format_local_time(modified);
+  text += formatted ? L"修改时间: " + widen(formatted.value())
+                    : std::wstring(L"修改时间: <不可读>");
 
   auto* state = new PropertiesState{text};
   CreateWindowExW(0, L"AppArchProperties", L"属性",

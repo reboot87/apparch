@@ -546,8 +546,8 @@ std::string render_json_report(const CrashReport& report) {
   return root.dump(2);
 }
 
-bool write_html_report(const CrashReport& report,
-                       const std::filesystem::path& output) {
+foundation::Result<void> write_html_report(
+    const CrashReport& report, const std::filesystem::path& output) {
   return foundation::atomic_write(output, render_html_report(report));
 }
 
@@ -564,8 +564,11 @@ foundation::Result<std::filesystem::path> analyze_to_html(
     target = dump_path;
     target.replace_extension(".html");
   }
-  if (!write_html_report(report.value(), target)) {
-    return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot write report: " + target.string()};
+  const foundation::Result<void> written = write_html_report(report.value(), target);
+  if (!written) {
+    foundation::Error error = written.error();
+    error.message = std::string(__func__) + ": " + std::move(error.message);
+    return error;
   }
   return target;
 }

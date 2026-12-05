@@ -155,9 +155,11 @@ Result<Plugin> Plugin::load(const std::filesystem::path& library_path) {
 
 bool Plugin::loaded() const noexcept { return impl_ != nullptr; }
 
-const PluginInfo& Plugin::info() const noexcept {
-  static const PluginInfo kEmpty;
-  return impl_ != nullptr ? impl_->info : kEmpty;
+std::optional<PluginInfo> Plugin::info() const noexcept {
+  if (impl_ == nullptr) {
+    return std::nullopt;
+  }
+  return impl_->info;
 }
 
 const apparch_plugin_descriptor* Plugin::descriptor() const noexcept {
@@ -168,20 +170,31 @@ bool Plugin::has_feature(std::string_view feature) const noexcept {
   return find_feature(descriptor(), feature) != nullptr;
 }
 
-void* Plugin::create(std::string_view feature) const {
+Result<void*> Plugin::create(std::string_view feature) const {
   const apparch_plugin_feature* entry = find_feature(descriptor(), feature);
   if (entry == nullptr || entry->create == nullptr) {
-    return nullptr;
+    return Result<void*>(Error{
+        ErrorCode::kNotFound,
+        std::string(__func__) + ": feature '" + std::string(feature) +
+            "' is not available"});
   }
-  return entry->create();
+  void* instance = entry->create();
+  if (instance == nullptr) {
+    return Result<void*>(Error{
+        ErrorCode::kExternal,
+        std::string(__func__) + ": factory for '" + std::string(feature) +
+            "' returned null"});
+  }
+  return Result<void*>(instance);
 }
 
-FeatureHandle Plugin::create_handle(std::string_view feature) const {
-  void* instance = create(feature);
-  if (instance == nullptr) {
-    return FeatureHandle();
+Result<FeatureHandle> Plugin::create_handle(std::string_view feature) const {
+  const Result<void*> instance = create(feature);
+  if (!instance) {
+    return Result<FeatureHandle>(instance.error());
   }
-  return FeatureHandle(this, std::string(feature), instance);
+  return Result<FeatureHandle>(
+      FeatureHandle(this, std::string(feature), instance.value()));
 }
 
 void Plugin::destroy(std::string_view feature, void* instance) const noexcept {
@@ -209,18 +222,15 @@ void Plugin::unload() noexcept {
 PluginHost::~PluginHost() { unload_all(); }
 
 PluginHost::PluginHost(PluginHost&& other) noexcept
-    : plugins_(std::move(other.plugins_)), errors_(std::move(other.errors_)) {
+    : plugins_(std::move(other.plugins_)) {
   other.plugins_.clear();
-  other.errors_.clear();
 }
 
 PluginHost& PluginHost::operator=(PluginHost&& other) noexcept {
   if (this != &other) {
     unload_all();
     plugins_ = std::move(other.plugins_);
-    errors_ = std::move(other.errors_);
     other.plugins_.clear();
-    other.errors_.clear();
   }
   return *this;
 }
@@ -230,7 +240,13 @@ Result<void> PluginHost::load(const std::filesystem::path& library_path) {
   if (!plugin) {
     return Result<void>(plugin.error());
   }
-  const std::string name = plugin.value().info().name;
+  const std::optional<PluginInfo> info = plugin.value().info();
+  if (!info) {
+    return Result<void>(Error{
+        ErrorCode::kInvalidState,
+        std::string(__func__) + ": loaded plugin has no descriptor"});
+  }
+  const std::string name = info.value().name;
   if (find(name) != nullptr) {
     return Result<void>(Error{foundation::ErrorCode::kAlreadyExists, std::string(__func__) + ": " + "duplicate plugin name '" + name + "' from " +
                               library_path.string()});
@@ -239,15 +255,16 @@ Result<void> PluginHost::load(const std::filesystem::path& library_path) {
   return Result<void>();
 }
 
-std::size_t PluginHost::scan(const std::filesystem::path& directory) {
-  errors_.clear();
+Result<ScanReport> PluginHost::scan(const std::filesystem::path& directory) {
+  ScanReport report;
 
   std::error_code ec;
   std::filesystem::directory_iterator iterator(directory, ec);
   if (ec) {
-    errors_.push_back("cannot scan '" + directory.string() + "': " +
-                      system_error_text(ec));
-    return 0U;
+    return Result<ScanReport>(platform_error(
+        ErrorCode::kIo,
+        std::string(__func__) + ": cannot scan '" + directory.string() + "'",
+        ec));
   }
 
   std::vector<std::filesystem::path> candidates;
@@ -264,16 +281,15 @@ std::size_t PluginHost::scan(const std::filesystem::path& directory) {
   }
   std::sort(candidates.begin(), candidates.end());
 
-  std::size_t loaded = 0;
   for (const std::filesystem::path& path : candidates) {
     auto result = load(path);
     if (result) {
-      ++loaded;
+      ++report.loaded;
     } else {
-      errors_.push_back(result.error().message);
+      report.errors.push_back(result.error().message);
     }
   }
-  return loaded;
+  return Result<ScanReport>(std::move(report));
 }
 
 void PluginHost::unload_all() noexcept {
@@ -285,7 +301,8 @@ void PluginHost::unload_all() noexcept {
 
 const Plugin* PluginHost::find(std::string_view name) const noexcept {
   for (const Plugin& plugin : plugins_) {
-    if (plugin.info().name == name) {
+    const std::optional<PluginInfo> info = plugin.info();
+    if (info && info.value().name == name) {
       return &plugin;
     }
   }
@@ -301,15 +318,24 @@ const Plugin* PluginHost::find_feature(std::string_view feature) const noexcept 
   return nullptr;
 }
 
-void* PluginHost::create(std::string_view feature) const {
-  const Plugin* owner = find_feature(feature);
-  return owner != nullptr ? owner->create(feature) : nullptr;
-}
-
-FeatureHandle PluginHost::create_handle(std::string_view feature) const {
+Result<void*> PluginHost::create(std::string_view feature) const {
   const Plugin* owner = find_feature(feature);
   if (owner == nullptr) {
-    return FeatureHandle();
+    return Result<void*>(Error{
+        ErrorCode::kNotFound,
+        std::string(__func__) + ": no plugin provides '" +
+            std::string(feature) + "'"});
+  }
+  return owner->create(feature);
+}
+
+Result<FeatureHandle> PluginHost::create_handle(std::string_view feature) const {
+  const Plugin* owner = find_feature(feature);
+  if (owner == nullptr) {
+    return Result<FeatureHandle>(Error{
+        ErrorCode::kNotFound,
+        std::string(__func__) + ": no plugin provides '" +
+            std::string(feature) + "'"});
   }
   return owner->create_handle(feature);
 }
@@ -317,8 +343,11 @@ FeatureHandle PluginHost::create_handle(std::string_view feature) const {
 std::vector<std::string> PluginHost::feature_names() const {
   std::vector<std::string> names;
   for (const Plugin& plugin : plugins_) {
-    names.insert(names.end(), plugin.info().features.begin(),
-                 plugin.info().features.end());
+    const std::optional<PluginInfo> info = plugin.info();
+    if (info) {
+      names.insert(names.end(), info.value().features.begin(),
+                   info.value().features.end());
+    }
   }
   std::sort(names.begin(), names.end());
   names.erase(std::unique(names.begin(), names.end()), names.end());

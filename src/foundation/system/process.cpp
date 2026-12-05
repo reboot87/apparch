@@ -1,8 +1,11 @@
 #include "foundation/system/process.hpp"
 
 #include <cstring>
+#include <string>
 #include <system_error>
 #include <thread>
+
+#include "foundation/system/error_text.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -22,17 +25,17 @@
 
 namespace apparch::foundation {
 
-std::uint64_t process_id() noexcept {
+std::optional<std::uint64_t> process_id() noexcept {
 #if defined(_WIN32)
   return static_cast<std::uint64_t>(::GetCurrentProcessId());
 #elif defined(__linux__) || defined(__APPLE__)
   return static_cast<std::uint64_t>(::getpid());
 #else
-  return 0U;
+  return std::nullopt;
 #endif
 }
 
-std::filesystem::path executable_path() {
+Result<std::filesystem::path> executable_path() {
 #if defined(_WIN32)
   // The buffer grows until GetModuleFileNameW reports a non-truncated result.
   std::wstring buffer(MAX_PATH, L'\0');
@@ -41,11 +44,13 @@ std::filesystem::path executable_path() {
         ::GetModuleFileNameW(nullptr, buffer.data(),
                              static_cast<DWORD>(buffer.size()));
     if (length == 0U) {
-      return {};
+      return Result<std::filesystem::path>(platform_error(
+          ErrorCode::kIo, std::string(__func__) + ": GetModuleFileNameW failed",
+          last_system_error()));
     }
     if (static_cast<std::size_t>(length) < buffer.size()) {
       buffer.resize(static_cast<std::size_t>(length));
-      return std::filesystem::path(buffer);
+      return Result<std::filesystem::path>(std::filesystem::path(buffer));
     }
     buffer.resize(buffer.size() * 2U);
   }
@@ -55,11 +60,13 @@ std::filesystem::path executable_path() {
     const ssize_t length =
         ::readlink("/proc/self/exe", buffer.data(), buffer.size());
     if (length <= 0) {
-      return {};
+      return Result<std::filesystem::path>(platform_error(
+          ErrorCode::kIo, std::string(__func__) + ": readlink failed",
+          last_system_error()));
     }
     if (static_cast<std::size_t>(length) < buffer.size()) {
       buffer.resize(static_cast<std::size_t>(length));
-      return std::filesystem::path(buffer);
+      return Result<std::filesystem::path>(std::filesystem::path(buffer));
     }
     buffer.resize(buffer.size() * 2U);
   }
@@ -75,20 +82,26 @@ std::filesystem::path executable_path() {
   std::error_code ec;
   const std::filesystem::path resolved =
       std::filesystem::weakly_canonical(std::filesystem::path(buffer), ec);
-  return ec ? std::filesystem::path(buffer) : resolved;
+  return Result<std::filesystem::path>(ec ? std::filesystem::path(buffer)
+                                          : resolved);
 #else
-  return {};
+  return Result<std::filesystem::path>(
+      Error{ErrorCode::kUnsupported,
+            std::string(__func__) + ": no executable path source on this platform"});
 #endif
 }
 
-std::string process_name() {
-  const std::filesystem::path path = executable_path();
-  return path.empty() ? std::string() : path.filename().string();
+Result<std::string> process_name() {
+  const Result<std::filesystem::path> path = executable_path();
+  if (!path) {
+    return Result<std::string>(path.error());
+  }
+  return Result<std::string>(path.value().filename().string());
 }
 
-unsigned hardware_concurrency() noexcept {
+std::optional<unsigned> hardware_concurrency() noexcept {
   const unsigned count = std::thread::hardware_concurrency();
-  return count;
+  return count == 0U ? std::nullopt : std::optional<unsigned>(count);
 }
 
 }  // namespace apparch::foundation

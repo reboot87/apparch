@@ -75,11 +75,11 @@ std::string exception_name(std::uint32_t code) {
 void merge_sidecar(const std::filesystem::path& dump_path, CrashReport& report) {
   std::filesystem::path path = dump_path;
   path += ".json";
-  const std::string text = detail::read_file(path);
-  if (text.empty()) {
+  const foundation::Result<std::string> text = detail::read_file(path);
+  if (!text || text.value().empty()) {
     return;
   }
-  auto parsed = foundation::JsonValue::parse(text);
+  auto parsed = foundation::JsonValue::parse(text.value());
   if (!parsed.ok() || !parsed.value().is_object()) {
     report.notes.push_back("旁路元数据不是合法的 JSON");
     return;

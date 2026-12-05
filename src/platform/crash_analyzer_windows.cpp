@@ -811,11 +811,11 @@ void symbolize_frames(std::vector<CrashThread>& threads,
 void merge_sidecar(const std::filesystem::path& dump_path, CrashReport& report) {
   std::filesystem::path sidecar = dump_path;
   sidecar += ".json";
-  const std::string text = detail::read_file(sidecar);
-  if (text.empty()) {
+  const foundation::Result<std::string> text = detail::read_file(sidecar);
+  if (!text || text.value().empty()) {
     return;
   }
-  auto parsed = foundation::JsonValue::parse(text);
+  auto parsed = foundation::JsonValue::parse(text.value());
   if (!parsed.ok() || !parsed.value().is_object()) {
     report.notes.push_back("旁路元数据不是合法的 JSON");
     return;

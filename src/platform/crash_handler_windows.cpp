@@ -61,7 +61,9 @@ std::filesystem::path unique_dump_path(std::string_view reason) {
     return {};
   }
   std::error_code error;
-  if (!foundation::ensure_dir(current.dump_dir)) {
+  const foundation::Result<void> prepared =
+      foundation::ensure_dir(current.dump_dir);
+  if (!prepared) {
     return {};
   }
 
@@ -188,10 +190,12 @@ bool install_crash_handler(const CrashOptions& options,
     return false;
   }
 
-  if (!foundation::ensure_dir(options.dump_dir)) {
+  const foundation::Result<void> prepared =
+      foundation::ensure_dir(options.dump_dir);
+  if (!prepared) {
     if (logger) {
-      logger->error("cannot create crash dump directory: {}",
-                    options.dump_dir.string());
+      logger->error("cannot create crash dump directory {}: {}",
+                    options.dump_dir.string(), prepared.error().message.c_str());
     }
     return false;
   }

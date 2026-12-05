@@ -34,8 +34,8 @@ struct SourceLocation {
   ::apparch::foundation::SourceLocation{__FILE__, __LINE__, __func__}
 
 // A named logger owns its own sinks, pattern, level and flush policy.
-// Use create_logger()/get_logger() to obtain one; the global functions below
-// operate on the default logger only.
+// Use LoggerRegistry::create()/get() to obtain one; a registry owns the
+// default logger and is instantiated explicitly at a composition root.
 // Pattern flags: %v message, %l level, %L level letter, %f full source path,
 // %s source basename, %# line, %! function, %@ file:line, %n logger name,
 // %% literal percent, plus \n and \t escapes.
@@ -43,7 +43,8 @@ class Logger {
  public:
   using Ptr = std::shared_ptr<Logger>;
 
-  // Prefer create_logger(); a directly constructed Logger is not registered.
+  // Prefer LoggerRegistry::create(); a directly constructed Logger is not
+  // registered.
   explicit Logger(std::string name);
   ~Logger();
 
@@ -112,43 +113,29 @@ class Logger {
 
 using LoggerPtr = Logger::Ptr;
 
-// Returns the existing logger with this name, or creates a new one.
-LoggerPtr create_logger(std::string_view name);
-LoggerPtr get_logger(std::string_view name);
+// Explicit owner of named loggers and the default logger. Compose one at the
+// application root and pass loggers from it; the registry is not process-wide
+// global state.
+class LoggerRegistry {
+ public:
+  LoggerRegistry();
+  ~LoggerRegistry();
 
-LoggerPtr default_logger();
-void set_default_logger(LoggerPtr logger);
+  LoggerRegistry(const LoggerRegistry&) = delete;
+  LoggerRegistry& operator=(const LoggerRegistry&) = delete;
 
-// Global helpers: forwarded to the default logger.
-void set_min_level(LogLevel level);
-LogLevel min_level();
-void log(LogLevel level, std::string_view message);
-void log_at(LogLevel level, std::string_view message, SourceLocation location);
+  // Returns the existing logger with this name, or creates a new one.
+  LoggerPtr create(std::string_view name);
+  LoggerPtr get(std::string_view name) const;
+  LoggerPtr default_logger() const;
+  void set_default_logger(LoggerPtr logger);
 
-void add_console_sink(bool to_stderr = true);
-bool add_file_sink(std::string_view path, bool truncate = false);
-bool add_rotating_file_sink(std::string_view path, std::size_t max_size,
-                            std::size_t max_files);
-void set_pattern(std::string_view pattern);
-void flush_on(LogLevel level);
-void remove_all_sinks();
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace apparch::foundation
-
-// Default-logger macros.
-#define APPARCH_LOG_AT(level, message)                                     \
-  ::apparch::foundation::log_at(                                           \
-      level, message,                                                      \
-      ::apparch::foundation::SourceLocation{__FILE__, __LINE__, __func__})
-
-#define APPARCH_LOG_DEBUG(message) \
-  APPARCH_LOG_AT(::apparch::foundation::LogLevel::kDebug, message)
-#define APPARCH_LOG_INFO(message) \
-  APPARCH_LOG_AT(::apparch::foundation::LogLevel::kInfo, message)
-#define APPARCH_LOG_WARN(message) \
-  APPARCH_LOG_AT(::apparch::foundation::LogLevel::kWarn, message)
-#define APPARCH_LOG_ERROR(message) \
-  APPARCH_LOG_AT(::apparch::foundation::LogLevel::kError, message)
 
 // Named-logger macros. Prefer logger->warn("...") etc.; these remain for
 // compilers without __builtin_FILE/__builtin_LINE/__builtin_FUNCTION.

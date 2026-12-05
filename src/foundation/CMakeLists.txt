@@ -21,6 +21,7 @@ endif()
 # Sources are grouped by the category directories defined in FOUNDATION.md.
 add_library(apparch_foundation STATIC
   ${APPARCH_LOG_SOURCE}
+  diagnostics/log_registry.cpp
   diagnostics/metrics.cpp
   text/format.cpp
   text/json_common.cpp

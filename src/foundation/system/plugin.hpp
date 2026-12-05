@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -73,16 +74,18 @@ class Plugin {
 
   bool loaded() const noexcept;
   explicit operator bool() const noexcept { return loaded(); }
-  const PluginInfo& info() const noexcept;
+  std::optional<PluginInfo> info() const noexcept;
+  // Observer pointer: may be null for an unloaded plugin. The descriptor
+  // belongs to the library and stays valid until unload().
   const apparch_plugin_descriptor* descriptor() const noexcept;
 
   bool has_feature(std::string_view feature) const noexcept;
-  // Creates an instance of a feature. nullptr when the feature is missing or
+  // Creates an instance of a feature. Error when the feature is missing or
   // its factory returned null. Release it with destroy().
-  void* create(std::string_view feature) const;
+  Result<void*> create(std::string_view feature) const;
   // Same as create(), but the instance is released automatically on scope exit.
   // Prefer this over the raw pointer.
-  FeatureHandle create_handle(std::string_view feature) const;
+  Result<FeatureHandle> create_handle(std::string_view feature) const;
   void destroy(std::string_view feature, void* instance) const noexcept;
 
   // Runs on_unload (when set) and releases the library. Idempotent.
@@ -93,9 +96,16 @@ class Plugin {
   std::unique_ptr<Impl> impl_;
 };
 
+// Outcome of a directory scan: plugin-level failures are reported as values,
+// so a scan that itself succeeds never hides them in a side channel.
+struct ScanReport {
+  std::size_t loaded = 0;
+  std::vector<std::string> errors;
+};
+
 // Owns every plugin loaded from a directory. Scanning accepts only libraries
 // matching the platform naming convention; invalid ones are skipped and their
-// reason is kept in errors() so the caller can log or display it.
+// reason is returned in ScanReport.
 class PluginHost {
  public:
   PluginHost() = default;
@@ -110,10 +120,10 @@ class PluginHost {
   Result<void> load(const std::filesystem::path& library_path);
 
   // Loads every plugin library in `directory` (non-recursive), in sorted order.
-  // Returns how many loaded; failures are appended to errors(). Additive: a
-  // second scan on the same directory reports duplicate names instead of
-  // reloading.
-  std::size_t scan(const std::filesystem::path& directory);
+  // Per-library failures are returned in ScanReport::errors; a failure of the
+  // scan itself is returned as Error. Additive: a second scan on the same
+  // directory reports duplicate names instead of reloading.
+  Result<ScanReport> scan(const std::filesystem::path& directory);
 
   // Unloads in reverse load order, so plugins loaded later are released first.
   void unload_all() noexcept;
@@ -121,21 +131,19 @@ class PluginHost {
   std::size_t size() const noexcept { return plugins_.size(); }
   bool empty() const noexcept { return plugins_.empty(); }
   const std::vector<Plugin>& plugins() const noexcept { return plugins_; }
-  const std::vector<std::string>& errors() const noexcept { return errors_; }
 
   const Plugin* find(std::string_view name) const noexcept;
   const Plugin* find_feature(std::string_view feature) const noexcept;
 
   // Creates an instance from the first plugin providing `feature`.
-  void* create(std::string_view feature) const;
-  // RAII variant of create(); empty when no plugin provides the feature.
-  FeatureHandle create_handle(std::string_view feature) const;
+  Result<void*> create(std::string_view feature) const;
+  // RAII variant of create(); Error when no plugin provides the feature.
+  Result<FeatureHandle> create_handle(std::string_view feature) const;
   // All feature names across loaded plugins, deduplicated and sorted.
   std::vector<std::string> feature_names() const;
 
  private:
   std::vector<Plugin> plugins_;
-  std::vector<std::string> errors_;
 };
 
 }  // namespace apparch::foundation

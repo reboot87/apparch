@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "foundation/core/result.hpp"
+
 namespace apparch::platform {
 struct CrashOptions;
 }
@@ -77,6 +79,6 @@ bool write_sidecar(const std::filesystem::path& dump_path,
 void prune_dumps(const std::filesystem::path& dir, std::size_t keep);
 
 // Reads a file fully; empty on error.
-std::string read_file(const std::filesystem::path& path);
+foundation::Result<std::string> read_file(const std::filesystem::path& path);
 
 }  // namespace apparch::platform::detail

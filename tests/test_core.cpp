@@ -36,12 +36,29 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace {
+
+bool path_exists(const std::filesystem::path& path) {
+  const apparch::foundation::Result<bool> result =
+      apparch::foundation::file_exists(path);
+  return result.ok() && result.value();
+}
+
+std::uintmax_t path_size(const std::filesystem::path& path) {
+  const apparch::foundation::Result<std::uintmax_t> result =
+      apparch::foundation::file_size(path);
+  return result.ok() ? result.value() : 0U;
+}
+
+}  // namespace
 
 using namespace apparch;
 
@@ -193,6 +210,9 @@ APPARCH_TEST_CASE("id and time") {
   APPARCH_CHECK_EQ(id_a.at(14U), '4');
   APPARCH_CHECK(foundation::iso8601(0).rfind("1970-01-01T00:00:00", 0U) == 0U);
   APPARCH_CHECK(foundation::unix_millis() > 0);
+  const auto formatted =
+      foundation::format_local_time(std::filesystem::file_time_type::clock::now());
+  APPARCH_CHECK(formatted && formatted.value().size() == 16U);
 }
 
 APPARCH_TEST_CASE("event and scope") {
@@ -298,7 +318,8 @@ APPARCH_TEST_CASE("storage and workspace") {
   APPARCH_CHECK_EQ(config.value().get("storage.backend", "wrong"),
                    std::string("file"));
 
-  auto test_log = foundation::create_logger("tests-storage");
+  foundation::LoggerRegistry loggers;
+  auto test_log = loggers.create("tests-storage");
   test_log->remove_all_sinks();
 
   auto store = platform::make_store(test_log, config.value(), root);
@@ -334,13 +355,15 @@ APPARCH_TEST_CASE("logging source location and sinks") {
       [&root]() { std::filesystem::remove_all(root); });
 
   const auto log_path = root / "app.log";
-  foundation::set_pattern("[%l][%s:%#][%!] %v");
-  foundation::flush_on(foundation::LogLevel::kDebug);
-  APPARCH_CHECK(foundation::add_file_sink(log_path.string(), true));
+  foundation::LoggerRegistry loggers;
+  const foundation::LoggerPtr default_log = loggers.default_logger();
+  default_log->set_pattern("[%l][%s:%#][%!] %v");
+  default_log->flush_on(foundation::LogLevel::kDebug);
+  APPARCH_CHECK(default_log->add_file_sink(log_path.string(), true));
 
   const int expected_line = __LINE__ + 1;
-  APPARCH_LOG_INFO("hello log");
-  foundation::remove_all_sinks();
+  default_log->info(APPARCH_HERE, "hello log");
+  default_log->remove_all_sinks();
 
   std::ifstream input(log_path);
   const std::string content((std::istreambuf_iterator<char>(input)),
@@ -360,13 +383,13 @@ APPARCH_TEST_CASE("logging source location and sinks") {
 
   const auto rotating_path = root / "rotating.log";
   APPARCH_CHECK(
-      foundation::add_rotating_file_sink(rotating_path.string(), 64U, 2U));
-  foundation::set_pattern("%v");
+      default_log->add_rotating_file_sink(rotating_path.string(), 64U, 2U));
+  default_log->set_pattern("%v");
   // Both backends roll once cumulative output exceeds max_size.
   for (int i = 0; i < 20; ++i) {
-    foundation::log(foundation::LogLevel::kInfo, "rotate payload");
+    default_log->log(foundation::LogLevel::kInfo, "rotate payload");
   }
-  foundation::remove_all_sinks();
+  default_log->remove_all_sinks();
   APPARCH_CHECK(std::filesystem::exists(rotating_path));
   // Builtin backend names rotated files "rotating.log.1"; spdlog names them
   // "rotating.1.log" (index before extension). Accept either.
@@ -379,8 +402,8 @@ APPARCH_TEST_CASE("logging source location and sinks") {
   }
   APPARCH_CHECK(rotated);
 
-  foundation::set_pattern("[%l] %v");
-  foundation::add_console_sink(true);
+  default_log->set_pattern("[%l] %v");
+  default_log->add_console_sink(true);
 }
 
 APPARCH_TEST_CASE("multiple named loggers") {
@@ -391,14 +414,15 @@ APPARCH_TEST_CASE("multiple named loggers") {
   auto cleanup = foundation::make_scope_guard(
       [&root]() { std::filesystem::remove_all(root); });
 
-  auto audit = foundation::create_logger("audit");
-  auto app = foundation::create_logger("app");
+  foundation::LoggerRegistry loggers;
+  auto audit = loggers.create("audit");
+  auto app = loggers.create("app");
   APPARCH_CHECK(audit && app);
   APPARCH_CHECK(audit.get() != app.get());
-  APPARCH_CHECK(foundation::get_logger("audit") == audit);
-  APPARCH_CHECK(foundation::get_logger("missing") == nullptr);
-  APPARCH_CHECK_EQ(foundation::default_logger()->name(), std::string_view("default"));
-  APPARCH_CHECK(foundation::create_logger("audit") == audit);
+  APPARCH_CHECK(loggers.get("audit") == audit);
+  APPARCH_CHECK(loggers.get("missing") == nullptr);
+  APPARCH_CHECK_EQ(loggers.default_logger()->name(), std::string_view("default"));
+  APPARCH_CHECK(loggers.create("audit") == audit);
 
   const auto audit_path = root / "audit.log";
   const auto app_path = root / "app.log";
@@ -414,7 +438,7 @@ APPARCH_TEST_CASE("multiple named loggers") {
   audit->info("audit event");
   audit->info("count={}", 3);
   app->info("app event");
-  foundation::log(foundation::LogLevel::kInfo, "default event");
+  loggers.default_logger()->info("default event");
 
   audit->remove_all_sinks();
   app->remove_all_sinks();
@@ -443,8 +467,9 @@ APPARCH_TEST_CASE("dependency injected logging") {
   auto cleanup = foundation::make_scope_guard(
       [&root]() { std::filesystem::remove_all(root); });
 
-  auto workspace_log = foundation::create_logger("di-workspace");
-  auto storage_log = foundation::create_logger("di-storage");
+  foundation::LoggerRegistry loggers;
+  auto workspace_log = loggers.create("di-workspace");
+  auto storage_log = loggers.create("di-storage");
   workspace_log->remove_all_sinks();
   storage_log->remove_all_sinks();
   workspace_log->set_pattern("[%n][%s:%#][%!] %v");
@@ -571,12 +596,13 @@ APPARCH_TEST_CASE("foundation file read write and hex bytes") {
   const auto text_path = root / "nested" / "text.bin";
   // 13 bytes: "hello" + NUL + 0xff + " bytes"
   const std::string payload("hello\x00\xff bytes", 13);
-  bool ok = false;
-  (void)foundation::read_file(text_path, ok);
-  APPARCH_CHECK(!ok);  // missing file reports failure
-  APPARCH_CHECK(foundation::write_file(text_path, payload));
-  APPARCH_CHECK_EQ(foundation::read_file(text_path, ok), payload);
-  APPARCH_CHECK(ok);
+  const auto missing_read = foundation::read_file(text_path);
+  APPARCH_CHECK(!missing_read);  // missing file reports failure
+  APPARCH_CHECK(missing_read.error().is(foundation::ErrorCode::kNotFound));
+  APPARCH_CHECK(foundation::write_file(text_path, payload).ok());
+  const auto read_back = foundation::read_file(text_path);
+  APPARCH_CHECK(read_back.ok());
+  APPARCH_CHECK_EQ(read_back.ok() ? read_back.value() : std::string(), payload);
   APPARCH_CHECK_EQ(foundation::hex_bytes(payload),
                    std::string("68656c6c6f00ff206279746573"));
 
@@ -585,13 +611,18 @@ APPARCH_TEST_CASE("foundation file read write and hex bytes") {
 }
 
 APPARCH_TEST_CASE("foundation process info") {
-  APPARCH_CHECK(foundation::process_id() > 0U);
+  const std::optional<std::uint64_t> pid = foundation::process_id();
+  APPARCH_CHECK(pid && pid.value() > 0U);
   // On Linux the executable is the test binary; on other platforms the name
   // may be unavailable, so only check it is not a path.
-  const std::string name = foundation::process_name();
-  APPARCH_CHECK(name.find('/') == std::string::npos);
-  APPARCH_CHECK(name.find('\\') == std::string::npos);
-  APPARCH_CHECK(foundation::hardware_concurrency() <= 1024U);
+  const foundation::Result<std::string> name = foundation::process_name();
+  APPARCH_CHECK(name.ok());
+  if (name.ok()) {
+    APPARCH_CHECK(name.value().find('/') == std::string::npos);
+    APPARCH_CHECK(name.value().find('\\') == std::string::npos);
+  }
+  const std::optional<unsigned> cpus = foundation::hardware_concurrency();
+  APPARCH_CHECK(cpus && cpus.value() <= 1024U);
 }
 
 APPARCH_TEST_CASE("thread pool submit and shutdown") {
@@ -710,24 +741,37 @@ APPARCH_TEST_CASE("system file queries and path helpers") {
       [&root]() { std::filesystem::remove_all(root); });
 
   const auto a = root / "a.txt";
-  APPARCH_CHECK(foundation::write_file(a, "hello"));
-  APPARCH_CHECK(foundation::file_exists(a));
-  APPARCH_CHECK(!foundation::file_exists(root / "missing"));
-  APPARCH_CHECK_EQ(foundation::file_size(a), 5U);
+  APPARCH_CHECK(foundation::write_file(a, "hello").ok());
+  const auto a_exists = foundation::file_exists(a);
+  APPARCH_CHECK(a_exists.ok() && a_exists.value());
+  const auto missing_exists = foundation::file_exists(root / "missing");
+  APPARCH_CHECK(missing_exists.ok() && !missing_exists.value());
+  const auto a_size = foundation::file_size(a);
+  APPARCH_CHECK(a_size.ok() && a_size.value() == 5U);
 
   const auto b = root / "sub" / "b.txt";
-  APPARCH_CHECK(foundation::copy_file(a, b));
-  APPARCH_CHECK_EQ(foundation::read_file(b), std::string("hello"));
-  APPARCH_CHECK(!foundation::copy_file(a, b));  // exists, no overwrite
-  APPARCH_CHECK(foundation::copy_file(a, b, true));
+  APPARCH_CHECK(foundation::copy_file(a, b).ok());
+  const auto b_read = foundation::read_file(b);
+  APPARCH_CHECK(b_read.ok());
+  APPARCH_CHECK_EQ(b_read.ok() ? b_read.value() : std::string(),
+                   std::string("hello"));
+  const auto clash = foundation::copy_file(a, b);  // exists, no overwrite
+  APPARCH_CHECK(!clash.ok());
+  APPARCH_CHECK(clash.error().is(foundation::ErrorCode::kAlreadyExists));
+  APPARCH_CHECK(foundation::copy_file(a, b, true).ok());
   const auto c = root / "moved.txt";
-  APPARCH_CHECK(foundation::move_file(b, c));
-  APPARCH_CHECK(!foundation::file_exists(b));
-  APPARCH_CHECK(foundation::file_exists(c));
+  APPARCH_CHECK(foundation::move_file(b, c).ok());
+  const auto b_after_move = foundation::file_exists(b);
+  APPARCH_CHECK(b_after_move.ok() && !b_after_move.value());
+  const auto c_exists = foundation::file_exists(c);
+  APPARCH_CHECK(c_exists.ok() && c_exists.value());
 
   const auto p = foundation::expand_home("~/apparch-test");
   APPARCH_CHECK(p.is_absolute());
-  APPARCH_CHECK(foundation::absolute_lexical("a/../b").filename() == "b");
+  const foundation::Result<std::filesystem::path> absolute =
+      foundation::absolute_lexical("a/../b");
+  APPARCH_CHECK(absolute.ok());
+  APPARCH_CHECK(absolute.ok() && absolute.value().filename() == "b");
 }
 
 APPARCH_TEST_CASE("diagnostics stopwatch and metrics") {
@@ -743,16 +787,17 @@ APPARCH_TEST_CASE("diagnostics stopwatch and metrics") {
   }
   APPARCH_CHECK_EQ(finished, 1);
 
-  foundation::Metrics::clear();
-  foundation::Metrics::increment("events", 3);
-  foundation::Metrics::increment("events", 2);
-  foundation::Metrics::set("gauge", 10);
-  APPARCH_CHECK_EQ(foundation::Metrics::get("events"), 5);
-  APPARCH_CHECK_EQ(foundation::Metrics::get("gauge"), 10);
-  const auto snap = foundation::Metrics::snapshot();
+  foundation::MetricsRegistry metrics;
+  metrics.clear();
+  metrics.increment("events", 3);
+  metrics.increment("events", 2);
+  metrics.set("gauge", 10);
+  APPARCH_CHECK_EQ(metrics.get("events"), 5);
+  APPARCH_CHECK_EQ(metrics.get("gauge"), 10);
+  const auto snap = metrics.snapshot();
   APPARCH_CHECK_EQ(snap.size(), 2U);
-  foundation::Metrics::clear();
-  APPARCH_CHECK(foundation::Metrics::snapshot().empty());
+  metrics.clear();
+  APPARCH_CHECK(metrics.snapshot().empty());
 }
 
 APPARCH_TEST_CASE("shared library and plugin host") {
@@ -766,8 +811,10 @@ APPARCH_TEST_CASE("shared library and plugin host") {
   APPARCH_CHECK(
       !foundation::SharedLibrary::open("apparch-no-such-library-42").ok());
 
-  const std::filesystem::path exe_dir = foundation::executable_dir();
-  APPARCH_CHECK(!exe_dir.empty());
+  const foundation::Result<std::filesystem::path> exe_dir =
+      foundation::executable_dir();
+  APPARCH_CHECK(exe_dir.ok());
+  APPARCH_CHECK(exe_dir.ok() && !exe_dir.value().empty());
 
   // A plain text file is neither a library nor a plugin.
   const std::filesystem::path scratch =
@@ -794,20 +841,28 @@ APPARCH_TEST_CASE("shared library and plugin host") {
   auto plugin = foundation::Plugin::load(plugin_path);
   APPARCH_CHECK(plugin.ok());
   if (plugin.ok()) {
-    APPARCH_CHECK_EQ(plugin.value().info().name, std::string("test"));
-    APPARCH_CHECK_EQ(plugin.value().info().version, std::string("1.0.0"));
-    APPARCH_CHECK_EQ(plugin.value().info().features.size(), 1U);
+    const std::optional<foundation::PluginInfo> info = plugin.value().info();
+    APPARCH_CHECK(info && info.value().name == "test");
+    APPARCH_CHECK(info && info.value().version == "1.0.0");
+    APPARCH_CHECK(info && info.value().features.size() == 1U);
     APPARCH_CHECK(plugin.value().has_feature("counter"));
     APPARCH_CHECK(!plugin.value().has_feature("missing"));
 
-    void* instance = plugin.value().create("counter");
-    APPARCH_CHECK(instance != nullptr);
-    plugin.value().destroy("counter", instance);
-    APPARCH_CHECK(plugin.value().create("missing") == nullptr);
+    const foundation::Result<void*> instance = plugin.value().create("counter");
+    APPARCH_CHECK(instance.ok() && instance.value() != nullptr);
+    if (instance.ok()) {
+      plugin.value().destroy("counter", instance.value());
+    }
+    const foundation::Result<void*> missing = plugin.value().create("missing");
+    APPARCH_CHECK(!missing.ok());
+    APPARCH_CHECK(missing.error().is(foundation::ErrorCode::kNotFound));
 
     // The RAII handle releases the instance through the plugin's own destroy().
-    {
-      foundation::FeatureHandle handle = plugin.value().create_handle("counter");
+    foundation::Result<foundation::FeatureHandle> created =
+        plugin.value().create_handle("counter");
+    APPARCH_CHECK(created.ok());
+    if (created.ok()) {
+      foundation::FeatureHandle handle = std::move(created).take();
       APPARCH_CHECK(handle);
       APPARCH_CHECK(handle.get() != nullptr);
       foundation::FeatureHandle moved = std::move(handle);
@@ -816,7 +871,9 @@ APPARCH_TEST_CASE("shared library and plugin host") {
       moved.reset();
       APPARCH_CHECK(!moved);
     }
-    APPARCH_CHECK(!plugin.value().create_handle("missing"));
+    const foundation::Result<foundation::FeatureHandle> missing_handle =
+        plugin.value().create_handle("missing");
+    APPARCH_CHECK(!missing_handle.ok());
   }
 
   // An ABI mismatch is rejected before any plugin code runs.
@@ -829,28 +886,37 @@ APPARCH_TEST_CASE("shared library and plugin host") {
   // Scanning the plugin folder loads the valid plugin and reports the rejected
   // one, so a broken drop-in never takes the host down.
   foundation::PluginHost host;
-  APPARCH_CHECK(host.scan(plugin_path.parent_path()) >= 1U);
+  const foundation::Result<foundation::ScanReport> scan =
+      host.scan(plugin_path.parent_path());
+  APPARCH_CHECK(scan.ok());
+  if (scan.ok()) {
+    APPARCH_CHECK(scan.value().loaded >= 1U);
+    APPARCH_CHECK(!scan.value().errors.empty());
+  }
   APPARCH_CHECK(host.find("test") != nullptr);
   APPARCH_CHECK(host.find_feature("counter") != nullptr);
-  APPARCH_CHECK(!host.errors().empty());
 
   const std::vector<std::string> features = host.feature_names();
   APPARCH_CHECK(std::find(features.begin(), features.end(), "counter") !=
                 features.end());
 
-  void* from_host = host.create("counter");
-  APPARCH_CHECK(from_host != nullptr);
-  if (const foundation::Plugin* owner = host.find_feature("counter")) {
-    owner->destroy("counter", from_host);
+  const foundation::Result<void*> from_host = host.create("counter");
+  APPARCH_CHECK(from_host.ok() && from_host.value() != nullptr);
+  if (from_host.ok()) {
+    if (const foundation::Plugin* owner = host.find_feature("counter")) {
+      owner->destroy("counter", from_host.value());
+    }
   }
-  APPARCH_CHECK(host.create("absent") == nullptr);
+  const foundation::Result<void*> absent = host.create("absent");
+  APPARCH_CHECK(!absent.ok());
 
   // Handles must be released before the library is unloaded.
-  {
-    foundation::FeatureHandle handle = host.create_handle("counter");
-    APPARCH_CHECK(handle);
-    APPARCH_CHECK(!host.create_handle("absent"));
-  }
+  const foundation::Result<foundation::FeatureHandle> handle =
+      host.create_handle("counter");
+  APPARCH_CHECK(handle.ok());
+  const foundation::Result<foundation::FeatureHandle> absent_handle =
+      host.create_handle("absent");
+  APPARCH_CHECK(!absent_handle.ok());
 
   host.unload_all();
   APPARCH_CHECK(host.empty());
@@ -862,12 +928,12 @@ APPARCH_TEST_CASE("shared library and plugin host") {
 APPARCH_TEST_CASE("path helpers") {
   // home_dir() and expand_home() must agree, whatever the environment is, and
   // expanding "~" must not leave a trailing separator behind.
-  const std::filesystem::path home = foundation::home_dir();
-  if (home.empty()) {
+  const std::optional<std::filesystem::path> home = foundation::home_dir();
+  if (!home) {
     return;  // neither HOME nor USERPROFILE is set
   }
-  APPARCH_CHECK_EQ(foundation::expand_home("~"), home);
-  APPARCH_CHECK_EQ(foundation::expand_home("~/notes"), home / "notes");
+  APPARCH_CHECK_EQ(foundation::expand_home("~"), home.value());
+  APPARCH_CHECK_EQ(foundation::expand_home("~/notes"), home.value() / "notes");
   APPARCH_CHECK_EQ(foundation::expand_home("notes"), std::filesystem::path("notes"));
 }
 
@@ -921,7 +987,8 @@ APPARCH_TEST_CASE("file browser") {
   APPARCH_CHECK(foundation::write_file(scratch / "alpha.txt", "aaaa"));
   APPARCH_CHECK(foundation::ensure_dir(scratch / "folder"));
 
-  const auto logger = foundation::create_logger("browser-tests");
+  foundation::LoggerRegistry loggers;
+  const auto logger = loggers.create("browser-tests");
   application::FileBrowser browser(logger, scratch);
   APPARCH_CHECK_EQ(browser.entries().size(), 3U);
   APPARCH_CHECK_EQ(browser.directory_count(), 1U);
@@ -961,9 +1028,9 @@ APPARCH_TEST_CASE("file removal and copy") {
 
   // A directory copy recreates the whole tree, not just the top level.
   APPARCH_CHECK(foundation::copy_path(scratch / "tree", scratch / "copy"));
-  APPARCH_CHECK(foundation::file_exists(scratch / "copy" / "a.txt"));
-  APPARCH_CHECK(foundation::file_exists(scratch / "copy" / "inner" / "b.txt"));
-  APPARCH_CHECK_EQ(foundation::file_size(scratch / "copy" / "inner" / "b.txt"),
+  APPARCH_CHECK(path_exists(scratch / "copy" / "a.txt"));
+  APPARCH_CHECK(path_exists(scratch / "copy" / "inner" / "b.txt"));
+  APPARCH_CHECK_EQ(path_size(scratch / "copy" / "inner" / "b.txt"),
                    static_cast<std::uintmax_t>(4U));
 
   // An existing destination is kept unless overwrite is requested.
@@ -971,14 +1038,14 @@ APPARCH_TEST_CASE("file removal and copy") {
 
   // remove_path() must refuse a non-empty directory: that is its safety net.
   APPARCH_CHECK(!foundation::remove_path(scratch / "copy"));
-  APPARCH_CHECK(foundation::file_exists(scratch / "copy"));
+  APPARCH_CHECK(path_exists(scratch / "copy"));
 
   APPARCH_CHECK(foundation::remove_path(scratch / "copy" / "a.txt"));
-  APPARCH_CHECK(!foundation::file_exists(scratch / "copy" / "a.txt"));
+  APPARCH_CHECK(!path_exists(scratch / "copy" / "a.txt"));
 
   // remove_all() is the recursive one.
   APPARCH_CHECK(foundation::remove_all(scratch / "copy"));
-  APPARCH_CHECK(!foundation::file_exists(scratch / "copy"));
+  APPARCH_CHECK(!path_exists(scratch / "copy"));
 
   std::filesystem::remove_all(scratch);
 }
@@ -989,7 +1056,8 @@ APPARCH_TEST_CASE("file browser write operations") {
   std::filesystem::remove_all(scratch);
   APPARCH_CHECK(foundation::ensure_dir(scratch));
 
-  const auto logger = foundation::create_logger("write-tests");
+  foundation::LoggerRegistry loggers;
+  const auto logger = loggers.create("write-tests");
   application::FileBrowser browser(logger, scratch);
   const auto find = [&browser](std::string_view name)
       -> const application::FileEntry* {
@@ -1002,7 +1070,7 @@ APPARCH_TEST_CASE("file browser write operations") {
   };
 
   APPARCH_CHECK(browser.create_folder("docs").ok());
-  APPARCH_CHECK(foundation::file_exists(scratch / "docs"));
+  APPARCH_CHECK(path_exists(scratch / "docs"));
   const auto duplicate = browser.create_folder("docs");
   APPARCH_CHECK(!duplicate.ok());
   APPARCH_CHECK(duplicate.error().is(foundation::ErrorCode::kAlreadyExists));
@@ -1014,8 +1082,8 @@ APPARCH_TEST_CASE("file browser write operations") {
   APPARCH_CHECK(traversal.error().is(foundation::ErrorCode::kInvalidArgument));
 
   APPARCH_CHECK(browser.create_file("empty.txt").ok());
-  APPARCH_CHECK(foundation::file_exists(scratch / "empty.txt"));
-  APPARCH_CHECK(foundation::file_size(scratch / "empty.txt") == 0U);
+  APPARCH_CHECK(path_exists(scratch / "empty.txt"));
+  APPARCH_CHECK(path_size(scratch / "empty.txt") == 0U);
   APPARCH_CHECK(find("empty.txt") != nullptr);
   const auto fileDuplicate = browser.create_file("empty.txt");
   APPARCH_CHECK(!fileDuplicate.ok());
@@ -1028,8 +1096,8 @@ APPARCH_TEST_CASE("file browser write operations") {
   APPARCH_CHECK(docs != nullptr);
   if (docs != nullptr) {
     APPARCH_CHECK(browser.rename_entry(docs->path, "archive").ok());
-    APPARCH_CHECK(foundation::file_exists(scratch / "archive"));
-    APPARCH_CHECK(!foundation::file_exists(scratch / "docs"));
+    APPARCH_CHECK(path_exists(scratch / "archive"));
+    APPARCH_CHECK(!path_exists(scratch / "docs"));
   }
 
   APPARCH_CHECK(foundation::write_file(scratch / "note.txt", "hi"));
@@ -1039,14 +1107,14 @@ APPARCH_TEST_CASE("file browser write operations") {
   if (note != nullptr) {
     // Copy into a sibling directory; the current listing stays as it is.
     APPARCH_CHECK(browser.copy_into(note->path, scratch / "archive").ok());
-    APPARCH_CHECK(foundation::file_exists(scratch / "archive" / "note.txt"));
+    APPARCH_CHECK(path_exists(scratch / "archive" / "note.txt"));
     // Copying the same name again must not silently overwrite.
     const auto clash = browser.copy_into(note->path, scratch / "archive");
     APPARCH_CHECK(!clash.ok());
     APPARCH_CHECK(clash.error().is(foundation::ErrorCode::kAlreadyExists));
 
     APPARCH_CHECK(browser.remove_entry(note->path).ok());
-    APPARCH_CHECK(!foundation::file_exists(scratch / "note.txt"));
+    APPARCH_CHECK(!path_exists(scratch / "note.txt"));
     APPARCH_CHECK(find("note.txt") == nullptr);
   }
 
@@ -1058,8 +1126,8 @@ APPARCH_TEST_CASE("file browser move, empty directory and filter") {
       std::filesystem::temp_directory_path() / "apparch-move-tests";
   std::filesystem::remove_all(scratch);
   APPARCH_CHECK(foundation::ensure_dir(scratch));
-  application::FileBrowser browser(foundation::create_logger("move-tests"),
-                                   scratch);
+  foundation::LoggerRegistry loggers;
+  application::FileBrowser browser(loggers.create("move-tests"), scratch);
 
   APPARCH_CHECK(browser.create_folder("src").ok());
   APPARCH_CHECK(browser.create_folder("dst").ok());
@@ -1072,8 +1140,8 @@ APPARCH_TEST_CASE("file browser move, empty directory and filter") {
 
   const auto moved = browser.move_into(scratch / "a.txt", scratch / "dst");
   APPARCH_CHECK(moved.ok());
-  APPARCH_CHECK(foundation::file_exists(scratch / "dst" / "a.txt"));
-  APPARCH_CHECK(!foundation::file_exists(scratch / "a.txt"));
+  APPARCH_CHECK(path_exists(scratch / "dst" / "a.txt"));
+  APPARCH_CHECK(!path_exists(scratch / "a.txt"));
 
   // A same-name target is never overwritten; a vanished source is not found.
   const auto again = browser.move_into(scratch / "a.txt", scratch / "dst");
@@ -1083,7 +1151,7 @@ APPARCH_TEST_CASE("file browser move, empty directory and filter") {
   // Filter is case-insensitive and does not mutate the filesystem.
   browser.set_filter("abc");
   APPARCH_CHECK_EQ(browser.entries().size(), std::size_t(1));
-  APPARCH_CHECK(foundation::file_exists(scratch / "Abc.txt"));
+  APPARCH_CHECK(path_exists(scratch / "Abc.txt"));
   browser.set_filter("");
   APPARCH_CHECK(browser.entries().size() > 1U);
 
@@ -1097,11 +1165,11 @@ APPARCH_TEST_CASE("file browser move, empty directory and filter") {
   APPARCH_CHECK(browser.create_folder("empty").ok());
   const auto emptied = browser.remove_empty_directory(scratch / "empty");
   APPARCH_CHECK(emptied.ok());
-  APPARCH_CHECK(!foundation::file_exists(scratch / "empty"));
+  APPARCH_CHECK(!path_exists(scratch / "empty"));
   const auto non_empty = browser.remove_empty_directory(scratch / "src");
   APPARCH_CHECK(!non_empty.ok());
   APPARCH_CHECK(non_empty.error().is(foundation::ErrorCode::kIo));
-  APPARCH_CHECK(foundation::file_exists(scratch / "src"));
+  APPARCH_CHECK(path_exists(scratch / "src"));
 
   std::filesystem::remove_all(scratch);
 }

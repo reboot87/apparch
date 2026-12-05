@@ -3,6 +3,7 @@
 #include <string>
 
 #include "foundation/system/env.hpp"
+#include "foundation/system/error_text.hpp"
 #include "foundation/system/process.hpp"
 
 namespace apparch::foundation {
@@ -23,27 +24,42 @@ std::filesystem::path data_dir(std::string_view app_name) {
   return std::filesystem::path(".") / name;
 }
 
-bool ensure_dir(const std::filesystem::path& path) {
+Result<void> ensure_dir(const std::filesystem::path& path) {
   std::error_code ec;
   std::filesystem::create_directories(path, ec);
-  return !ec;
+  if (ec) {
+    return Result<void>(platform_error(
+        ErrorCode::kIo,
+        std::string(__func__) + ": cannot create '" + path.string() + "'", ec));
+  }
+  return Result<void>();
 }
 
 std::filesystem::path expand_home(const std::filesystem::path& path) {
   const std::string text = path.string();
   if (text.empty() || text[0] != '~') return path;
   const std::size_t slash = text.find_first_of("/\\");
-  const std::filesystem::path home = home_dir();
-  if (home.empty()) return path;
+  const std::optional<std::filesystem::path> home = home_dir();
+  if (!home) return path;
   const std::string rest = slash == std::string::npos ? std::string()
                                                       : text.substr(slash + 1U);
   // Appending an empty component would leave a trailing separator behind.
-  return rest.empty() ? home : home / rest;
+  return rest.empty() ? home.value() : home.value() / rest;
 }
 
-std::filesystem::path absolute_lexical(const std::filesystem::path& path) {
-  std::filesystem::path result = path.is_absolute() ? path
-                                                     : std::filesystem::current_path() / path;
+Result<std::filesystem::path> absolute_lexical(
+    const std::filesystem::path& path) {
+  std::filesystem::path result = path;
+  if (!path.is_absolute()) {
+    std::error_code ec;
+    const std::filesystem::path current = std::filesystem::current_path(ec);
+    if (ec) {
+      return Result<std::filesystem::path>(platform_error(
+          ErrorCode::kIo, std::string(__func__) + ": cannot read current directory",
+          ec));
+    }
+    result = current / path;
+  }
   std::filesystem::path normalized;
   for (const auto& part : result) {
     if (part == ".") continue;
@@ -57,22 +73,26 @@ std::filesystem::path absolute_lexical(const std::filesystem::path& path) {
       normalized /= part;
     }
   }
-  return normalized;
+  return Result<std::filesystem::path>(normalized);
 }
 
-std::filesystem::path executable_dir() {
-  const std::filesystem::path path = executable_path();
-  return path.empty() ? std::filesystem::path() : path.parent_path();
+Result<std::filesystem::path> executable_dir() {
+  const Result<std::filesystem::path> path = executable_path();
+  if (!path) {
+    return path;
+  }
+  return Result<std::filesystem::path>(path.value().parent_path());
 }
 
-std::filesystem::path home_dir() {
+std::optional<std::filesystem::path> home_dir() {
 #if defined(_WIN32)
   const std::string profile = get_env("USERPROFILE");
-  return profile.empty() ? std::filesystem::path()
-                         : std::filesystem::path(profile);
+  return profile.empty() ? std::nullopt
+                         : std::optional<std::filesystem::path>(profile);
 #else
   const std::string home = get_env("HOME");
-  return home.empty() ? std::filesystem::path() : std::filesystem::path(home);
+  return home.empty() ? std::nullopt
+                      : std::optional<std::filesystem::path>(home);
 #endif
 }
 

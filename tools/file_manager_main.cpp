@@ -60,7 +60,8 @@ int main(int argc, char** argv) {
 
   // Named logger: %n shows up as "files" in every line, and the pattern stays
   // in one place instead of being repeated at each call site.
-  auto logger = apparch::foundation::create_logger("files");
+  apparch::foundation::LoggerRegistry loggers;
+  auto logger = loggers.create("files");
   logger->set_pattern("[%n][%l] %v");
 
   apparch::application::FileBrowser browser(logger, start);

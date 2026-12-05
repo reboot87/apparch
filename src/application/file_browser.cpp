@@ -1,6 +1,7 @@
 #include "application/file_browser.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 #include "foundation/diagnostics/log_format.hpp"
@@ -25,17 +26,29 @@ foundation::Result<void> failure(foundation::ErrorCode code, std::string message
       foundation::Error{code, std::move(message)});
 }
 
+// Preserve the lower layer's code and text while adding this function to the
+// trace, so the final message still identifies both failure sites.
+foundation::Error with_context(const char* function, foundation::Error error) {
+  error.message = std::string(function) + ": " + std::move(error.message);
+  return error;
+}
+
 }  // namespace
 
 FileBrowser::FileBrowser(foundation::LoggerPtr logger, std::filesystem::path start)
     : logger_(std::move(logger)) {
   if (start.empty()) {
-    start = foundation::home_dir();
+    const std::optional<std::filesystem::path> home = foundation::home_dir();
+    if (home) {
+      start = home.value();
+    }
   }
   if (start.empty()) {
-    start = std::filesystem::current_path();
+    start = std::filesystem::path(".");
   }
-  current_ = foundation::absolute_lexical(start);
+  const foundation::Result<std::filesystem::path> absolute =
+      foundation::absolute_lexical(start);
+  current_ = absolute ? absolute.value() : start;
 
   const foundation::Result<void> loaded = load(current_);
   if (!loaded) {
@@ -60,7 +73,9 @@ foundation::Result<void> FileBrowser::load(
     entry.size = item.size;
     entry.size_text =
         item.is_directory ? std::string() : foundation::format_size(item.size);
-    entry.modified_text = foundation::format_local_time(item.modified);
+    const std::optional<std::string> modified =
+        foundation::format_local_time(item.modified);
+    entry.modified_text = modified ? modified.value() : std::string();
     entries.push_back(std::move(entry));
   }
 
@@ -98,7 +113,13 @@ void FileBrowser::set_filter(std::string_view text) {
 
 foundation::Result<void> FileBrowser::navigate(
     const std::filesystem::path& directory) {
-  const std::filesystem::path target = foundation::absolute_lexical(directory);
+  const foundation::Result<std::filesystem::path> absolute =
+      foundation::absolute_lexical(directory);
+  if (!absolute) {
+    last_error_ = absolute.error().message;
+    return foundation::Result<void>(with_context(__func__, absolute.error()));
+  }
+  const std::filesystem::path target = absolute.value();
   const foundation::Result<void> loaded = load(target);
   if (!loaded) {
     last_error_ = loaded.error().message;
@@ -193,11 +214,16 @@ foundation::Result<void> FileBrowser::create_folder(std::string_view name) {
   // on Windows; constructing a path directly would mangle non-ASCII names.
   const std::filesystem::path target =
       current_ / std::filesystem::u8path(std::string(name));
-  if (foundation::file_exists(target)) {
+  const foundation::Result<bool> exists = foundation::file_exists(target);
+  if (!exists) {
+    return foundation::Result<void>(with_context(__func__, exists.error()));
+  }
+  if (exists.value()) {
     return failure(foundation::ErrorCode::kAlreadyExists, std::string(__func__) + ": " + "同名项已存在");
   }
-  if (!foundation::ensure_dir(target)) {
-    return failure(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "无法创建文件夹");
+  const foundation::Result<void> created = foundation::ensure_dir(target);
+  if (!created) {
+    return foundation::Result<void>(with_context(__func__, created.error()));
   }
   if (logger_) {
     logger_->info(APPARCH_HERE, "created {}", target.string().c_str());
@@ -212,11 +238,16 @@ foundation::Result<void> FileBrowser::create_file(std::string_view name) {
   }
   const std::filesystem::path target =
       current_ / std::filesystem::u8path(std::string(name));
-  if (foundation::file_exists(target)) {
+  const foundation::Result<bool> exists = foundation::file_exists(target);
+  if (!exists) {
+    return foundation::Result<void>(with_context(__func__, exists.error()));
+  }
+  if (exists.value()) {
     return failure(foundation::ErrorCode::kAlreadyExists, std::string(__func__) + ": " + "同名项已存在");
   }
-  if (!foundation::write_file(target, "")) {
-    return failure(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "无法创建文件");
+  const foundation::Result<void> created = foundation::write_file(target, "");
+  if (!created) {
+    return foundation::Result<void>(with_context(__func__, created.error()));
   }
   if (logger_) {
     logger_->info(APPARCH_HERE, "created {}", target.string().c_str());
@@ -235,11 +266,16 @@ foundation::Result<void> FileBrowser::rename_entry(
   if (target == source) {
     return foundation::Result<void>();  // nothing to do
   }
-  if (foundation::file_exists(target)) {
+  const foundation::Result<bool> exists = foundation::file_exists(target);
+  if (!exists) {
+    return foundation::Result<void>(with_context(__func__, exists.error()));
+  }
+  if (exists.value()) {
     return failure(foundation::ErrorCode::kAlreadyExists, std::string(__func__) + ": " + "同名项已存在");
   }
-  if (!foundation::move_file(source, target)) {
-    return failure(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "重命名失败");
+  const foundation::Result<void> renamed = foundation::move_file(source, target);
+  if (!renamed) {
+    return foundation::Result<void>(with_context(__func__, renamed.error()));
   }
   if (logger_) {
     logger_->info(APPARCH_HERE, "renamed {} -> {}", source.string().c_str(),
@@ -250,8 +286,9 @@ foundation::Result<void> FileBrowser::rename_entry(
 
 foundation::Result<void> FileBrowser::remove_entry(
     const std::filesystem::path& target) {
-  if (!foundation::remove_all(target)) {
-    return failure(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "删除失败");
+  const foundation::Result<void> removed = foundation::remove_all(target);
+  if (!removed) {
+    return foundation::Result<void>(with_context(__func__, removed.error()));
   }
   if (logger_) {
     logger_->info(APPARCH_HERE, "removed {}", target.string().c_str());
@@ -263,11 +300,16 @@ foundation::Result<void> FileBrowser::copy_into(
     const std::filesystem::path& source,
     const std::filesystem::path& target_directory) {
   const std::filesystem::path target = target_directory / source.filename();
-  if (foundation::file_exists(target)) {
+  const foundation::Result<bool> exists = foundation::file_exists(target);
+  if (!exists) {
+    return foundation::Result<void>(with_context(__func__, exists.error()));
+  }
+  if (exists.value()) {
     return failure(foundation::ErrorCode::kAlreadyExists, std::string(__func__) + ": " + "目标位置已有同名项");
   }
-  if (!foundation::copy_path(source, target)) {
-    return failure(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "复制失败");
+  const foundation::Result<void> copied = foundation::copy_path(source, target);
+  if (!copied) {
+    return foundation::Result<void>(with_context(__func__, copied.error()));
   }
   if (logger_) {
     logger_->info(APPARCH_HERE, "copied {} -> {}", source.string().c_str(),
@@ -281,17 +323,26 @@ foundation::Result<void> FileBrowser::copy_into(
 foundation::Result<void> FileBrowser::move_into(
     const std::filesystem::path& source,
     const std::filesystem::path& target_directory) {
-  if (!foundation::file_exists(source)) {
+  const foundation::Result<bool> source_exists = foundation::file_exists(source);
+  if (!source_exists) {
+    return foundation::Result<void>(with_context(__func__, source_exists.error()));
+  }
+  if (!source_exists.value()) {
     return failure(foundation::ErrorCode::kNotFound,
                    std::string(__func__) + ": 源项不存在");
   }
   const std::filesystem::path target = target_directory / source.filename();
-  if (foundation::file_exists(target)) {
+  const foundation::Result<bool> target_exists = foundation::file_exists(target);
+  if (!target_exists) {
+    return foundation::Result<void>(with_context(__func__, target_exists.error()));
+  }
+  if (target_exists.value()) {
     return failure(foundation::ErrorCode::kAlreadyExists,
                    std::string(__func__) + ": 目标位置已有同名项");
   }
-  if (!foundation::move_file(source, target)) {
-    return failure(foundation::ErrorCode::kIo, std::string(__func__) + ": 移动失败");
+  const foundation::Result<void> moved = foundation::move_file(source, target);
+  if (!moved) {
+    return foundation::Result<void>(with_context(__func__, moved.error()));
   }
   if (logger_) {
     logger_->info(APPARCH_HERE, "moved {} -> {}", source.string().c_str(),
@@ -302,9 +353,9 @@ foundation::Result<void> FileBrowser::move_into(
 
 foundation::Result<void> FileBrowser::remove_empty_directory(
     const std::filesystem::path& target) {
-  if (!foundation::remove_path(target)) {
-    return failure(foundation::ErrorCode::kIo,
-                   std::string(__func__) + ": 目录非空或删除失败");
+  const foundation::Result<void> removed = foundation::remove_path(target);
+  if (!removed) {
+    return foundation::Result<void>(with_context(__func__, removed.error()));
   }
   if (logger_) {
     logger_->info(APPARCH_HERE, "removed empty directory {}",
