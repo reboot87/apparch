@@ -33,6 +33,7 @@ add_library(apparch_foundation STATIC
   system/id.cpp
   system/time.cpp
   system/file.cpp
+  system/error_text.cpp
   system/shared_library.cpp
   system/plugin.cpp
 )

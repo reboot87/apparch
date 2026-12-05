@@ -113,7 +113,7 @@ bool crash_handler_installed() noexcept { return detail::state().installed; }
 foundation::Result<std::filesystem::path> write_crash_dump(
     std::string_view reason) {
   if (!detail::state().installed || !g_client) {
-    return foundation::Error{"crash handler is not installed"};
+    return foundation::Error{foundation::ErrorCode::kNotConfigured, std::string(__func__) + ": " + "crash handler is not installed"};
   }
   // Crashpad writes the dump in the handler process, so the file shows up
   // asynchronously: snapshot the directory, ask for a dump, then wait.
@@ -129,7 +129,7 @@ foundation::Result<std::filesystem::path> write_crash_dump(
       return dumps.front();
     }
   }
-  return foundation::Error{std::string("crashpad did not write a dump for ") +
+  return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + std::string("crashpad did not write a dump for ") +
                            std::string(reason)};
 }
 

@@ -85,9 +85,9 @@ Result<JsonValue> JsonValue::parse(std::string_view text) {
     const auto parsed = nlohmann::json::parse(text.begin(), text.end());
     return from_nlohmann(parsed);
   } catch (const nlohmann::json::parse_error& error) {
-    return Error{std::string("json parse error: ") + error.what()};
+    return Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + std::string("json parse error: ") + error.what()};
   } catch (const std::exception& error) {
-    return Error{std::string("json error: ") + error.what()};
+    return Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + std::string("json error: ") + error.what()};
   }
 }
 

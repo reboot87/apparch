@@ -30,14 +30,14 @@ class SqliteKvStore final : public KvStore {
              "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         -1, &stmt, nullptr);
     if (rc != SQLITE_OK) {
-      return foundation::Error{sqlite3_errmsg(db_)};
+      return foundation::Error{foundation::ErrorCode::kExternal, std::string(__func__) + ": " + sqlite3_errmsg(db_)};
     }
     sqlite3_bind_text(stmt, 1, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
     const int step = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (step != SQLITE_DONE) {
-      return foundation::Error{sqlite3_errmsg(db_)};
+      return foundation::Error{foundation::ErrorCode::kExternal, std::string(__func__) + ": " + sqlite3_errmsg(db_)};
     }
     return true;
   }
@@ -47,13 +47,13 @@ class SqliteKvStore final : public KvStore {
     const int rc = sqlite3_prepare_v2(db_, "SELECT value FROM kv WHERE key=?1", -1,
                                       &stmt, nullptr);
     if (rc != SQLITE_OK) {
-      return foundation::Error{sqlite3_errmsg(db_)};
+      return foundation::Error{foundation::ErrorCode::kExternal, std::string(__func__) + ": " + sqlite3_errmsg(db_)};
     }
     sqlite3_bind_text(stmt, 1, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
     const int step = sqlite3_step(stmt);
     if (step != SQLITE_ROW) {
       sqlite3_finalize(stmt);
-      return foundation::Error{"key not found: " + std::string(key)};
+      return foundation::Error{foundation::ErrorCode::kNotFound, std::string(__func__) + ": " + "key not found: " + std::string(key)};
     }
     const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
     const int bytes = sqlite3_column_bytes(stmt, 0);
@@ -68,13 +68,13 @@ class SqliteKvStore final : public KvStore {
     const int rc = sqlite3_prepare_v2(db_, "DELETE FROM kv WHERE key=?1", -1, &stmt,
                                       nullptr);
     if (rc != SQLITE_OK) {
-      return foundation::Error{sqlite3_errmsg(db_)};
+      return foundation::Error{foundation::ErrorCode::kExternal, std::string(__func__) + ": " + sqlite3_errmsg(db_)};
     }
     sqlite3_bind_text(stmt, 1, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
     const int step = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (step != SQLITE_DONE) {
-      return foundation::Error{sqlite3_errmsg(db_)};
+      return foundation::Error{foundation::ErrorCode::kExternal, std::string(__func__) + ": " + sqlite3_errmsg(db_)};
     }
     return true;
   }
@@ -84,7 +84,7 @@ class SqliteKvStore final : public KvStore {
     const int rc = sqlite3_prepare_v2(db_, "SELECT key,value FROM kv", -1, &stmt,
                                       nullptr);
     if (rc != SQLITE_OK) {
-      return foundation::Error{sqlite3_errmsg(db_)};
+      return foundation::Error{foundation::ErrorCode::kExternal, std::string(__func__) + ": " + sqlite3_errmsg(db_)};
     }
     std::vector<KvEntry> entries;
     while (sqlite3_step(stmt) == SQLITE_ROW) {

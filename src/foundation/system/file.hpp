@@ -2,7 +2,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <string_view>
+#include <vector>
+
+#include "foundation/core/result.hpp"
 
 namespace apparch::foundation {
 
@@ -25,5 +29,35 @@ bool copy_file(const std::filesystem::path& from,
                const std::filesystem::path& to, bool overwrite = false);
 bool move_file(const std::filesystem::path& from,
                const std::filesystem::path& to);
+
+// Removes a file or an empty directory. Fails for a non-empty directory, so a
+// single call can never take a whole tree with it by accident.
+bool remove_path(const std::filesystem::path& path);
+
+// Removes a file or a directory with all of its contents. Deliberately a
+// separate name from remove_path(): the consequence is different.
+bool remove_all(const std::filesystem::path& path);
+
+// Copies a file or an entire directory tree. `to` is the destination path
+// itself, not a parent directory. Existing destinations are kept unless
+// `overwrite` is set.
+bool copy_path(const std::filesystem::path& from,
+               const std::filesystem::path& to, bool overwrite = false);
+
+// One entry returned by list_directory(). `size` is 0 for directories, and
+// `modified` is left at its epoch value when the timestamp cannot be read.
+struct DirEntry {
+  std::filesystem::path path;
+  std::string name;
+  bool is_directory = false;
+  std::uintmax_t size = 0;
+  std::filesystem::file_time_type modified{};
+};
+
+// Lists one directory (non-recursive), sorted by name. Entries that cannot be
+// inspected are skipped rather than failing the whole listing, so a single
+// permission problem does not hide the rest of the folder.
+Result<std::vector<DirEntry>> list_directory(
+    const std::filesystem::path& directory);
 
 }  // namespace apparch::foundation

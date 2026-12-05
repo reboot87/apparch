@@ -1,5 +1,7 @@
 #include "foundation/system/plugin.hpp"
 
+#include "foundation/system/error_text.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <system_error>
@@ -89,42 +91,42 @@ Result<Plugin> Plugin::load(const std::filesystem::path& library_path) {
   auto entry =
       library.value().symbol<apparch_plugin_entry_fn>(APPARCH_PLUGIN_ENTRY_SYMBOL);
   if (!entry) {
-    return Result<Plugin>(Error{"'" + library_path.string() +
+    return Result<Plugin>(Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "'" + library_path.string() +
                                 "' is not an apparch plugin: " +
                                 entry.error().message});
   }
 
   const apparch_plugin_descriptor* descriptor = entry.value()();
   if (descriptor == nullptr) {
-    return Result<Plugin>(Error{"plugin '" + library_path.string() +
+    return Result<Plugin>(Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.string() +
                                 "' returned a null descriptor"});
   }
   if (descriptor->abi_version != APPARCH_PLUGIN_ABI_VERSION) {
     return Result<Plugin>(
-        Error{"plugin '" + library_path.string() + "' requires ABI " +
+        Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.string() + "' requires ABI " +
               std::to_string(descriptor->abi_version) +
               " but this host provides " +
               std::to_string(APPARCH_PLUGIN_ABI_VERSION)});
   }
   if (descriptor->struct_size < sizeof(apparch_plugin_descriptor)) {
     return Result<Plugin>(
-        Error{"plugin '" + library_path.string() +
+        Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.string() +
               "' descriptor is smaller than the host's (" +
               std::to_string(descriptor->struct_size) + " < " +
               std::to_string(sizeof(apparch_plugin_descriptor)) + ")"});
   }
   if (descriptor->name == nullptr) {
     return Result<Plugin>(
-        Error{"plugin '" + library_path.string() + "' has no name"});
+        Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.string() + "' has no name"});
   }
   if (descriptor->feature_count > 0U && descriptor->features == nullptr) {
-    return Result<Plugin>(Error{"plugin '" + std::string(descriptor->name) +
+    return Result<Plugin>(Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + std::string(descriptor->name) +
                                 "' declares features without a feature table"});
   }
   if (descriptor->on_load != nullptr) {
     const int code = descriptor->on_load();
     if (code != 0) {
-      return Result<Plugin>(Error{"plugin '" + std::string(descriptor->name) +
+      return Result<Plugin>(Error{foundation::ErrorCode::kExternal, std::string(__func__) + ": " + "plugin '" + std::string(descriptor->name) +
                                   "' on_load failed with code " +
                                   std::to_string(code)});
     }
@@ -230,7 +232,7 @@ Result<void> PluginHost::load(const std::filesystem::path& library_path) {
   }
   const std::string name = plugin.value().info().name;
   if (find(name) != nullptr) {
-    return Result<void>(Error{"duplicate plugin name '" + name + "' from " +
+    return Result<void>(Error{foundation::ErrorCode::kAlreadyExists, std::string(__func__) + ": " + "duplicate plugin name '" + name + "' from " +
                               library_path.string()});
   }
   plugins_.push_back(std::move(plugin.value()));
@@ -244,7 +246,7 @@ std::size_t PluginHost::scan(const std::filesystem::path& directory) {
   std::filesystem::directory_iterator iterator(directory, ec);
   if (ec) {
     errors_.push_back("cannot scan '" + directory.string() + "': " +
-                      ec.message());
+                      system_error_text(ec));
     return 0U;
   }
 

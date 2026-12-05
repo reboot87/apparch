@@ -318,7 +318,7 @@ foundation::Result<std::filesystem::path> latest_crash_dump(
     const std::filesystem::path& dir) {
   const auto dumps = list_crash_dumps(dir);
   if (dumps.empty()) {
-    return foundation::Error{"no crash dump found"};
+    return foundation::Error{foundation::ErrorCode::kNotFound, std::string(__func__) + ": " + "no crash dump found"};
   }
   return dumps.front();
 }

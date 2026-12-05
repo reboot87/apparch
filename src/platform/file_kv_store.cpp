@@ -1,5 +1,7 @@
 #include "kv_store.hpp"
 
+#include "foundation/system/error_text.hpp"
+
 #include <fstream>
 #include <sstream>
 
@@ -27,11 +29,15 @@ class FileKvStore final : public KvStore {
     std::error_code ec;
     std::filesystem::create_directories(root_, ec);
     if (ec) {
-      return foundation::Error{"cannot create kv directory: " + ec.message()};
+      return foundation::platform_error(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot create kv directory: " + root_.string(), ec);
     }
     std::ofstream out(key_path(root_, key), std::ios::binary | std::ios::trunc);
     if (!out) {
-      return foundation::Error{"cannot open kv file for write"};
+      // fstream does not reliably publish which OS code caused the failure;
+      // attaching a stale GetLastError() would be worse than no code at all.
+      return foundation::Error{foundation::ErrorCode::kIo,
+                               std::string(__func__) + ": " + "cannot open kv file for write: " +
+                                   key_path(root_, key).string()};
     }
     out.write(value.data(), static_cast<std::streamsize>(value.size()));
     return true;
@@ -40,7 +46,7 @@ class FileKvStore final : public KvStore {
   foundation::Result<std::string> get(std::string_view key) const override {
     std::ifstream in(key_path(root_, key), std::ios::binary);
     if (!in) {
-      return foundation::Error{"key not found: " + std::string(key)};
+      return foundation::Error{foundation::ErrorCode::kNotFound, std::string(__func__) + ": " + "key not found: " + std::string(key)};
     }
     std::ostringstream buffer;
     buffer << in.rdbuf();
@@ -51,7 +57,7 @@ class FileKvStore final : public KvStore {
     std::error_code ec;
     const std::size_t count = std::filesystem::remove(key_path(root_, key), ec);
     if (ec) {
-      return foundation::Error{"cannot remove kv file: " + ec.message()};
+      return foundation::platform_error(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot remove kv file: " + key_path(root_, key).string(), ec);
     }
     return count > 0U;
   }
@@ -73,7 +79,7 @@ class FileKvStore final : public KvStore {
       entries.push_back({std::move(key), buffer.str()});
     }
     if (ec) {
-      return foundation::Error{"cannot list kv directory: " + ec.message()};
+      return foundation::platform_error(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot list kv directory: " + root_.string(), ec);
     }
     return entries;
   }

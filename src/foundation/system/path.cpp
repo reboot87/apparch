@@ -1,5 +1,7 @@
 #include "foundation/system/path.hpp"
 
+#include <string>
+
 #include "foundation/system/env.hpp"
 #include "foundation/system/process.hpp"
 
@@ -31,12 +33,12 @@ std::filesystem::path expand_home(const std::filesystem::path& path) {
   const std::string text = path.string();
   if (text.empty() || text[0] != '~') return path;
   const std::size_t slash = text.find_first_of("/\\");
-  const std::string home = get_env("HOME").empty() ? get_env("USERPROFILE")
-                                                   : get_env("HOME");
+  const std::filesystem::path home = home_dir();
   if (home.empty()) return path;
   const std::string rest = slash == std::string::npos ? std::string()
                                                       : text.substr(slash + 1U);
-  return std::filesystem::path(home) / rest;
+  // Appending an empty component would leave a trailing separator behind.
+  return rest.empty() ? home : home / rest;
 }
 
 std::filesystem::path absolute_lexical(const std::filesystem::path& path) {
@@ -61,6 +63,17 @@ std::filesystem::path absolute_lexical(const std::filesystem::path& path) {
 std::filesystem::path executable_dir() {
   const std::filesystem::path path = executable_path();
   return path.empty() ? std::filesystem::path() : path.parent_path();
+}
+
+std::filesystem::path home_dir() {
+#if defined(_WIN32)
+  const std::string profile = get_env("USERPROFILE");
+  return profile.empty() ? std::filesystem::path()
+                         : std::filesystem::path(profile);
+#else
+  const std::string home = get_env("HOME");
+  return home.empty() ? std::filesystem::path() : std::filesystem::path(home);
+#endif
 }
 
 }  // namespace apparch::foundation

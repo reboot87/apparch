@@ -867,27 +867,27 @@ foundation::Result<CrashReport> analyze_minidump(
     const std::filesystem::path& dump_path) {
   std::error_code error;
   if (!std::filesystem::exists(dump_path, error)) {
-    return foundation::Error{"dump not found: " + dump_path.string()};
+    return foundation::Error{foundation::ErrorCode::kNotFound, std::string(__func__) + ": " + "dump not found: " + dump_path.string()};
   }
 
   DumpImage dump;
   {
     std::ifstream stream(dump_path, std::ios::binary);
     if (!stream) {
-      return foundation::Error{"cannot open dump: " + dump_path.string()};
+      return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot open dump: " + dump_path.string()};
     }
     dump.bytes.assign(std::istreambuf_iterator<char>(stream),
                       std::istreambuf_iterator<char>());
   }
   if (dump.bytes.size() < sizeof(MINIDUMP_HEADER)) {
-    return foundation::Error{"file is too small to be a minidump"};
+    return foundation::Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "file is too small to be a minidump"};
   }
 
   dump.header = reinterpret_cast<const MINIDUMP_HEADER*>(dump.bytes.data());
   // 'PMDM'; the SDK constant is a multi-character literal, which -Wpedantic
   // rejects, so compare the numeric value instead.
   if (dump.header->Signature != 0x504D444DU) {
-    return foundation::Error{"not a minidump: bad signature"};
+    return foundation::Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "not a minidump: bad signature"};
   }
 
   CrashReport report;

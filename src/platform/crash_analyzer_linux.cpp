@@ -218,14 +218,14 @@ foundation::Result<CrashReport> analyze_minidump(
     const std::filesystem::path& dump_path) {
   std::ifstream input(dump_path, std::ios::binary);
   if (!input) {
-    return foundation::Error{"无法打开转储文件: " + dump_path.string()};
+    return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "无法打开转储文件: " + dump_path.string()};
   }
   std::vector<std::uint8_t> bytes;
   bytes.assign(std::istreambuf_iterator<char>(input),
                std::istreambuf_iterator<char>());
   const foundation::BinaryReader reader(bytes.data(), bytes.size());
   if (bytes.size() < 32 || reader.u32_le_at(0) != kDumpSignature) {
-    return foundation::Error{"不是有效的 minidump: 签名错误"};
+    return foundation::Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "不是有效的 minidump: 签名错误"};
   }
 
   CrashReport report;

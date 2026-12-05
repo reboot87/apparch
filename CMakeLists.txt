@@ -87,6 +87,14 @@ endif()
 add_executable(apparch_plugin_info tools/plugin_info_main.cpp)
 target_link_libraries(apparch_plugin_info PRIVATE apparch_foundation)
 
+# Desktop file manager. GUI on Windows, --list everywhere, so the file and path
+# foundation APIs get exercised by a real program rather than only by tests.
+# apparch_application is named explicitly because main.cpp uses FileBrowser
+# directly instead of relying on it arriving through apparch_ui.
+add_executable(apparch_files tools/file_manager_main.cpp)
+target_link_libraries(apparch_files PRIVATE
+  apparch_ui apparch_application apparch_foundation)
+
 enable_testing()
 add_executable(apparch_tests tests/test_core.cpp)
 target_link_libraries(apparch_tests PRIVATE apparch_application apparch_foundation)

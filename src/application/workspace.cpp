@@ -16,13 +16,13 @@ foundation::Result<domain::Note> Workspace::add_note(std::string_view title,
                                                      std::string_view body) {
   if (title.empty()) {
     logger_->warn("add_note rejected: empty title");
-    return foundation::Error{"note title must not be empty"};
+    return foundation::Error{foundation::ErrorCode::kInvalidArgument, std::string(__func__) + ": " + "note title must not be empty"};
   }
   domain::Note note{foundation::new_uuid(), std::string(title), std::string(body)};
   APPARCH_ASSERT_MSG(!note.id.empty(), "uuid generator returned empty id");
   if (!notes_->save(note)) {
     logger_->error("add_note failed to save note");
-    return foundation::Error{"failed to save note"};
+    return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "failed to save note"};
   }
   return note;
 }

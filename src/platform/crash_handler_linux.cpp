@@ -476,7 +476,7 @@ bool crash_handler_installed() noexcept { return detail::state().installed; }
 foundation::Result<std::filesystem::path> write_crash_dump(
     std::string_view reason) {
   if (!detail::state().installed) {
-    return foundation::Error{"crash handler is not installed"};
+    return foundation::Error{foundation::ErrorCode::kNotConfigured, std::string(__func__) + ": " + "crash handler is not installed"};
   }
   g_state.store(0);
   ucontext_t context = {};
@@ -496,7 +496,7 @@ foundation::Result<std::filesystem::path> write_crash_dump(
   const std::string text(reason);
   if (!write_minidump(kSoftDumpCode, caller, caller, sp, bp, 0,
                       text.c_str(), false)) {
-    return foundation::Error{"failed to write crash dump"};
+    return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "failed to write crash dump"};
   }
   return std::filesystem::path(g_last_dump);
 }

@@ -43,11 +43,11 @@ class Parser {
     std::string error;
     skip_whitespace();
     if (!parse_value(value, error)) {
-      return Error{std::move(error)};
+      return Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + std::move(error)};
     }
     skip_whitespace();
     if (position_ != text_.size()) {
-      return Error{error_at("trailing characters")};
+      return Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + error_at("trailing characters")};
     }
     return value;
   }

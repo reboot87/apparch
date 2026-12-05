@@ -30,7 +30,7 @@ bool crash_handler_installed() noexcept { return false; }
 foundation::Result<std::filesystem::path> write_crash_dump(
     std::string_view reason) {
   (void)reason;
-  return foundation::Error{"crash capture is not implemented on this platform"};
+  return foundation::Error{foundation::ErrorCode::kUnsupported, std::string(__func__) + ": " + "crash capture is not implemented on this platform"};
 }
 
 }  // namespace apparch::platform

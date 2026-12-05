@@ -1,3 +1,4 @@
+#include "application/file_browser.hpp"
 #include "application/kv_note_repository.hpp"
 #include "application/workspace.hpp"
 #include "foundation/core/bit_flags.hpp"
@@ -8,9 +9,11 @@
 #include "foundation/diagnostics/metrics.hpp"
 #include "foundation/diagnostics/stopwatch.hpp"
 #include "foundation/system/file.hpp"
+#include "foundation/system/error_text.hpp"
 #include "foundation/text/format.hpp"
 #include "foundation/text/base64.hpp"
 #include "foundation/text/hex.hpp"
+#include "foundation/text/humanize.hpp"
 #include "foundation/system/id.hpp"
 #include "foundation/system/path.hpp"
 #include "foundation/system/plugin.hpp"
@@ -88,8 +91,75 @@ APPARCH_TEST_CASE("config load reports missing file") {
                     ("apparch-missing-" + foundation::new_uuid() + ".ini");
   const auto config = foundation::Config::load(path);
   APPARCH_CHECK(!config.ok());
-  APPARCH_CHECK(config.error().message.find("cannot open config file") !=
+  // Branch on the code, not the text: the message may be reworded at any time.
+  APPARCH_CHECK(config.error().is(foundation::ErrorCode::kIo));
+  // ...but it must still name the file, otherwise the code is all we know.
+  APPARCH_CHECK(config.error().message.find(path.string()) !=
                 std::string::npos);
+}
+
+APPARCH_TEST_CASE("error code tokens") {
+  using foundation::ErrorCode;
+  APPARCH_CHECK_EQ(std::string(foundation::to_string(ErrorCode::kNone)),
+                   std::string("none"));
+  APPARCH_CHECK_EQ(std::string(foundation::to_string(ErrorCode::kIo)),
+                   std::string("io"));
+  APPARCH_CHECK_EQ(std::string(foundation::to_string(ErrorCode::kNotConfigured)),
+                   std::string("not_configured"));
+  APPARCH_CHECK_EQ(std::string(foundation::to_string(ErrorCode::kUnsupported)),
+                   std::string("unsupported"));
+
+  // A default-constructed Error has no code. Nothing in the codebase may return
+  // one; kNone exists so the mistake is visible instead of silently kIo.
+  const foundation::Error unset{};
+  APPARCH_CHECK(unset.is(ErrorCode::kNone));
+  APPARCH_CHECK(unset.message.empty());
+
+  const foundation::Error classified{ErrorCode::kNotFound, "key not found: a"};
+  APPARCH_CHECK(classified.is(ErrorCode::kNotFound));
+  APPARCH_CHECK(!classified.is(ErrorCode::kIo));
+  APPARCH_CHECK(classified.message == "key not found: a");
+  // The public code is a plain uint derived from the internal class.
+  APPARCH_CHECK(classified.code == foundation::error_code(ErrorCode::kNotFound));
+  static_assert(std::is_same_v<decltype(classified.code), std::uint32_t>);
+}
+
+APPARCH_TEST_CASE("platform errors keep their own code and text") {
+  const std::filesystem::path scratch =
+      std::filesystem::temp_directory_path() / "apparch-native-error-tests";
+  std::filesystem::remove_all(scratch);
+  APPARCH_CHECK(foundation::ensure_dir(scratch));
+  const std::filesystem::path file = scratch / "a-file";
+  APPARCH_CHECK(foundation::write_file(file, "x"));
+
+  // A path whose component is a file makes the OS report ENOTDIR / ERROR_*
+  // through std::filesystem; that is the real platform code path.
+  const std::filesystem::path impossible = file / "child";
+  std::error_code ec;
+  const bool is_dir = std::filesystem::is_directory(impossible, ec);
+  APPARCH_CHECK(!is_dir && static_cast<bool>(ec));
+
+  const std::string text = foundation::system_error_text(ec);
+  APPARCH_CHECK(!text.empty());
+  // This is the bug the helper exists for: on Windows error_code::message()
+  // returns the ANSI codepage, which is not valid UTF-8 on a Chinese system.
+  APPARCH_CHECK(foundation::utf8_valid(text));
+
+  const foundation::Error wrapped = foundation::platform_error(
+      foundation::ErrorCode::kIo, "func: cannot inspect '" + impossible.string() + "'", ec);
+  APPARCH_CHECK(wrapped.is(foundation::ErrorCode::kIo));
+  APPARCH_CHECK(wrapped.message.find(text) != std::string::npos);
+  APPARCH_CHECK(wrapped.message.find("(code=" + std::to_string(ec.value()) +
+                                     ")") != std::string::npos);
+
+  const auto listed = foundation::list_directory(impossible);
+  APPARCH_CHECK(!listed.ok());
+  APPARCH_CHECK(listed.error().is(foundation::ErrorCode::kIo));
+  APPARCH_CHECK(listed.error().message.find("list_directory") !=
+                std::string::npos);
+  APPARCH_CHECK(listed.error().message.find(text) != std::string::npos);
+
+  std::filesystem::remove_all(scratch);
 }
 
 APPARCH_TEST_CASE("hex and padding helpers") {
@@ -107,8 +177,10 @@ APPARCH_TEST_CASE("hex and padding helpers") {
 APPARCH_TEST_CASE("result and format") {
   foundation::Result<int> ok(42);
   APPARCH_CHECK(ok.ok() && ok.value() == 42);
-  foundation::Result<int> bad(foundation::Error{"nope"});
+  foundation::Result<int> bad(
+      foundation::Error{foundation::ErrorCode::kInvalidArgument, "nope"});
   APPARCH_CHECK(!bad.ok() && bad.error().message == "nope");
+  APPARCH_CHECK(bad.error().is(foundation::ErrorCode::kInvalidArgument));
   APPARCH_CHECK_EQ(foundation::format("{} {:.2f}", std::string("x"), 3.14159),
                    std::string("x 3.14"));
 }
@@ -583,7 +655,8 @@ APPARCH_TEST_CASE("core noncopyable and bit flags") {
 
 APPARCH_TEST_CASE("result combinators") {
   foundation::Result<int> good(42);
-  foundation::Result<int> bad(foundation::Error{"nope"});
+  foundation::Result<int> bad(
+      foundation::Error{foundation::ErrorCode::kInvalidArgument, "nope"});
   APPARCH_CHECK(good.ok());
   APPARCH_CHECK_EQ(good.value_or(0), 42);
   APPARCH_CHECK_EQ(bad.value_or(7), 7);
@@ -606,7 +679,8 @@ APPARCH_TEST_CASE("result combinators") {
 
   foundation::Result<void> void_ok;
   APPARCH_CHECK(void_ok.ok());
-  foundation::Result<void> void_err(foundation::Error{"e"});
+  foundation::Result<void> void_err(
+      foundation::Error{foundation::ErrorCode::kIo, "e"});
   APPARCH_CHECK(!void_err.ok());
 }
 
@@ -749,6 +823,7 @@ APPARCH_TEST_CASE("shared library and plugin host") {
   auto bad =
       foundation::Plugin::load(std::filesystem::path(APPARCH_TEST_BAD_PLUGIN_PATH));
   APPARCH_CHECK(!bad.ok());
+  APPARCH_CHECK(bad.error().is(foundation::ErrorCode::kFormat));
   APPARCH_CHECK(bad.error().message.find("ABI") != std::string::npos);
 
   // Scanning the plugin folder loads the valid plugin and reports the rejected
@@ -780,6 +855,189 @@ APPARCH_TEST_CASE("shared library and plugin host") {
   host.unload_all();
   APPARCH_CHECK(host.empty());
 #endif
+
+  std::filesystem::remove_all(scratch);
+}
+
+APPARCH_TEST_CASE("path helpers") {
+  // home_dir() and expand_home() must agree, whatever the environment is, and
+  // expanding "~" must not leave a trailing separator behind.
+  const std::filesystem::path home = foundation::home_dir();
+  if (home.empty()) {
+    return;  // neither HOME nor USERPROFILE is set
+  }
+  APPARCH_CHECK_EQ(foundation::expand_home("~"), home);
+  APPARCH_CHECK_EQ(foundation::expand_home("~/notes"), home / "notes");
+  APPARCH_CHECK_EQ(foundation::expand_home("notes"), std::filesystem::path("notes"));
+}
+
+APPARCH_TEST_CASE("directory listing") {
+  const std::filesystem::path scratch =
+      std::filesystem::temp_directory_path() / "apparch-file-tests";
+  std::filesystem::remove_all(scratch);
+  APPARCH_CHECK(foundation::ensure_dir(scratch));
+
+  APPARCH_CHECK(foundation::write_file(scratch / "a.txt", "hello"));
+  APPARCH_CHECK(foundation::write_file(scratch / "b.txt", "0123456789"));
+  APPARCH_CHECK(foundation::ensure_dir(scratch / "sub"));
+
+  auto listed = foundation::list_directory(scratch);
+  APPARCH_CHECK(listed.ok());
+  if (listed.ok()) {
+    APPARCH_CHECK_EQ(listed.value().size(), 3U);
+    // Sorted by name, so the order is stable without the caller sorting again.
+    APPARCH_CHECK_EQ(listed.value()[0].name, std::string("a.txt"));
+    APPARCH_CHECK_EQ(listed.value()[0].size, static_cast<std::uintmax_t>(5U));
+    APPARCH_CHECK(!listed.value()[0].is_directory);
+    APPARCH_CHECK_EQ(listed.value()[1].name, std::string("b.txt"));
+    APPARCH_CHECK_EQ(listed.value()[1].size, static_cast<std::uintmax_t>(10U));
+    APPARCH_CHECK_EQ(listed.value()[2].name, std::string("sub"));
+    APPARCH_CHECK(listed.value()[2].is_directory);
+    APPARCH_CHECK_EQ(listed.value()[2].size, static_cast<std::uintmax_t>(0U));
+  }
+
+  // A missing directory is an error, not an empty listing.
+  APPARCH_CHECK(!foundation::list_directory(scratch / "missing").ok());
+  // A file is not a directory either.
+  APPARCH_CHECK(!foundation::list_directory(scratch / "a.txt").ok());
+
+  std::filesystem::remove_all(scratch);
+}
+
+APPARCH_TEST_CASE("format size") {
+  APPARCH_CHECK_EQ(foundation::format_size(0U), std::string("0 B"));
+  APPARCH_CHECK_EQ(foundation::format_size(1023U), std::string("1023 B"));
+  APPARCH_CHECK_EQ(foundation::format_size(1024U), std::string("1.0 KB"));
+  APPARCH_CHECK_EQ(foundation::format_size(1536U), std::string("1.5 KB"));
+  APPARCH_CHECK_EQ(foundation::format_size(1024U * 1024U), std::string("1.0 MB"));
+}
+
+APPARCH_TEST_CASE("file browser") {
+  const std::filesystem::path scratch =
+      std::filesystem::temp_directory_path() / "apparch-browser-tests";
+  std::filesystem::remove_all(scratch);
+  APPARCH_CHECK(foundation::ensure_dir(scratch));
+  APPARCH_CHECK(foundation::write_file(scratch / "zeta.txt", "z"));
+  APPARCH_CHECK(foundation::write_file(scratch / "alpha.txt", "aaaa"));
+  APPARCH_CHECK(foundation::ensure_dir(scratch / "folder"));
+
+  const auto logger = foundation::create_logger("browser-tests");
+  application::FileBrowser browser(logger, scratch);
+  APPARCH_CHECK_EQ(browser.entries().size(), 3U);
+  APPARCH_CHECK_EQ(browser.directory_count(), 1U);
+  APPARCH_CHECK_EQ(browser.file_count(), 2U);
+
+  // Directories lead, then names in ascending order.
+  APPARCH_CHECK_EQ(browser.entries()[0].name, std::string("folder"));
+  APPARCH_CHECK_EQ(browser.entries()[1].name, std::string("alpha.txt"));
+  APPARCH_CHECK_EQ(browser.entries()[2].name, std::string("zeta.txt"));
+
+  // Size sorting keeps the directory pinned to the top.
+  browser.sort_by(application::SortKey::kSize, true);
+  APPARCH_CHECK_EQ(browser.entries()[0].name, std::string("folder"));
+  APPARCH_CHECK_EQ(browser.entries()[1].name, std::string("zeta.txt"));
+
+  APPARCH_CHECK(browser.navigate(scratch / "folder").ok());
+  APPARCH_CHECK_EQ(browser.entries().size(), 0U);
+  APPARCH_CHECK(browser.go_up());
+  APPARCH_CHECK_EQ(browser.entries().size(), 3U);
+
+  // A failed navigation keeps the previous listing on screen.
+  APPARCH_CHECK(!browser.navigate(scratch / "missing").ok());
+  APPARCH_CHECK_EQ(browser.entries().size(), 3U);
+  APPARCH_CHECK(!browser.last_error().empty());
+
+  std::filesystem::remove_all(scratch);
+}
+
+APPARCH_TEST_CASE("file removal and copy") {
+  const std::filesystem::path scratch =
+      std::filesystem::temp_directory_path() / "apparch-copy-tests";
+  std::filesystem::remove_all(scratch);
+  APPARCH_CHECK(foundation::ensure_dir(scratch / "tree" / "inner"));
+  APPARCH_CHECK(foundation::write_file(scratch / "tree" / "a.txt", "alpha"));
+  APPARCH_CHECK(
+      foundation::write_file(scratch / "tree" / "inner" / "b.txt", "beta"));
+
+  // A directory copy recreates the whole tree, not just the top level.
+  APPARCH_CHECK(foundation::copy_path(scratch / "tree", scratch / "copy"));
+  APPARCH_CHECK(foundation::file_exists(scratch / "copy" / "a.txt"));
+  APPARCH_CHECK(foundation::file_exists(scratch / "copy" / "inner" / "b.txt"));
+  APPARCH_CHECK_EQ(foundation::file_size(scratch / "copy" / "inner" / "b.txt"),
+                   static_cast<std::uintmax_t>(4U));
+
+  // An existing destination is kept unless overwrite is requested.
+  APPARCH_CHECK(!foundation::copy_path(scratch / "tree", scratch / "copy"));
+
+  // remove_path() must refuse a non-empty directory: that is its safety net.
+  APPARCH_CHECK(!foundation::remove_path(scratch / "copy"));
+  APPARCH_CHECK(foundation::file_exists(scratch / "copy"));
+
+  APPARCH_CHECK(foundation::remove_path(scratch / "copy" / "a.txt"));
+  APPARCH_CHECK(!foundation::file_exists(scratch / "copy" / "a.txt"));
+
+  // remove_all() is the recursive one.
+  APPARCH_CHECK(foundation::remove_all(scratch / "copy"));
+  APPARCH_CHECK(!foundation::file_exists(scratch / "copy"));
+
+  std::filesystem::remove_all(scratch);
+}
+
+APPARCH_TEST_CASE("file browser write operations") {
+  const std::filesystem::path scratch =
+      std::filesystem::temp_directory_path() / "apparch-write-tests";
+  std::filesystem::remove_all(scratch);
+  APPARCH_CHECK(foundation::ensure_dir(scratch));
+
+  const auto logger = foundation::create_logger("write-tests");
+  application::FileBrowser browser(logger, scratch);
+  const auto find = [&browser](std::string_view name)
+      -> const application::FileEntry* {
+    for (const application::FileEntry& entry : browser.entries()) {
+      if (entry.name == name) {
+        return &entry;
+      }
+    }
+    return nullptr;
+  };
+
+  APPARCH_CHECK(browser.create_folder("docs").ok());
+  APPARCH_CHECK(foundation::file_exists(scratch / "docs"));
+  const auto duplicate = browser.create_folder("docs");
+  APPARCH_CHECK(!duplicate.ok());
+  APPARCH_CHECK(duplicate.error().is(foundation::ErrorCode::kAlreadyExists));
+  const auto separator = browser.create_folder("a/b");
+  APPARCH_CHECK(!separator.ok());
+  APPARCH_CHECK(separator.error().is(foundation::ErrorCode::kInvalidArgument));
+  const auto traversal = browser.create_folder("..");
+  APPARCH_CHECK(!traversal.ok());
+  APPARCH_CHECK(traversal.error().is(foundation::ErrorCode::kInvalidArgument));
+
+  const application::FileEntry* docs = find("docs");
+  APPARCH_CHECK(docs != nullptr);
+  if (docs != nullptr) {
+    APPARCH_CHECK(browser.rename_entry(docs->path, "archive").ok());
+    APPARCH_CHECK(foundation::file_exists(scratch / "archive"));
+    APPARCH_CHECK(!foundation::file_exists(scratch / "docs"));
+  }
+
+  APPARCH_CHECK(foundation::write_file(scratch / "note.txt", "hi"));
+  APPARCH_CHECK(browser.refresh().ok());
+  const application::FileEntry* note = find("note.txt");
+  APPARCH_CHECK(note != nullptr);
+  if (note != nullptr) {
+    // Copy into a sibling directory; the current listing stays as it is.
+    APPARCH_CHECK(browser.copy_into(note->path, scratch / "archive").ok());
+    APPARCH_CHECK(foundation::file_exists(scratch / "archive" / "note.txt"));
+    // Copying the same name again must not silently overwrite.
+    const auto clash = browser.copy_into(note->path, scratch / "archive");
+    APPARCH_CHECK(!clash.ok());
+    APPARCH_CHECK(clash.error().is(foundation::ErrorCode::kAlreadyExists));
+
+    APPARCH_CHECK(browser.remove_entry(note->path).ok());
+    APPARCH_CHECK(!foundation::file_exists(scratch / "note.txt"));
+    APPARCH_CHECK(find("note.txt") == nullptr);
+  }
 
   std::filesystem::remove_all(scratch);
 }

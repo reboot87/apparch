@@ -1,6 +1,7 @@
 add_library(apparch_application STATIC
   workspace.cpp
   kv_note_repository.cpp
+  file_browser.cpp
 )
 
 target_include_directories(apparch_application PUBLIC "${CMAKE_SOURCE_DIR}/src")

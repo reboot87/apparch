@@ -8,7 +8,7 @@ Result<Config> Config::load(const std::filesystem::path& path) {
   Config config;
   std::ifstream in(path);
   if (!in) {
-    return foundation::Error{"cannot open config file: " + path.string()};
+    return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot open config file: " + path.string()};
   }
   std::string line;
   while (std::getline(in, line)) {

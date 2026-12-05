@@ -21,7 +21,7 @@ foundation::Result<std::shared_ptr<KvStore>> make_store(
     const auto path = (root / "apparch.db").string();
     auto store = make_sqlite_kv_store(path);
     if (!store) {
-      return foundation::Error{"cannot open sqlite database: " + path};
+      return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot open sqlite database: " + path};
     }
     return store;
 #else

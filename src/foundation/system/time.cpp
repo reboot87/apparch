@@ -43,4 +43,26 @@ std::string iso8601(std::int64_t millis) {
          zero_padded(utc.tm_sec, 2) + 'Z';
 }
 
+std::string format_local_time(std::filesystem::file_time_type time) {
+  using namespace std::chrono;
+  // file_clock and system_clock share an epoch in practice but not a type;
+  // shifting by the difference of their now() is the portable C++17 bridge.
+  const auto shifted = time - std::filesystem::file_time_type::clock::now() +
+                       system_clock::now();
+  const std::time_t seconds = system_clock::to_time_t(
+      time_point_cast<system_clock::duration>(shifted));
+
+  std::tm local{};
+#if defined(_WIN32)
+  if (localtime_s(&local, &seconds) != 0) return {};
+#else
+  if (localtime_r(&seconds, &local) == nullptr) return {};
+#endif
+  return zero_padded(local.tm_year + 1900, 4) + '-' +
+         zero_padded(local.tm_mon + 1, 2) + '-' +
+         zero_padded(local.tm_mday, 2) + ' ' +
+         zero_padded(local.tm_hour, 2) + ':' +
+         zero_padded(local.tm_min, 2);
+}
+
 }  // namespace apparch::foundation

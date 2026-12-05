@@ -5,6 +5,8 @@
 #include "foundation/diagnostics/log_format.hpp"
 #include "foundation/system/path.hpp"
 
+#include "foundation/system/error_text.hpp"
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -252,7 +254,7 @@ bool crash_handler_installed() noexcept { return detail::state().installed; }
 foundation::Result<std::filesystem::path> write_crash_dump(
     std::string_view reason) {
   if (!detail::state().installed) {
-    return foundation::Error{"crash handler is not installed"};
+    return foundation::Error{foundation::ErrorCode::kNotConfigured, std::string(__func__) + ": " + "crash handler is not installed"};
   }
   // Synthesize an exception record pointing at the caller so the report shows
   // a real location. The captured context keeps the calling stack walkable.
@@ -272,11 +274,16 @@ foundation::Result<std::filesystem::path> write_crash_dump(
   std::filesystem::path path = write_dump(&pointers, reason, false);
   if (path.empty()) {
     const unsigned long error = detail::state().last_write_error;
-    return foundation::Error{
-        error != 0
-            ? foundation::format("failed to write crash dump (dbghelp error {})",
-                                 error)
-            : std::string("failed to write crash dump")};
+    // dbghelp leaves a Win32 code behind. Keep it so callers can tell a
+    // permission failure from a full disk without parsing the message.
+    std::string context = "failed to write crash dump";
+    if (error != 0) {
+      context += " (dbghelp error " + std::to_string(error) + ")";
+    }
+    const std::error_code native(static_cast<int>(error),
+                                 std::system_category());
+    return foundation::platform_error(foundation::ErrorCode::kIo,
+                                      std::string(__func__) + ": " + std::move(context), native);
   }
   return path;
 }

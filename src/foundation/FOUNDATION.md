@@ -12,7 +12,7 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 ### core — 核心类型与工具（无外部依赖,C++17 标准库）
 | 文件 | 职责 |
 |---|---|
-| `core/result.hpp` | `Result<T>` / `Error`,可组合的错误传播 |
+| `core/result.hpp` | `Result<T>` / `Error` / `ErrorCode`,可组合的错误传播与机器可读的失败分类 |
 | `core/scope.hpp` | `ScopeGuard` / `make_scope_guard`,RAII 清理 |
 | `core/bytes.hpp` | `ByteSpan` / `BinaryReader`,字节视图与 little-endian 读取 |
 | `core/assert.hpp` | 契约检查 `contract_failure` |
@@ -26,6 +26,7 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 | `text/format.hpp` | 类型擦除格式化 API(后端编译进库) |
 | `text/format_arg.hpp` | `FormatArg` 类型擦除参数 |
 | `text/hex.hpp` | `hex` / `hex_padded` / `hex_bytes` |
+| `text/humanize.hpp` | `format_size`：字节数转 "1.5 MB"，纯头文件 |
 | `text/json.hpp` | `JsonValue`,pimpl,可换 nlohmann 后端 |
 | `text/detail/format_builtin.hpp` | 内置格式化后端 |
 | `text/detail/format_fmt.hpp` | fmt 后端适配器(保留兼容) |
@@ -34,15 +35,16 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 ### system — 系统、文件、时间与并发
 | 文件 | 职责 |
 |---|---|
-| `system/file.hpp` | `read_file` / `write_file` / `atomic_write` + copy/move/size/exists |
-| `system/path.hpp` | `data_dir` / `ensure_dir` + expand_home / canonical / `executable_dir` |
+| `system/file.hpp` | `read_file` / `write_file` / `atomic_write` + copy/move/size/exists + `list_directory`（`DirEntry`：名字/大小/是否目录/修改时间） |
+| `system/error_text.hpp` | `system_error_text` / `last_system_error` / `platform_error`：平台错误码与 UTF-8 文本 |
+| `system/path.hpp` | `data_dir` / `ensure_dir` / `home_dir` + expand_home / `absolute_lexical` / `executable_dir` |
 | `system/env.hpp` | 跨平台环境变量读取 |
 | `system/process.hpp` | `process_id` / `executable_path` / `process_name` / `hardware_concurrency` |
 | `system/shared_library.hpp` | `SharedLibrary`:dlopen/LoadLibrary 的 RAII 包装 + `symbol<T>()` |
 | `system/plugin_abi.h` | 插件 C ABI:描述符、特性表、入口符号(纯 C,跨编译器稳定) |
 | `system/plugin.hpp` | `Plugin` / `PluginHost`:加载、ABI 校验、特性注册、目录扫描 |
 | `system/thread.hpp` | `ThreadPool` + shutdown/submit |
-| `system/time.hpp` | `unix_millis` / `iso8601` + 计时器 |
+| `system/time.hpp` | `unix_millis` / `iso8601` / `format_local_time`（文件时间 → "YYYY-MM-DD HH:MM"） |
 | `system/config.hpp` | `Config` 配置加载 |
 | `system/id.hpp` | `new_uuid` |
 
@@ -63,6 +65,38 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
   （`diagnostics` → `text`/`system` → `core`),不允许反向。
 - 公共头不 include 第三方头；第三方只在 `*.cpp` 或 `detail/` 中出现。
 - 每个新能力必须有对应 `tests/test_core.cpp` 测试。
+
+## 错误模型
+
+`Error` 只有两个对外字段：
+
+| 字段 | 类型 | 规则 |
+|---|---|---|
+| `code` | `std::uint32_t` | 对外**统一**的错误码，由内部 `ErrorCode` 经 `error_code()` 转出；不暴露枚举、不暴露平台类型 |
+| `message` | `std::string` | UTF-8，格式为 `<函数名>: <上下文>: <平台文本> (code=<平台码>)` |
+
+**验收标准：看到 `code` 和 `message`，要能准确说出是哪个函数失败的。** 因此：
+
+- `ErrorCode` 枚举是**内部错误码**，只用来分类和生成对外 uint；公共 ABI 不依赖枚举值，
+  将来加值不会改变 `Error` 的类型。构造时只能传 `ErrorCode`，调用方无法手写裸数字。
+- `message` 必须以 `__func__` 开头（用 `std::string(__func__) + ": " + ...`），再写具体
+  出错对象（路径、键名、插件名）。只写"复制失败"这种没有出处的话是不合格的。
+- 平台调用给出了错误码时，平台自己的码和字符串**都进 `message`**：
+  `platform_error(ErrorCode::kIo, std::string(__func__) + ": cannot open ...", ec)`
+  会生成 `open: cannot open '...': 找不到指定的模块。 (code=126)`。POSIX 的 `dlerror()`
+  只有字符串没有码，写进 `message` 即可。
+- **不要用 `error_code::message()` 生成 UTF-8 文本**：MinGW 上它走 ANSI 代码页，
+  中文系统会返回 GBK 字节，日志/窗口/崩溃报告里就是乱码。统一走
+  `system_error_text()`（Windows 用 `FormatMessageW` 转 UTF-8）。
+- `system_error_text()` 只处理 `system_category()`；第三方自己的 category 假定文本
+  本来就是 UTF-8，直接返回。
+- `to_string(ErrorCode)` 返回稳定英文 token（`"io"` / `"not_found"`），供日志、
+  崩溃报告和工具使用，**不做本地化**；面向用户的中文文案由 UI/报告层决定。
+- 转发下层错误时 `message` 必须带上内层文本；`code` 若外层有更准确的分类就用外层的
+  （如"这个文件不是插件"用 `kFormat`），否则原样保留内层 `code`。
+- 同一失败在不同平台/后端必须给同一个 `code`，即使 `message` 的措辞不同。
+- `Result::value()` 在错误态是契约违反，调用前必须 `ok()` 判断。
+
 
 ## 插件系统（按需携带动态库）
 

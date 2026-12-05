@@ -565,7 +565,7 @@ foundation::Result<std::filesystem::path> analyze_to_html(
     target.replace_extension(".html");
   }
   if (!write_html_report(report.value(), target)) {
-    return foundation::Error{"cannot write report: " + target.string()};
+    return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot write report: " + target.string()};
   }
   return target;
 }

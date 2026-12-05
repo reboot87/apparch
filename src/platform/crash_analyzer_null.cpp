@@ -8,7 +8,7 @@ namespace apparch::platform {
 foundation::Result<CrashReport> analyze_minidump(
     const std::filesystem::path& dump_path) {
   (void)dump_path;
-  return foundation::Error{"minidump analysis is only implemented on Windows"};
+  return foundation::Error{foundation::ErrorCode::kUnsupported, std::string(__func__) + ": " + "minidump analysis is only implemented on Windows"};
 }
 
 }  // namespace apparch::platform
