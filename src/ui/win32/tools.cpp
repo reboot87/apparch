@@ -310,9 +310,11 @@ LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam,
       if (content) {
         set_editor_status(state, L"已读取");
       } else {
-        const std::wstring message =
+        // Named error_text, not message: the WndProc parameter is `message`
+        // and MSVC /W4 rejects the shadowing (C4457).
+        const std::wstring error_text =
             L"读取失败，按保存会覆盖为新内容: " + widen(content.error().message);
-        set_editor_status(state, message.c_str());
+        set_editor_status(state, error_text.c_str());
       }
       return 0;
     }
@@ -332,9 +334,9 @@ LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam,
         if (content) {
           set_editor_status(state, L"已重新读取");
         } else {
-          const std::wstring message =
+          const std::wstring error_text =
               L"读取失败: " + widen(content.error().message);
-          set_editor_status(state, message.c_str());
+          set_editor_status(state, error_text.c_str());
         }
         return 0;
       }
@@ -350,9 +352,9 @@ LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam,
           set_editor_status(state,
                             command == 201 ? L"已保存" : L"已原子保存");
         } else {
-          const std::wstring message =
+          const std::wstring error_text =
               L"保存失败: " + widen(saved.error().message);
-          set_editor_status(state, message.c_str());
+          set_editor_status(state, error_text.c_str());
         }
         return 0;
       }
