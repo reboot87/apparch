@@ -280,14 +280,16 @@ foundation::Result<std::filesystem::path> write_crash_dump(
     const unsigned long error = detail::state().last_write_error;
     // dbghelp leaves a Win32 code behind. Keep it so callers can tell a
     // permission failure from a full disk without parsing the message.
-    std::string context = "failed to write crash dump";
+    // Named detail_text, not context: the CONTEXT capture above is still in
+    // scope and MSVC /W4 rejects the shadowing (C4456).
+    std::string detail_text = "failed to write crash dump";
     if (error != 0) {
-      context += " (dbghelp error " + std::to_string(error) + ")";
+      detail_text += " (dbghelp error " + std::to_string(error) + ")";
     }
     const std::error_code native(static_cast<int>(error),
                                  std::system_category());
     return foundation::platform_error(foundation::ErrorCode::kIo,
-                                      std::string(__func__) + ": " + std::move(context), native);
+                                      std::string(__func__) + ": " + std::move(detail_text), native);
   }
   return path;
 }

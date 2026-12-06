@@ -910,13 +910,16 @@ APPARCH_TEST_CASE("shared library and plugin host") {
   const foundation::Result<void*> absent = host.create("absent");
   APPARCH_CHECK(!absent.ok());
 
-  // Handles must be released before the library is unloaded.
-  const foundation::Result<foundation::FeatureHandle> handle =
-      host.create_handle("counter");
-  APPARCH_CHECK(handle.ok());
-  const foundation::Result<foundation::FeatureHandle> absent_handle =
-      host.create_handle("absent");
-  APPARCH_CHECK(!absent_handle.ok());
+  // Handles must be released before the library is unloaded: destroy() runs
+  // code inside the plugin, so the scope block is load-bearing, not style.
+  {
+    const foundation::Result<foundation::FeatureHandle> handle =
+        host.create_handle("counter");
+    APPARCH_CHECK(handle.ok());
+    const foundation::Result<foundation::FeatureHandle> absent_handle =
+        host.create_handle("absent");
+    APPARCH_CHECK(!absent_handle.ok());
+  }
 
   host.unload_all();
   APPARCH_CHECK(host.empty());
