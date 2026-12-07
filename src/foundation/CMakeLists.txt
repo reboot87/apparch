@@ -18,6 +18,17 @@ else()
   set(APPARCH_JSON_SOURCE text/json.cpp)
 endif()
 
+set(APPARCH_COMPRESS_BACKEND "0" CACHE STRING
+    "Compression backend: 0=none (kNotConfigured), 1=zlib")
+set_property(CACHE APPARCH_COMPRESS_BACKEND PROPERTY STRINGS "0" "1")
+
+if(APPARCH_COMPRESS_BACKEND STREQUAL "1")
+  find_package(ZLIB REQUIRED)
+  set(APPARCH_COMPRESS_SOURCE text/compress_zlib.cpp)
+else()
+  set(APPARCH_COMPRESS_SOURCE text/compress.cpp)
+endif()
+
 # Sources are grouped by the category directories defined in FOUNDATION.md.
 add_library(apparch_foundation STATIC
   ${APPARCH_LOG_SOURCE}
@@ -25,6 +36,11 @@ add_library(apparch_foundation STATIC
   diagnostics/metrics.cpp
   text/format.cpp
   text/json_common.cpp
+  text/glob.cpp
+  text/checksum.cpp
+  text/unicode.cpp
+  text/regex.cpp
+  ${APPARCH_COMPRESS_SOURCE}
   ${APPARCH_JSON_SOURCE}
   text/string.cpp
   system/path.cpp
@@ -34,6 +50,8 @@ add_library(apparch_foundation STATIC
   system/id.cpp
   system/time.cpp
   system/file.cpp
+  system/file_watch.cpp
+  system/mmap.cpp
   system/error_text.cpp
   system/shared_library.cpp
   system/plugin.cpp
@@ -78,6 +96,10 @@ endif()
 if(APPARCH_JSON_BACKEND STREQUAL "1")
   find_package(nlohmann_json CONFIG REQUIRED)
   target_link_libraries(apparch_foundation PRIVATE nlohmann_json::nlohmann_json)
+endif()
+
+if(APPARCH_COMPRESS_BACKEND STREQUAL "1")
+  target_link_libraries(apparch_foundation PRIVATE ZLIB::ZLIB)
 endif()
 
 target_compile_definitions(apparch_foundation PRIVATE

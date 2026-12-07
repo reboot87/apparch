@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -336,17 +337,35 @@ Result<void> copy_path(const std::filesystem::path& from,
 
 Result<std::vector<DirEntry>> list_directory(
     const std::filesystem::path& directory) {
-  std::error_code ec;
-  const bool is_dir = std::filesystem::is_directory(directory, ec);
-  if (!is_dir || ec) {
-    // "Not a directory" is the caller's mistake and has no platform code; a
-    // failed probe (permission, I/O) does, and must keep it.
-    if (ec) {
+  // Probe existence first: std::filesystem::status() reports ENOENT through its
+  // error_code, which would otherwise be classified as an I/O failure.
+  std::error_code probe_ec;
+  if (!std::filesystem::exists(directory, probe_ec)) {
+    if (probe_ec) {
       return Result<std::vector<DirEntry>>(platform_error(
           ErrorCode::kIo,
-          std::string(__func__) + ": cannot inspect '" + directory.string() + "'",
-          ec));
+          std::string(__func__) + ": cannot inspect '" + directory.string() +
+              "'",
+          probe_ec));
     }
+    // Absent and "wrong type" are different answers for the caller: one may be
+    // created, the other never can.
+    return Result<std::vector<DirEntry>>(
+        Error{ErrorCode::kNotFound,
+              std::string(__func__) + ": '" + directory.string() +
+                  "' does not exist"});
+  }
+
+  std::error_code ec;
+  const std::filesystem::file_status status =
+      std::filesystem::status(directory, ec);
+  if (ec) {
+    return Result<std::vector<DirEntry>>(platform_error(
+        ErrorCode::kIo,
+        std::string(__func__) + ": cannot inspect '" + directory.string() + "'",
+        ec));
+  }
+  if (!std::filesystem::is_directory(status)) {
     return Result<std::vector<DirEntry>>(
         Error{ErrorCode::kInvalidArgument,
               std::string(__func__) + ": '" + directory.string() +
@@ -395,6 +414,53 @@ Result<std::vector<DirEntry>> list_directory(
                      right.path.filename().native();
             });
   return Result<std::vector<DirEntry>>(std::move(entries));
+}
+
+Result<WalkResult> walk_directory(const std::filesystem::path& root,
+                                  const WalkOptions& options) {
+  WalkResult result;
+  bool root_failed = false;
+  Error root_error;
+
+  std::function<void(const std::filesystem::path&, std::size_t, bool)> descend;
+  descend = [&](const std::filesystem::path& directory, std::size_t depth,
+                bool is_root) {
+    const Result<std::vector<DirEntry>> listed = list_directory(directory);
+    if (!listed) {
+      if (is_root) {
+        root_failed = true;
+        root_error = listed.error();
+      } else {
+        result.errors.push_back(listed.error().message);
+      }
+      return;
+    }
+    for (const DirEntry& entry : listed.value()) {
+      if (!entry.is_directory) {
+        result.entries.push_back(entry);
+        continue;
+      }
+      if (options.include_directories) {
+        result.entries.push_back(entry);
+      }
+      if (depth >= options.max_depth) {
+        continue;
+      }
+      if (!options.follow_symlinks) {
+        std::error_code probe;
+        if (std::filesystem::is_symlink(entry.path, probe)) {
+          continue;
+        }
+      }
+      descend(entry.path, depth + 1U, false);
+    }
+  };
+
+  descend(root, 0U, true);
+  if (root_failed) {
+    return Result<WalkResult>(std::move(root_error));
+  }
+  return result;
 }
 
 }  // namespace apparch::foundation

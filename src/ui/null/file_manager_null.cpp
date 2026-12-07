@@ -20,4 +20,18 @@ int run_file_manager(application::FileBrowser& browser,
   return 2;
 }
 
+int run_media_player(application::MediaPlayer& player,
+                     const MediaPlayerOptions& options) {
+  std::fprintf(stderr,
+               "%s: no GUI implementation on this platform yet.\n",
+               options.title.c_str());
+  if (!options.initial_path.empty()) {
+    const foundation::Result<void> opened = player.open(options.initial_path);
+    if (!opened.ok()) {
+      std::fprintf(stderr, "open failed: %s\n", opened.error().message.c_str());
+    }
+  }
+  return 2;
+}
+
 }  // namespace apparch::ui

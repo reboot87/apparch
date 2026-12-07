@@ -1,4 +1,22 @@
+// Winsock must be included before anything that pulls in windows.h.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include "application/file_browser.hpp"
+#include "application/media_player.hpp"
 #include "application/kv_note_repository.hpp"
 #include "application/workspace.hpp"
 #include "foundation/core/bit_flags.hpp"
@@ -9,7 +27,10 @@
 #include "foundation/diagnostics/metrics.hpp"
 #include "foundation/diagnostics/stopwatch.hpp"
 #include "foundation/system/file.hpp"
+#include "foundation/system/file_watch.hpp"
 #include "foundation/system/error_text.hpp"
+#include "foundation/system/env.hpp"
+#include "foundation/system/mmap.hpp"
 #include "foundation/text/format.hpp"
 #include "foundation/text/base64.hpp"
 #include "foundation/text/hex.hpp"
@@ -25,13 +46,20 @@
 #include "foundation/core/result.hpp"
 #include "foundation/core/scope.hpp"
 #include "foundation/text/string.hpp"
+#include "foundation/text/checksum.hpp"
+#include "foundation/text/compress.hpp"
+#include "foundation/text/glob.hpp"
+#include "foundation/text/regex.hpp"
+#include "foundation/text/unicode.hpp"
 #include "foundation/diagnostics/test.hpp"
 #include "foundation/system/thread.hpp"
 #include "foundation/system/time.hpp"
+#include "platform/http.hpp"
 #include "platform/store_factory.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -43,6 +71,9 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+using namespace apparch;
+using namespace apparch::platform;
 
 namespace {
 
@@ -58,9 +89,363 @@ std::uintmax_t path_size(const std::filesystem::path& path) {
   return result.ok() ? result.value() : 0U;
 }
 
-}  // namespace
+#if defined(_WIN32)
+using TestSocket = SOCKET;
+constexpr TestSocket kBadSocket = INVALID_SOCKET;
+void test_close_socket(TestSocket socket) { ::closesocket(socket); }
+#else
+using TestSocket = int;
+constexpr TestSocket kBadSocket = -1;
+void test_close_socket(TestSocket socket) { ::close(socket); }
+#endif
 
-using namespace apparch;
+// One-shot loopback HTTP server: accepts a single connection, ignores the
+// request and writes a canned response. Keeps the HTTP client test offline and
+// independent of any external service.
+class LoopbackServer {
+ public:
+  LoopbackServer() = default;
+  ~LoopbackServer() { stop(); }
+  LoopbackServer(const LoopbackServer&) = delete;
+  LoopbackServer& operator=(const LoopbackServer&) = delete;
+
+  bool start(std::string response) {
+#if defined(_WIN32)
+    WSADATA data{};
+    if (::WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+#endif
+    listener_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener_ == kBadSocket) return false;
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (::bind(listener_, reinterpret_cast<sockaddr*>(&address),
+               static_cast<int>(sizeof(address))) != 0) {
+      return false;
+    }
+    if (::listen(listener_, 1) != 0) return false;
+#if defined(_WIN32)
+    int length = static_cast<int>(sizeof(address));
+#else
+    socklen_t length = sizeof(address);
+#endif
+    if (::getsockname(listener_, reinterpret_cast<sockaddr*>(&address),
+                      &length) != 0) {
+      return false;
+    }
+    port_ = ::ntohs(address.sin_port);
+    response_ = std::move(response);
+    thread_ = std::thread([this]() {
+      const TestSocket client = ::accept(listener_, nullptr, nullptr);
+      if (client == kBadSocket) return;
+      char buffer[2048];
+      ::recv(client, buffer, static_cast<int>(sizeof(buffer)), 0);
+      ::send(client, response_.data(), static_cast<int>(response_.size()), 0);
+      test_close_socket(client);
+    });
+    return true;
+  }
+
+  int port() const noexcept { return port_; }
+
+  void stop() {
+    if (listener_ != kBadSocket) {
+      // Wakes a blocked accept() on both platforms.
+#if defined(_WIN32)
+      ::shutdown(listener_, SD_BOTH);
+#else
+      ::shutdown(listener_, SHUT_RDWR);
+#endif
+      test_close_socket(listener_);
+      listener_ = kBadSocket;
+    }
+    if (thread_.joinable()) thread_.join();
+  }
+
+ private:
+  TestSocket listener_ = kBadSocket;
+  int port_ = 0;
+  std::string response_;
+  std::thread thread_;
+};
+
+// Deterministic media source: three video frames and three 200 ms audio
+// frames. Using a fake clock keeps the player tests fast and offline.
+class FakeMediaSource : public platform::MediaSource {
+ public:
+  FakeMediaSource() {
+    info_.duration_ms = 600;
+    info_.width = 16;
+    info_.height = 16;
+    info_.sample_rate = 1000;
+    info_.channels = 2;
+    info_.has_video = true;
+    info_.has_audio = true;
+  }
+
+  const MediaInfo& info() const noexcept override { return info_; }
+
+  foundation::Result<MediaSample> read_next() override {
+    if (index_ >= 6) {
+      MediaSample done;
+      done.kind = SampleKind::kEndOfStream;
+      return done;
+    }
+    MediaSample sample;
+    if (index_ % 2 == 0) {
+      sample.kind = SampleKind::kVideo;
+      sample.video.timestamp_ms = (index_ / 2) * 200;
+      sample.video.width = info_.width;
+      sample.video.height = info_.height;
+      sample.video.pixels.assign(
+          static_cast<std::size_t>(info_.width * info_.height * 4), 0x40);
+    } else {
+      sample.kind = SampleKind::kAudio;
+      sample.audio.timestamp_ms = (index_ / 2) * 200;
+      sample.audio.sample_rate = info_.sample_rate;
+      sample.audio.channels = info_.channels;
+      sample.audio.samples.assign(
+          static_cast<std::size_t>(200 * info_.sample_rate / 1000 *
+                                   info_.channels * 2),
+          0);
+    }
+    ++index_;
+    return sample;
+  }
+
+  foundation::Result<void> seek(std::int64_t position_ms) override {
+    if (position_ms < 0) {
+      position_ms = 0;
+    }
+    index_ = static_cast<std::size_t>(std::min<std::int64_t>(
+        6, (position_ms / 200) * 2));
+    return foundation::Result<void>();
+  }
+
+ private:
+  MediaInfo info_;
+  std::size_t index_ = 0;
+};
+
+// Simulates the asynchronous Source Reader returning "no sample yet" before
+// the first real frame.
+class TimeoutMediaSource final : public FakeMediaSource {
+ public:
+  foundation::Result<MediaSample> read_next() override {
+    if (timeouts_ > 0) {
+      --timeouts_;
+      MediaSample sample;
+      sample.kind = SampleKind::kTimeout;
+      return sample;
+    }
+    return FakeMediaSource::read_next();
+  }
+
+ private:
+  int timeouts_ = 5;
+};
+
+// Simulates a decoder blocked in ReadSample (seen on sparse MP4 files).
+class BlockingReadSource final : public FakeMediaSource {
+ public:
+  foundation::Result<MediaSample> read_next() override {
+    in_read_.store(true);
+    if (block_once_.exchange(false)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    }
+    in_read_.store(false);
+    return FakeMediaSource::read_next();
+  }
+
+  bool wait_until_reading() {
+    for (int attempt = 0; attempt < 200; ++attempt) {
+      if (in_read_.load()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  }
+
+ private:
+  std::atomic<bool> block_once_{true};
+  std::atomic<bool> in_read_{false};
+};
+
+// Regression source: a video frame whose deadline is beyond the audio data
+// available so far. Waiting for that deadline before reading more audio would
+// deadlock the clock, because the fake (and WASAPI) clock only advances when
+// another audio frame is written.
+class FakeLateVideoSource final : public platform::MediaSource {
+ public:
+  FakeLateVideoSource() {
+    info_.duration_ms = 500;
+    info_.sample_rate = 1000;
+    info_.channels = 2;
+    info_.has_video = true;
+    info_.has_audio = true;
+  }
+
+  const MediaInfo& info() const noexcept override { return info_; }
+
+  foundation::Result<MediaSample> read_next() override {
+    if (index_ == 0) {
+      ++index_;
+      MediaSample sample;
+      sample.kind = SampleKind::kVideo;
+      sample.video.timestamp_ms = 300;
+      sample.video.width = 4;
+      sample.video.height = 4;
+      sample.video.pixels.assign(4U * 4U * 4U, 0);
+      return sample;
+    }
+    if (index_ <= 5) {
+      const std::int64_t position = static_cast<std::int64_t>(index_ - 1) * 100;
+      ++index_;
+      MediaSample sample;
+      sample.kind = SampleKind::kAudio;
+      sample.audio.timestamp_ms = position;
+      sample.audio.sample_rate = info_.sample_rate;
+      sample.audio.channels = info_.channels;
+      sample.audio.samples.assign(
+          static_cast<std::size_t>(100 * info_.sample_rate / 1000 *
+                                   info_.channels * 2),
+          0);
+      return sample;
+    }
+    MediaSample done;
+    done.kind = SampleKind::kEndOfStream;
+    return done;
+  }
+
+  foundation::Result<void> seek(std::int64_t position_ms) override {
+    index_ = position_ms <= 0 ? 0 : 6;
+    return foundation::Result<void>();
+  }
+
+ private:
+  MediaInfo info_;
+  std::size_t index_ = 0;
+};
+
+// Burst source: all video frames are decoded before any audio is written. A
+// large audio block then jumps the clock past several queued frames, so the
+// player must skip stale frames instead of replaying them after the sound.
+class FakeBurstVideoSource final : public platform::MediaSource {
+ public:
+  FakeBurstVideoSource() {
+    info_.duration_ms = 200;
+    info_.width = 4;
+    info_.height = 4;
+    info_.sample_rate = 1000;
+    info_.channels = 2;
+    info_.has_video = true;
+    info_.has_audio = true;
+  }
+
+  const MediaInfo& info() const noexcept override { return info_; }
+
+  foundation::Result<MediaSample> read_next() override {
+    if (index_ < 4) {
+      MediaSample sample;
+      sample.kind = SampleKind::kVideo;
+      sample.video.timestamp_ms = static_cast<std::int64_t>(index_) * 50;
+      sample.video.width = info_.width;
+      sample.video.height = info_.height;
+      sample.video.pixels.assign(4U * 4U * 4U, 0);
+      ++index_;
+      return sample;
+    }
+    if (index_ == 4) {
+      MediaSample sample;
+      sample.kind = SampleKind::kAudio;
+      sample.audio.timestamp_ms = 0;
+      sample.audio.sample_rate = info_.sample_rate;
+      sample.audio.channels = info_.channels;
+      sample.audio.samples.assign(
+          static_cast<std::size_t>(200 * info_.sample_rate / 1000 *
+                                   info_.channels * 2),
+          0);
+      ++index_;
+      return sample;
+    }
+    MediaSample done;
+    done.kind = SampleKind::kEndOfStream;
+    return done;
+  }
+
+  foundation::Result<void> seek(std::int64_t position_ms) override {
+    index_ = position_ms <= 0 ? 0 : 5;
+    return foundation::Result<void>();
+  }
+
+ private:
+  MediaInfo info_;
+  std::size_t index_ = 0;
+};
+
+class FakeAudioOutput : public platform::AudioOutput {
+ public:
+  foundation::Result<void> open(int sample_rate, int channels) override {
+    ++open_count_;
+    sample_rate_ = sample_rate;
+    channels_ = channels;
+    written_frames_ = 0;
+    return foundation::Result<void>();
+  }
+
+  foundation::Result<void> write(const AudioFrame& frame) override {
+    if (frame.samples.empty() || channels_ == 0) {
+      return foundation::Result<void>();
+    }
+    written_frames_ += frame.samples.size() / (static_cast<std::size_t>(channels_) * 2U);
+    return foundation::Result<void>();
+  }
+
+  std::int64_t position_ms() const override {
+    if (sample_rate_ == 0) return 0;
+    return static_cast<std::int64_t>(written_frames_ * 1000ULL /
+                                     static_cast<std::uint64_t>(sample_rate_));
+  }
+
+  std::int64_t latency_ms() const override { return 0; }
+
+  void reset() override { written_frames_ = 0; }
+  void pause() override {}
+  void resume() override {}
+  void set_volume(double value) override { volume_ = value; }
+
+  double volume() const noexcept { return volume_; }
+  int open_count() const noexcept { return open_count_; }
+
+ private:
+  int sample_rate_ = 0;
+  int channels_ = 0;
+  int open_count_ = 0;
+  std::uint64_t written_frames_ = 0;
+  double volume_ = 1.0;
+};
+
+// Fake audio that takes real time to write, so seek/pause state checks cannot
+// race with a playback that finishes in microseconds.
+class SlowAudioOutput final : public FakeAudioOutput {
+ public:
+  foundation::Result<void> write(const AudioFrame& frame) override {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    return FakeAudioOutput::write(frame);
+  }
+};
+
+bool wait_for_state(application::MediaPlayer& player,
+                    application::PlaybackState target) {
+  for (int attempt = 0; attempt < 400; ++attempt) {
+    if (player.state() == target) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return false;
+}
+
+}  // namespace
 
 // File-scope enum so APPARCH_BIT_FLAGS' free operators are found by ADL.
 enum class TestPerm : unsigned { kRead = 1U, kWrite = 2U, kExec = 4U };
@@ -109,7 +494,8 @@ APPARCH_TEST_CASE("config load reports missing file") {
   const auto config = foundation::Config::load(path);
   APPARCH_CHECK(!config.ok());
   // Branch on the code, not the text: the message may be reworded at any time.
-  APPARCH_CHECK(config.error().is(foundation::ErrorCode::kIo));
+  // An absent file is kNotFound, not kIo: the caller can create it.
+  APPARCH_CHECK(config.error().is(foundation::ErrorCode::kNotFound));
   // ...but it must still name the file, otherwise the code is all we know.
   APPARCH_CHECK(config.error().message.find(path.string()) !=
                 std::string::npos);
@@ -171,10 +557,18 @@ APPARCH_TEST_CASE("platform errors keep their own code and text") {
 
   const auto listed = foundation::list_directory(impossible);
   APPARCH_CHECK(!listed.ok());
-  APPARCH_CHECK(listed.error().is(foundation::ErrorCode::kIo));
   APPARCH_CHECK(listed.error().message.find("list_directory") !=
                 std::string::npos);
-  APPARCH_CHECK(listed.error().message.find(text) != std::string::npos);
+  // Platform split: Windows reports ERROR_PATH_NOT_FOUND for "file/child" and
+  // the standard library clears the code, so the honest answer is kNotFound.
+  // POSIX keeps ENOTDIR, which must survive as kIo with its platform text.
+  if (listed.error().is(foundation::ErrorCode::kNotFound)) {
+    APPARCH_CHECK(listed.error().message.find("does not exist") !=
+                  std::string::npos);
+  } else {
+    APPARCH_CHECK(listed.error().is(foundation::ErrorCode::kIo));
+    APPARCH_CHECK(listed.error().message.find(text) != std::string::npos);
+  }
 
   std::filesystem::remove_all(scratch);
 }
@@ -1175,6 +1569,661 @@ APPARCH_TEST_CASE("file browser move, empty directory and filter") {
   APPARCH_CHECK(path_exists(scratch / "src"));
 
   std::filesystem::remove_all(scratch);
+}
+
+APPARCH_TEST_CASE("glob matching") {
+  using foundation::glob_is_literal;
+  using foundation::glob_match;
+
+  APPARCH_CHECK(glob_match("*.txt", "a.txt"));
+  APPARCH_CHECK(!glob_match("*.txt", "a.md"));
+  APPARCH_CHECK(glob_match("a?c", "abc"));
+  APPARCH_CHECK(!glob_match("a?c", "a/c"));
+  // A single star never crosses a separator; a double star does.
+  APPARCH_CHECK(!glob_match("*", "a/b"));
+  APPARCH_CHECK(glob_match("**", "a/b"));
+  APPARCH_CHECK(glob_match("[a-c]x", "bx"));
+  APPARCH_CHECK(!glob_match("[a-c]x", "dx"));
+  APPARCH_CHECK(glob_match("[!a-c]x", "dx"));
+  APPARCH_CHECK(glob_match("[^a-c]x", "dx"));
+  APPARCH_CHECK(glob_match("src/**/test.cpp", "src/test.cpp"));
+  APPARCH_CHECK(glob_match("src/**/test.cpp", "src/a/b/test.cpp"));
+  APPARCH_CHECK(!glob_match("src/**/test.cpp", "src/a/b/test.hpp"));
+  APPARCH_CHECK(glob_match("a/**", "a/b/c"));
+  // An unterminated class is a literal '['.
+  APPARCH_CHECK(glob_match("[abc", "[abc"));
+  APPARCH_CHECK(glob_is_literal("plain.txt"));
+  APPARCH_CHECK(!glob_is_literal("a*"));
+  APPARCH_CHECK(!glob_is_literal("a?"));
+  APPARCH_CHECK(!glob_is_literal("a[bc]"));
+}
+
+APPARCH_TEST_CASE("checksums and hashes") {
+  // Standard check value for CRC-32/IEEE.
+  APPARCH_CHECK_EQ(foundation::crc32("123456789"), 0xCBF43926U);
+  // Chunked hashing must equal hashing the whole buffer at once.
+  APPARCH_CHECK_EQ(foundation::crc32("456789", foundation::crc32("123")),
+                   foundation::crc32("123456789"));
+
+  APPARCH_CHECK_EQ(foundation::fnv1a64(""), 14695981039346656037ULL);
+  APPARCH_CHECK_EQ(foundation::fnv1a64("a"), 0xaf63dc4c8601ec8cULL);
+
+  APPARCH_CHECK_EQ(
+      foundation::sha256_hex(""),
+      std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78"
+                  "52b855"));
+  APPARCH_CHECK_EQ(
+      foundation::sha256_hex("abc"),
+      std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f2"
+                  "0015ad"));
+  APPARCH_CHECK_EQ(
+      foundation::sha256_hex(
+          "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+      std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419"
+                  "db06c1"));
+}
+
+APPARCH_TEST_CASE("unicode conversion") {
+  const auto chinese = foundation::utf8_to_utf16("\xE4\xB8\xAD\xE6\x96\x87");
+  APPARCH_CHECK(chinese.ok());
+  APPARCH_CHECK_EQ(chinese.value().size(), std::size_t(2));
+  APPARCH_CHECK_EQ(static_cast<std::uint32_t>(chinese.value()[0]), 0x4E2DU);
+
+  // U+1F600 becomes a surrogate pair in UTF-16 and must round-trip.
+  const auto emoji = foundation::utf8_to_utf16("\xF0\x9F\x98\x80");
+  APPARCH_CHECK(emoji.ok());
+  APPARCH_CHECK_EQ(emoji.value().size(), std::size_t(2));
+  APPARCH_CHECK_EQ(static_cast<std::uint32_t>(emoji.value()[0]), 0xD83DU);
+  APPARCH_CHECK_EQ(static_cast<std::uint32_t>(emoji.value()[1]), 0xDE00U);
+  const auto back = foundation::utf16_to_utf8(emoji.value());
+  APPARCH_CHECK(back.ok());
+  const std::string back_text = back.value();
+  APPARCH_CHECK_EQ(back_text, std::string("\xF0\x9F\x98\x80"));
+
+  const auto code_points =
+      foundation::utf8_to_utf32("a\xE4\xB8\xAD\xF0\x9F\x98\x80");
+  APPARCH_CHECK(code_points.ok());
+  APPARCH_CHECK_EQ(code_points.value().size(), std::size_t(3));
+  APPARCH_CHECK_EQ(static_cast<std::uint32_t>(code_points.value()[1]), 0x4E2DU);
+  const auto utf8_again = foundation::utf32_to_utf8(code_points.value());
+  APPARCH_CHECK(utf8_again.ok());
+  const std::string utf8_again_text = utf8_again.value();
+  APPARCH_CHECK_EQ(utf8_again_text,
+                   std::string("a\xE4\xB8\xAD\xF0\x9F\x98\x80"));
+
+  // Invalid input fails instead of silently becoming U+FFFD.
+  APPARCH_CHECK(!foundation::utf8_to_utf16("\xFF").ok());
+  APPARCH_CHECK(!foundation::utf8_to_utf16("\xC0\x80").ok());      // overlong
+  APPARCH_CHECK(!foundation::utf8_to_utf16("\xED\xA0\x80").ok());  // surrogate
+  APPARCH_CHECK(!foundation::utf8_to_utf16("\xE4\xB8").ok());      // truncated
+  const auto lone = foundation::utf16_to_utf8(std::u16string(1, u'\xD800'));
+  APPARCH_CHECK(!lone.ok());
+  APPARCH_CHECK(lone.error().is(foundation::ErrorCode::kFormat));
+}
+
+APPARCH_TEST_CASE("config typed access and save") {
+  const auto root =
+      std::filesystem::temp_directory_path() / "apparch-config-tests";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  auto cleanup = foundation::make_scope_guard(
+      [&root]() { std::filesystem::remove_all(root); });
+
+  const auto path = root / "apparch.ini";
+  {
+    std::ofstream out(path);
+    out << "# comment\n";
+    out << "storage.backend = file\n";
+    out << "retries=3\n";
+    out << "ratio=1.5\n";
+    out << "verbose=yes\n";
+    out << "broken=abc\n";
+    out << "no equals sign\n";
+  }
+
+  const auto config = foundation::Config::load(path);
+  APPARCH_CHECK(config.ok());
+  APPARCH_CHECK_EQ(config.value().size(), std::size_t(5));
+  APPARCH_CHECK_EQ(config.value().get("storage.backend"), std::string("file"));
+  APPARCH_CHECK_EQ(config.value().get("missing", "fallback"),
+                   std::string("fallback"));
+  APPARCH_CHECK(!config.value().find("missing").has_value());
+  const auto retries = config.value().get_int("retries");
+  APPARCH_CHECK(retries.ok());
+  const std::int64_t retries_value = retries.value();
+  APPARCH_CHECK_EQ(retries_value, std::int64_t(3));
+  const auto ratio = config.value().get_double("ratio");
+  APPARCH_CHECK(ratio.ok());
+  const double ratio_value = ratio.value();
+  APPARCH_CHECK_EQ(ratio_value, 1.5);
+  APPARCH_CHECK(config.value().get_bool("verbose").value());
+  APPARCH_CHECK(!config.value().get_bool("storage.backend").ok());
+  APPARCH_CHECK(config.value().get_int("broken").error().is(
+      foundation::ErrorCode::kFormat));
+  APPARCH_CHECK(config.value().get_int("missing").error().is(
+      foundation::ErrorCode::kNotFound));
+
+  // save() round-trips and writes keys in sorted order.
+  foundation::Config edited = config.value();
+  edited.set("retries", "5");
+  edited.erase("broken");
+  const auto saved = edited.save(path);
+  APPARCH_CHECK(saved.ok());
+  const auto reloaded = foundation::Config::load(path);
+  APPARCH_CHECK(reloaded.ok());
+  const auto reloaded_retries = reloaded.value().get_int("retries");
+  APPARCH_CHECK(reloaded_retries.ok());
+  const std::int64_t reloaded_retries_value = reloaded_retries.value();
+  APPARCH_CHECK_EQ(reloaded_retries_value, std::int64_t(5));
+  APPARCH_CHECK(!reloaded.value().find("broken").has_value());
+  const std::vector<std::string> reloaded_keys = reloaded.value().keys();
+  APPARCH_CHECK_EQ(reloaded_keys.front(), std::string("ratio"));
+}
+
+APPARCH_TEST_CASE("walk directory") {
+  const auto root =
+      std::filesystem::temp_directory_path() / "apparch-walk-tests";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root / "a" / "b");
+  std::ofstream(root / "top.txt") << "x";
+  std::ofstream(root / "a" / "one.txt") << "x";
+  std::ofstream(root / "a" / "b" / "two.txt") << "x";
+  auto cleanup = foundation::make_scope_guard(
+      [&root]() { std::filesystem::remove_all(root); });
+
+  const auto all = foundation::walk_directory(root);
+  APPARCH_CHECK(all.ok());
+  APPARCH_CHECK(all.value().errors.empty());
+  // 3 files plus the directories a and a/b.
+  APPARCH_CHECK_EQ(all.value().entries.size(), std::size_t(5));
+
+  foundation::WalkOptions files_only;
+  files_only.include_directories = false;
+  const auto files = foundation::walk_directory(root, files_only);
+  APPARCH_CHECK(files.ok());
+  APPARCH_CHECK_EQ(files.value().entries.size(), std::size_t(3));
+
+  foundation::WalkOptions shallow;
+  shallow.max_depth = 0;
+  const auto shallow_result = foundation::walk_directory(root, shallow);
+  APPARCH_CHECK(shallow_result.ok());
+  // Only the direct children: top.txt and the directory a.
+  APPARCH_CHECK_EQ(shallow_result.value().entries.size(), std::size_t(2));
+
+  const auto missing = foundation::walk_directory(root / "absent");
+  APPARCH_CHECK(!missing.ok());
+  APPARCH_CHECK(missing.error().is(foundation::ErrorCode::kNotFound));
+}
+
+APPARCH_TEST_CASE("memory mapped file") {
+  const auto root =
+      std::filesystem::temp_directory_path() / "apparch-mmap-tests";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  auto cleanup = foundation::make_scope_guard(
+      [&root]() { std::filesystem::remove_all(root); });
+
+  const auto path = root / "data.txt";
+  APPARCH_CHECK(foundation::write_file(path, "hello mmap").ok());
+
+  auto mapped = foundation::MappedFile::open(path);
+  APPARCH_CHECK(mapped.ok());
+  APPARCH_CHECK_EQ(mapped.value().size(), std::size_t(10));
+  const std::string_view view = mapped.value().view();
+  APPARCH_CHECK_EQ(std::string(view), std::string("hello mmap"));
+
+  // Moving keeps the mapping valid and empties the source.
+  foundation::MappedFile moved = std::move(mapped).take();
+  APPARCH_CHECK_EQ(moved.size(), std::size_t(10));
+  APPARCH_CHECK_EQ(std::string(moved.view()), std::string("hello mmap"));
+  moved.reset();
+  APPARCH_CHECK_EQ(moved.size(), std::size_t(0));
+
+  // An empty file is a valid mapping with nothing in it.
+  const auto empty_path = root / "empty.bin";
+  APPARCH_CHECK(foundation::write_file(empty_path, "").ok());
+  const auto empty = foundation::MappedFile::open(empty_path);
+  APPARCH_CHECK(empty.ok());
+  APPARCH_CHECK_EQ(empty.value().size(), std::size_t(0));
+  APPARCH_CHECK(empty.value().data() == nullptr);
+
+  const auto missing = foundation::MappedFile::open(root / "absent.bin");
+  APPARCH_CHECK(!missing.ok());
+  APPARCH_CHECK(missing.error().is(foundation::ErrorCode::kNotFound));
+
+  // A directory cannot be mapped on either platform.
+  const auto directory = foundation::MappedFile::open(root);
+  APPARCH_CHECK(!directory.ok());
+}
+
+APPARCH_TEST_CASE("run process") {
+#if defined(_WIN32)
+  const std::string comspec = foundation::get_env("COMSPEC");
+  const std::filesystem::path shell =
+      comspec.empty() ? std::filesystem::path("cmd.exe")
+                      : std::filesystem::path(comspec);
+  const std::vector<std::string> echo_args = {"/c", "echo hello"};
+  const std::vector<std::string> exit_args = {"/c", "exit 3"};
+#else
+  const std::filesystem::path shell = "/bin/sh";
+  const std::vector<std::string> echo_args = {"-c", "echo hello"};
+  const std::vector<std::string> exit_args = {"-c", "exit 3"};
+#endif
+
+  const auto echoed = foundation::run_process(shell, echo_args);
+  APPARCH_CHECK(echoed.ok());
+  APPARCH_CHECK_EQ(echoed.value().exit_code, 0);
+  APPARCH_CHECK(echoed.value().stdout_text.find("hello") != std::string::npos);
+
+  const auto failed = foundation::run_process(shell, exit_args);
+  APPARCH_CHECK(failed.ok());
+  APPARCH_CHECK_EQ(failed.value().exit_code, 3);
+
+  foundation::ProcessOptions capped;
+  capped.max_output_bytes = 4U;
+  const auto truncated = foundation::run_process(shell, echo_args, capped);
+  APPARCH_CHECK(truncated.ok());
+  APPARCH_CHECK(truncated.value().truncated);
+  APPARCH_CHECK(truncated.value().stdout_text.size() <= 4U);
+
+  const auto missing = foundation::run_process(
+      std::filesystem::path("definitely-not-a-real-program-xyz"), {});
+#if defined(_WIN32)
+  APPARCH_CHECK(!missing.ok());
+  APPARCH_CHECK(missing.error().is(foundation::ErrorCode::kNotFound));
+#else
+  // POSIX cannot see the child's exec() failure, so 127 is the contract.
+  APPARCH_CHECK(missing.ok());
+  APPARCH_CHECK_EQ(missing.value().exit_code, 127);
+#endif
+}
+
+APPARCH_TEST_CASE("compression roundtrip") {
+  const std::string input =
+      "apparch compression roundtrip " + std::string(1000, 'x');
+
+  if (!foundation::compression_available()) {
+    // A build without a backend must say so instead of storing the data as-is.
+    const auto packed = foundation::compress(input);
+    APPARCH_CHECK(!packed.ok());
+    APPARCH_CHECK(packed.error().is(foundation::ErrorCode::kNotConfigured));
+    return;
+  }
+
+  for (const foundation::CompressionFormat format :
+       {foundation::CompressionFormat::kZlib,
+        foundation::CompressionFormat::kGzip,
+        foundation::CompressionFormat::kDeflate}) {
+    const auto packed = foundation::compress(input, format);
+    APPARCH_CHECK(packed.ok());
+    const std::string packed_text = packed.value();
+    APPARCH_CHECK(packed_text.size() < input.size());
+
+    const auto unpacked = foundation::decompress(packed_text, format);
+    APPARCH_CHECK(unpacked.ok());
+    const std::string unpacked_text = unpacked.value();
+    APPARCH_CHECK_EQ(unpacked_text, input);
+  }
+
+  const auto packed = foundation::compress(input);
+  APPARCH_CHECK(packed.ok());
+  std::string corrupt = packed.value();
+  corrupt[corrupt.size() / 2U] ^= 0xFF;
+  APPARCH_CHECK(!foundation::decompress(corrupt).ok());
+
+  const std::string truncated = packed.value().substr(0U, packed.value().size() / 2U);
+  APPARCH_CHECK(!foundation::decompress(truncated).ok());
+
+  // The output cap must stop a decompression bomb, not just be advisory.
+  APPARCH_CHECK(!foundation::decompress(packed.value(),
+                                        foundation::CompressionFormat::kZlib, 16U)
+                     .ok());
+}
+
+APPARCH_TEST_CASE("file watcher") {
+  const auto root =
+      std::filesystem::temp_directory_path() / "apparch-watch-tests";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  auto cleanup = foundation::make_scope_guard(
+      [&root]() { std::filesystem::remove_all(root); });
+
+  auto watcher = foundation::FileWatcher::create(root);
+  if (!watcher.ok()) {
+    // macOS has no backend; that must be kUnsupported, not a vague failure.
+    APPARCH_CHECK(watcher.error().is(foundation::ErrorCode::kUnsupported));
+    return;
+  }
+  APPARCH_CHECK(watcher.value().valid());
+
+  APPARCH_CHECK(foundation::write_file(root / "new.txt", "x").ok());
+
+  bool saw_added = false;
+  for (int attempt = 0; attempt < 200 && !saw_added; ++attempt) {
+    const auto events = watcher.value().poll();
+    APPARCH_CHECK(events.ok());
+    for (const foundation::FileEvent& event : events.value()) {
+      if (event.path.filename() == "new.txt") {
+        saw_added = true;
+      }
+    }
+    if (!saw_added) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  APPARCH_CHECK(saw_added);
+
+  APPARCH_CHECK(foundation::remove_path(root / "new.txt").ok());
+  bool saw_removed = false;
+  for (int attempt = 0; attempt < 200 && !saw_removed; ++attempt) {
+    const auto events = watcher.value().poll();
+    APPARCH_CHECK(events.ok());
+    for (const foundation::FileEvent& event : events.value()) {
+      if (event.path.filename() == "new.txt" &&
+          event.change == foundation::FileChange::kRemoved) {
+        saw_removed = true;
+      }
+    }
+    if (!saw_removed) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  APPARCH_CHECK(saw_removed);
+}
+
+APPARCH_TEST_CASE("regex") {
+  const auto number = foundation::Regex::compile("\\d{3}-\\d{4}");
+  APPARCH_CHECK(number.ok());
+  APPARCH_CHECK(number.value().matches("555-1234"));
+  APPARCH_CHECK(!number.value().matches("555-12345"));
+  APPARCH_CHECK(number.value().search("call 555-1234 now"));
+
+  const auto groups = foundation::Regex::compile("(\\w+)@(\\w+)\\.com");
+  APPARCH_CHECK(groups.ok());
+  const auto user = groups.value().capture("mail: alice@example.com", 1);
+  APPARCH_CHECK(user.has_value());
+  const std::string user_text = user.value_or("");
+  APPARCH_CHECK_EQ(user_text, std::string("alice"));
+
+  const auto missing_group = groups.value().capture("no match here", 1);
+  APPARCH_CHECK(!missing_group.has_value());
+
+  const std::string replaced =
+      groups.value().replace_all("a@x.com b@y.com", "$1");
+  APPARCH_CHECK_EQ(replaced, std::string("a b"));
+
+  const auto insensitive = foundation::Regex::compile("hello", true);
+  APPARCH_CHECK(insensitive.ok());
+  APPARCH_CHECK(insensitive.value().matches("HeLLo"));
+
+  // An invalid pattern is a compile failure, not an empty regex.
+  const auto broken = foundation::Regex::compile("(");
+  APPARCH_CHECK(!broken.ok());
+  APPARCH_CHECK(broken.error().is(foundation::ErrorCode::kFormat));
+}
+
+APPARCH_TEST_CASE("http client") {
+  // URL parsing needs no network.
+  const auto parsed = platform::parse_http_url("http://example.com:8080/a?b=1");
+  APPARCH_CHECK(parsed.ok());
+  const std::string parsed_host = parsed.value().host;
+  const std::string parsed_port = parsed.value().port;
+  const std::string parsed_target = parsed.value().target;
+  APPARCH_CHECK_EQ(parsed_host, std::string("example.com"));
+  APPARCH_CHECK_EQ(parsed_port, std::string("8080"));
+  APPARCH_CHECK_EQ(parsed_target, std::string("/a?b=1"));
+
+  const auto default_port = platform::parse_http_url("http://example.com/");
+  APPARCH_CHECK(default_port.ok());
+  const std::string default_port_text = default_port.value().port;
+  APPARCH_CHECK_EQ(default_port_text, std::string("80"));
+
+  APPARCH_CHECK(!platform::parse_http_url("example.com").ok());
+  APPARCH_CHECK(!platform::parse_http_url("http://[::1]/").ok());
+
+  LoopbackServer server;
+  const bool started = server.start(
+      "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+  APPARCH_CHECK(started);
+  if (started) {
+    platform::HttpRequest request;
+    request.url =
+        "http://127.0.0.1:" + std::to_string(server.port()) + "/test";
+    const auto response = platform::http_request(request);
+    APPARCH_CHECK(response.ok());
+    APPARCH_CHECK_EQ(response.value().status, 200);
+    const std::string body = response.value().body;
+    APPARCH_CHECK_EQ(body, std::string("hello"));
+    server.stop();
+  }
+
+  // https must fail loudly instead of silently falling back to plaintext.
+  platform::HttpRequest secure;
+  secure.url = "https://example.com/";
+  const auto unsupported = platform::http_request(secure);
+  APPARCH_CHECK(!unsupported.ok());
+  APPARCH_CHECK(unsupported.error().is(foundation::ErrorCode::kUnsupported));
+}
+
+APPARCH_TEST_CASE("media player playback") {
+  auto frames = std::make_shared<std::vector<std::int64_t>>();
+  auto states = std::make_shared<std::vector<application::PlaybackState>>();
+  std::mutex log_mutex;
+
+  application::MediaPlayer player(std::make_unique<FakeMediaSource>(),
+                                  std::make_unique<FakeAudioOutput>());
+  player.set_video_frame_handler([&](const platform::VideoFrame& frame) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    frames->push_back(frame.timestamp_ms);
+  });
+  player.set_state_handler([&](application::PlaybackState value) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    states->push_back(value);
+  });
+
+  APPARCH_CHECK_EQ(player.duration_ms(), std::int64_t(600));
+  const foundation::Result<void> started = player.play();
+  APPARCH_CHECK(started.ok());
+  APPARCH_CHECK(wait_for_state(player, application::PlaybackState::kEnded));
+  APPARCH_CHECK_EQ(player.position_ms(), std::int64_t(600));
+
+  std::vector<std::int64_t> seen;
+  {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    seen = *frames;
+    APPARCH_CHECK(!states->empty());
+    APPARCH_CHECK(states->front() == application::PlaybackState::kPlaying);
+    APPARCH_CHECK(states->back() == application::PlaybackState::kEnded);
+  }
+  APPARCH_CHECK_EQ(seen.size(), std::size_t(3));
+  if (seen.size() == 3) {
+    APPARCH_CHECK_EQ(seen[0], std::int64_t(0));
+    APPARCH_CHECK_EQ(seen[1], std::int64_t(200));
+    APPARCH_CHECK_EQ(seen[2], std::int64_t(400));
+  }
+  APPARCH_CHECK_EQ(player.dropped_frames(), std::uint64_t(0));
+}
+
+APPARCH_TEST_CASE("media player tolerates async decode timeouts") {
+  auto frames = std::make_shared<std::vector<std::int64_t>>();
+  std::mutex log_mutex;
+  application::MediaPlayer player(std::make_unique<TimeoutMediaSource>(),
+                                  std::make_unique<FakeAudioOutput>());
+  player.set_video_frame_handler([&](const platform::VideoFrame& frame) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    frames->push_back(frame.timestamp_ms);
+  });
+
+  APPARCH_CHECK(player.play().ok());
+  APPARCH_CHECK(wait_for_state(player, application::PlaybackState::kEnded));
+  std::lock_guard<std::mutex> lock(log_mutex);
+  APPARCH_CHECK_EQ(frames->size(), std::size_t(3));
+  APPARCH_CHECK_EQ(player.dropped_frames(), std::uint64_t(0));
+}
+
+APPARCH_TEST_CASE("media player keeps audio flowing while video is late") {
+  auto frames = std::make_shared<std::vector<std::int64_t>>();
+  std::mutex log_mutex;
+  application::MediaPlayer player(std::make_unique<FakeLateVideoSource>(),
+                                  std::make_unique<FakeAudioOutput>());
+  player.set_video_frame_handler([&](const platform::VideoFrame& frame) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    frames->push_back(frame.timestamp_ms);
+  });
+
+  const foundation::Result<void> started = player.play();
+  APPARCH_CHECK(started.ok());
+  APPARCH_CHECK(wait_for_state(player, application::PlaybackState::kEnded));
+  APPARCH_CHECK_EQ(frames->size(), std::size_t(1));
+  APPARCH_CHECK_EQ(player.position_ms(), std::int64_t(500));
+}
+
+APPARCH_TEST_CASE("media player drops stale video frames") {
+  auto observe = [](bool enabled) {
+    auto frames = std::make_shared<std::vector<std::int64_t>>();
+    std::mutex log_mutex;
+    application::MediaPlayer player(std::make_unique<FakeBurstVideoSource>(),
+                                    std::make_unique<FakeAudioOutput>());
+    player.set_frame_drop_enabled(enabled);
+    player.set_video_frame_handler([&](const platform::VideoFrame& frame) {
+      std::lock_guard<std::mutex> lock(log_mutex);
+      frames->push_back(frame.timestamp_ms);
+    });
+    const foundation::Result<void> started = player.play();
+    APPARCH_CHECK(started.ok());
+    APPARCH_CHECK(wait_for_state(player, application::PlaybackState::kEnded));
+    std::vector<std::int64_t> seen;
+    {
+      std::lock_guard<std::mutex> lock(log_mutex);
+      seen = *frames;
+    }
+    return std::make_pair(seen, player.dropped_frames());
+  };
+
+  application::MediaPlayer defaults(std::make_unique<FakeBurstVideoSource>(),
+                                    std::make_unique<FakeAudioOutput>());
+  APPARCH_CHECK(defaults.frame_drop_enabled());
+  APPARCH_CHECK_EQ(defaults.dropped_frames(), std::uint64_t(0));
+
+  // Frame 0 is due immediately and is shown; the queue then holds 50/100/150.
+  // The overflow drops frame 50. When the audio block jumps the clock to 200,
+  // frame 100 is stale and must be skipped in favour of frame 150.
+  const auto dropped = observe(true);
+  APPARCH_CHECK_EQ(dropped.first.size(), std::size_t(2));
+  if (dropped.first.size() == 2) {
+    APPARCH_CHECK_EQ(dropped.first[0], std::int64_t(0));
+    APPARCH_CHECK_EQ(dropped.first[1], std::int64_t(150));
+  }
+  APPARCH_CHECK(dropped.second >= std::uint64_t(2));
+
+  const auto kept = observe(false);
+  APPARCH_CHECK_EQ(kept.first.size(), std::size_t(3));
+  if (kept.first.size() == 3) {
+    APPARCH_CHECK_EQ(kept.first[0], std::int64_t(0));
+    APPARCH_CHECK_EQ(kept.first[1], std::int64_t(100));
+    APPARCH_CHECK_EQ(kept.first[2], std::int64_t(150));
+  }
+  APPARCH_CHECK_EQ(kept.second, std::uint64_t(1));
+}
+
+APPARCH_TEST_CASE("media player seeks without reopening audio") {
+  auto audio = std::make_unique<SlowAudioOutput>();
+  FakeAudioOutput* audio_observer = audio.get();
+  std::atomic<int> frames{0};
+  application::MediaPlayer player(std::make_unique<FakeMediaSource>(),
+                                  std::move(audio));
+  player.set_video_frame_handler(
+      [&](const platform::VideoFrame&) { ++frames; });
+
+  APPARCH_CHECK(player.play().ok());
+  APPARCH_CHECK_EQ(audio_observer->open_count(), 1);
+
+  // Forward/backward seeks while playing must not restart the audio device.
+  APPARCH_CHECK(player.seek(200).ok());
+  APPARCH_CHECK(player.seek(0).ok());
+  APPARCH_CHECK_EQ(audio_observer->open_count(), 1);
+  APPARCH_CHECK(player.state() == application::PlaybackState::kPlaying);
+  APPARCH_CHECK(wait_for_state(player, application::PlaybackState::kEnded));
+  APPARCH_CHECK(frames.load() > 0);
+
+  // Seek while paused, then resume: the stream is reused and frames resume.
+  APPARCH_CHECK(player.play().ok());
+  player.pause();
+  APPARCH_CHECK(player.state() == application::PlaybackState::kPaused);
+  const int before = frames.load();
+  APPARCH_CHECK(player.seek(400).ok());
+  APPARCH_CHECK(player.state() == application::PlaybackState::kPaused);
+  APPARCH_CHECK_EQ(frames.load(), before);
+  APPARCH_CHECK(player.play().ok());
+  APPARCH_CHECK(wait_for_state(player, application::PlaybackState::kEnded));
+  APPARCH_CHECK(frames.load() > before);
+  APPARCH_CHECK_EQ(audio_observer->open_count(), 1);
+}
+
+APPARCH_TEST_CASE("media player seek returns while decoder is blocked") {
+  auto source = std::make_unique<BlockingReadSource>();
+  BlockingReadSource* source_observer = source.get();
+  application::MediaPlayer player(std::move(source),
+                                  std::make_unique<FakeAudioOutput>());
+  APPARCH_CHECK(player.play().ok());
+  APPARCH_CHECK(source_observer->wait_until_reading());
+
+  const auto start = std::chrono::steady_clock::now();
+  const auto seeked = player.seek(200);
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - start)
+          .count();
+  APPARCH_CHECK(seeked.ok());
+  APPARCH_CHECK(elapsed < 200);
+  APPARCH_CHECK_EQ(player.position_ms(), std::int64_t(200));
+  APPARCH_CHECK(player.state() == application::PlaybackState::kPlaying);
+  APPARCH_CHECK(wait_for_state(player, application::PlaybackState::kEnded));
+}
+
+APPARCH_TEST_CASE("media player seek stop and volume") {
+  auto frames = std::make_shared<std::vector<std::int64_t>>();
+  std::mutex log_mutex;
+  auto audio = std::make_unique<FakeAudioOutput>();
+  FakeAudioOutput* audio_observer = audio.get();
+
+  application::MediaPlayer player(std::make_unique<FakeMediaSource>(),
+                                  std::move(audio));
+  player.set_video_frame_handler([&](const platform::VideoFrame& frame) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    frames->push_back(frame.timestamp_ms);
+  });
+
+  player.set_volume(0.25);
+  APPARCH_CHECK_EQ(player.volume(), 0.25);
+  APPARCH_CHECK_EQ(audio_observer->volume(), 0.25);
+
+  const foundation::Result<void> started = player.play();
+  APPARCH_CHECK(started.ok());
+  APPARCH_CHECK(wait_for_state(player, application::PlaybackState::kEnded));
+
+  const foundation::Result<void> moved = player.seek(200);
+  APPARCH_CHECK(moved.ok());
+  APPARCH_CHECK_EQ(player.position_ms(), std::int64_t(200));
+  APPARCH_CHECK(player.state() == application::PlaybackState::kStopped);
+
+  const foundation::Result<void> replayed = player.play();
+  APPARCH_CHECK(replayed.ok());
+  APPARCH_CHECK(wait_for_state(player, application::PlaybackState::kEnded));
+  std::vector<std::int64_t> replayed_frames;
+  {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    replayed_frames = *frames;
+  }
+  APPARCH_CHECK_EQ(replayed_frames.size(), std::size_t(5));
+  if (replayed_frames.size() == 5) {
+    APPARCH_CHECK_EQ(replayed_frames[3], std::int64_t(200));
+    APPARCH_CHECK_EQ(replayed_frames[4], std::int64_t(400));
+  }
+
+  player.stop();
+  APPARCH_CHECK_EQ(player.position_ms(), std::int64_t(0));
+  APPARCH_CHECK(player.state() == application::PlaybackState::kStopped);
 }
 
 int main() { return foundation::test::run_all(); }

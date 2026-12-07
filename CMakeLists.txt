@@ -95,6 +95,11 @@ add_executable(apparch_files tools/file_manager_main.cpp)
 target_link_libraries(apparch_files PRIVATE
   apparch_ui apparch_application apparch_foundation)
 
+# Desktop media player: GUI on Windows, --info everywhere for the decode path.
+add_executable(apparch_player tools/media_player_main.cpp)
+target_link_libraries(apparch_player PRIVATE
+  apparch_ui apparch_application apparch_foundation)
+
 enable_testing()
 add_executable(apparch_tests tests/test_core.cpp)
 target_link_libraries(apparch_tests PRIVATE apparch_application apparch_foundation)
@@ -159,7 +164,7 @@ add_custom_target(apparch_symbols
   COMMENT "Collecting debug symbols and writing symbols/manifest.json"
   VERBATIM)
 
-set(APPARCH_SYMBOL_DEPENDENCIES apparch_cli apparch_tests)
+set(APPARCH_SYMBOL_DEPENDENCIES apparch_cli apparch_files apparch_player apparch_tests)
 if(TARGET apparch_crash_report)
   list(APPEND APPARCH_SYMBOL_DEPENDENCIES apparch_crash_report)
 endif()

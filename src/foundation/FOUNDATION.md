@@ -26,6 +26,12 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 | `text/format.hpp` | 类型擦除格式化 API(后端编译进库) |
 | `text/format_arg.hpp` | `FormatArg` 类型擦除参数 |
 | `text/hex.hpp` | `hex` / `hex_padded` / `hex_bytes` |
+| `text/base64.hpp` | `base64_encode` / `base64_decode`，纯头文件 |
+| `text/glob.hpp` | `glob_match` / `glob_is_literal`：`*` `?` `**` `[a-z]` `[!abc]`，`*` 不跨分隔符、`**` 可跨，`src/**/x` 可匹配 `src/x` |
+| `text/checksum.hpp` | `crc32`（IEEE，支持分块）、`fnv1a64`、`sha256` / `sha256_hex`（自带实现，无第三方依赖） |
+| `text/unicode.hpp` | `utf8_to_utf16` / `utf16_to_utf8` / `utf8_to_utf32` / `utf32_to_utf8` / `utf8_next` / `utf8_append`；严格校验 overlong、代理对、越界，失败 `kFormat` 带字节偏移 |
+| `text/regex.hpp` | `Regex`：`compile` / `matches` / `search` / `capture` / `replace_all`；默认 std::regex（ECMAScript），`APPARCH_REGEX_BACKEND` 预留 RE2 切换；非法模式 `kFormat` |
+| `text/compress.hpp` | `compress` / `decompress` / `compression_available`，支持 zlib/gzip/raw deflate；`APPARCH_COMPRESS_BACKEND` 0=无（`kNotConfigured`）1=zlib；解压带输出上限防内存炸弹 |
 | `text/humanize.hpp` | `format_size`：字节数转 "1.5 MB"，纯头文件 |
 | `text/json.hpp` | `JsonValue`,pimpl,可换 nlohmann 后端 |
 | `text/detail/format_builtin.hpp` | 内置格式化后端 |
@@ -35,17 +41,19 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 ### system — 系统、文件、时间与并发
 | 文件 | 职责 |
 |---|---|
-| `system/file.hpp` | 全部返回 `Result`：`read_file` / `write_file` / `atomic_write` + copy/move/remove/`file_size`/`file_exists` + `list_directory`（`DirEntry`：名字/大小/是否目录/修改时间）。不存在返回 `kNotFound`，其余失败返回 `kIo` 并带平台码文本 |
+| `system/file.hpp` | 全部返回 `Result`：`read_file` / `write_file` / `atomic_write` + copy/move/remove/`file_size`/`file_exists` + `list_directory`（`DirEntry`：名字/大小/是否目录/修改时间）+ `walk_directory`（递归遍历，`WalkOptions` 控制深度/符号链接/是否含目录，子目录失败进 `errors` 不中断）。不存在返回 `kNotFound`，类型不对返回 `kInvalidArgument`，其余失败返回 `kIo` 并带平台码文本 |
 | `system/error_text.hpp` | `system_error_text` / `last_system_error` / `platform_error`：平台错误码与 UTF-8 文本 |
 | `system/path.hpp` | `ensure_dir` / `absolute_lexical` / `executable_dir` 返回 `Result`；`home_dir` 返回 `optional`（HOME 可能不存在，属"结果可能不存在"而非失败）+ expand_home / `data_dir` |
-| `system/env.hpp` | 跨平台环境变量读取 |
-| `system/process.hpp` | `process_id` / `hardware_concurrency` 返回 `optional`；`executable_path` / `process_name` 返回 `Result`（失败带平台码文本） |
+| `system/env.hpp` | `get_env`：跨平台环境变量读取（MSVC 用 `_dupenv_s` 避开 C4996） |
+| `system/process.hpp` | `process_id` / `hardware_concurrency` 返回 `optional`；`executable_path` / `process_name` 返回 `Result`（失败带平台码文本）；`run_process` 启动子进程并捕获 stdout/stderr/退出码，支持工作目录与输出上限（POSIX 下 exec 失败表现为退出码 127） |
+| `system/mmap.hpp` | `MappedFile`：只读整文件内存映射（Windows `CreateFileMapping` / POSIX `mmap`），移动语义，空文件合法，缺失 `kNotFound` |
+| `system/file_watch.hpp` | `FileWatcher`：目录变更监控，`poll()` 非阻塞返回 `FileEvent`（增/删/改/重命名），不建线程不回调；Windows `ReadDirectoryChangesW`、Linux inotify、macOS `kUnsupported` |
 | `system/shared_library.hpp` | `SharedLibrary`:dlopen/LoadLibrary 的 RAII 包装 + `symbol<T>()` |
 | `system/plugin_abi.h` | 插件 C ABI:描述符、特性表、入口符号(纯 C,跨编译器稳定) |
 | `system/plugin.hpp` | `Plugin` / `PluginHost`：`create`/`create_handle` 返回 `Result`；`scan` 返回 `Result<ScanReport>`（loaded + errors）；`info()` 返回 `optional` |
 | `system/thread.hpp` | `ThreadPool` + shutdown/submit |
 | `system/time.hpp` | `unix_millis` / `iso8601` / `format_local_time`（返回 `optional<string>`，文件时间 → "YYYY-MM-DD HH:MM"，转换失败是"结果不存在"而非系统错误） |
-| `system/config.hpp` | `Config` 配置加载 |
+| `system/config.hpp` | `Config`：通用 `key=value` 配置（`find`/`get`/`get_int`/`get_double`/`get_bool`/`set`/`erase`/`keys`/`save`），类型化读取失败返回 `kNotFound`/`kFormat`，`save` 走 `atomic_write` 且按 key 排序 |
 | `system/id.hpp` | `new_uuid` |
 
 ### diagnostics — 日志、事件与自测
@@ -193,3 +201,30 @@ apparch_plugin_entry(void) {
 
 插件目录默认取二进制所在目录，`apparch_plugin_info [dir]` 可以列出已加载插件的
 元数据和被拒库的原因。
+
+## 不在 foundation 的能力
+
+有些通用能力刻意留在上层，避免 foundation 依赖网络、TLS 或第三方大件：
+
+| 能力 | 位置 | 说明 |
+|---|---|---|
+| HTTP 客户端 | `src/platform/http.hpp` | 明文 HTTP/1.1，单请求单响应，不跟随重定向、不存 cookie；`https://` 返回 `kUnsupported`（TLS 后端未随本层分发），不会静默降级成明文。放在 platform 是因为它依赖 socket/DNS，且未来要接 TLS 后端 |
+
+## 媒体播放器
+
+播放器刻意不放进 foundation：解码依赖系统多媒体框架，输出依赖音频设备，
+都不属于零依赖基础库。
+
+| 层 | 位置 | 说明 |
+|---|---|---|
+| 解码 | `src/platform/media_source.hpp` | `MediaSource` / `MediaSample`，Windows 用 Media Foundation Source Reader 异步回调输出 RGB32 视频和 PCM s16 音频，读取超时返回 `kTimeout`，避免坏文件阻塞线程；其他平台 `kUnsupported`。无第三方依赖 |
+| 音频输出 | `src/platform/audio_output.hpp` | `AudioOutput`，Windows 用 WASAPI 共享模式 + `AUTOCONVERTPCM`，`position_ms()` 作为视频主时钟，`ISimpleAudioVolume` 控制音量；其他平台 `kUnsupported` |
+| 播放状态机 | `src/application/media_player.hpp` | `MediaPlayer`：打开/播放/暂停/停止/seek/音量/进度，解码线程按音频时钟（含设备缓冲补偿）调度视频帧，落后超过容差且已有更新帧时跳帧，可注入 fake 源做单元测试 |
+| 界面 | `src/ui/win32/media_player_win32.cpp` | 视频区 + 打开/播放/暂停/停止/进度/时间/音量，空格播放暂停、左右键 ±5 秒、Ctrl+O 打开；非 Windows 为 stub |
+| 入口 | `tools/media_player_main.cpp` | `apparch_player [文件]` 打开窗口；`apparch_player --info 文件` 无界面打印媒体信息 |
+
+已知边界：无字幕、无播放列表、无硬件加速解码；跳帧只丢弃过期视频帧，
+不重采样音频也不插值补帧；播放中 seek 由解码线程异步应用，不会卡住界面，
+但如果文件本身在某时间段没有视频帧（例如时间戳存在大段空洞），该时间段只会
+出声不显示画面；HTTPS/网络流不在解码层范围内，`https://` 由 HTTP 客户端明确
+拒绝而不是静默降级。

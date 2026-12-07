@@ -1,10 +1,22 @@
 add_library(apparch_platform STATIC
   file_kv_store.cpp
   store_factory.cpp
+  http.cpp
+  media_source.cpp
+  audio_output.cpp
 )
 
 target_include_directories(apparch_platform PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(apparch_platform PUBLIC apparch_foundation)
+
+# Winsock lives in ws2_32 on Windows; POSIX sockets are in libc.
+if(WIN32)
+  target_link_libraries(apparch_platform PRIVATE
+    ws2_32
+    mf mfplat mfreadwrite mfuuid
+    mmdevapi ole32
+  )
+endif()
 
 option(APPARCH_WITH_SQLITE "Build the SQLite adapter in the platform layer" OFF)
 if(APPARCH_WITH_SQLITE)

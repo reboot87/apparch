@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -61,5 +62,30 @@ struct DirEntry {
 // permission problem does not hide the rest of the folder.
 Result<std::vector<DirEntry>> list_directory(
     const std::filesystem::path& directory);
+
+// Options for walk_directory().
+struct WalkOptions {
+  // Follow directory symlinks. Off by default: following them can loop forever
+  // and escape the tree the caller asked for.
+  bool follow_symlinks = false;
+  // Include directory entries in the result. Files are always included.
+  bool include_directories = true;
+  // How many levels below the root to descend. 0 lists only the root's direct
+  // children; the limit also stops symlink loops that slip past the flag.
+  std::size_t max_depth = 64;
+};
+
+struct WalkResult {
+  std::vector<DirEntry> entries;
+  // Subdirectories that could not be read, one message each. The walk keeps
+  // going so one permission problem does not hide the rest of the tree.
+  std::vector<std::string> errors;
+};
+
+// Recursively lists `root`, depth-first and sorted by name at each level. The
+// root itself is not included. A root that cannot be read is an Error; failures
+// below it land in WalkResult::errors.
+Result<WalkResult> walk_directory(const std::filesystem::path& root,
+                                  const WalkOptions& options = {});
 
 }  // namespace apparch::foundation
