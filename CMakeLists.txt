@@ -56,14 +56,20 @@ endif()
 
 # Crash capture/analysis is opt-in. Programs that do not need dumps should not
 # pull in dbghelp, Crashpad or signal handlers through apparch_platform.
+# The macro is normalized to 0/1 because `#if APPARCH_ENABLE_CRASH` treats a raw
+# ON/OFF as an undefined identifier and therefore always evaluates to false.
 option(APPARCH_ENABLE_CRASH "Build the crash capture/analysis library and tools" ON)
-add_compile_definitions(APPARCH_ENABLE_CRASH=${APPARCH_ENABLE_CRASH})
+if(APPARCH_ENABLE_CRASH)
+  add_compile_definitions(APPARCH_ENABLE_CRASH=1)
+else()
+  add_compile_definitions(APPARCH_ENABLE_CRASH=0)
+endif()
 
-# Alternate backend switches: force builtin implementations instead of
-# fmt/spdlog/nlohmann. These are exposed at the root so CI can toggle them.
-option(APPARCH_FORMAT_BACKEND "Use builtin format instead of fmt" OFF)
-option(APPARCH_LOG_BACKEND "Use builtin log instead of spdlog" OFF)
-option(APPARCH_JSON_BACKEND "Use builtin json instead of nlohmann" OFF)
+# Alternate backend switches (fmt/spdlog/nlohmann/zlib) are declared in
+# src/foundation/CMakeLists.txt. Do not add option() calls for them here: that
+# would create a BOOL cache entry which the subdirectory's
+# `set(... CACHE STRING)` can no longer override, silently turning
+# -DAPPARCH_FORMAT_BACKEND=ON into a no-op. Use =0 / =1 on the command line.
 
 # std::thread needs pthread on POSIX; Threads::Threads is a no-op on Windows.
 set(THREADS_PREFER_PTHREAD_FLAG ON)
@@ -101,7 +107,19 @@ target_link_libraries(apparch_player PRIVATE
   apparch_ui apparch_application apparch_foundation)
 
 enable_testing()
-add_executable(apparch_tests tests/test_core.cpp)
+# One binary, one case registry, several translation units: a change to the
+# player no longer recompiles every foundation test, and failures report the
+# module they came from.
+add_executable(apparch_tests
+  tests/test_main.cpp
+  tests/test_foundation_core.cpp
+  tests/test_foundation_text.cpp
+  tests/test_foundation_system.cpp
+  tests/test_foundation_diagnostics.cpp
+  tests/test_application.cpp
+  tests/test_platform.cpp
+  tests/test_media_player.cpp)
+target_include_directories(apparch_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests")
 target_link_libraries(apparch_tests PRIVATE apparch_application apparch_foundation)
 add_test(NAME apparch_unit_tests COMMAND apparch_tests)
 

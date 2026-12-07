@@ -72,7 +72,10 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 - 新增能力先判断归属类别；跨类依赖只能是高层类依赖低层类
   （`diagnostics` → `text`/`system` → `core`),不允许反向。
 - 公共头不 include 第三方头；第三方只在 `*.cpp` 或 `detail/` 中出现。
-- 每个新能力必须有对应 `tests/test_core.cpp` 测试。
+- 每个新能力必须有对应测试，放在与子类别同名的文件里：
+  `tests/test_foundation_core.cpp`、`test_foundation_text.cpp`、
+  `test_foundation_system.cpp` 或 `test_foundation_diagnostics.cpp`。
+  共享夹具放 `tests/support/`，不要复制到各个测试文件。
 
 ## 错误模型
 
