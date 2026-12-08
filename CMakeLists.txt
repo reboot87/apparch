@@ -65,6 +65,18 @@ else()
   add_compile_definitions(APPARCH_ENABLE_CRASH=0)
 endif()
 
+# Hardware video decoding. 0 compiles the media source in software-only mode;
+# the default tries DXVA and falls back. The runtime MediaSourceOptions can
+# narrow this further, but cannot enable hardware when it is compiled out.
+set(APPARCH_ENABLE_HW_DECODE "1" CACHE STRING
+    "Enable DXVA hardware video decoding on Windows (0/1)")
+set_property(CACHE APPARCH_ENABLE_HW_DECODE PROPERTY STRINGS "0" "1")
+if(APPARCH_ENABLE_HW_DECODE)
+  add_compile_definitions(APPARCH_ENABLE_HW_DECODE=1)
+else()
+  add_compile_definitions(APPARCH_ENABLE_HW_DECODE=0)
+endif()
+
 # Alternate backend switches (fmt/spdlog/nlohmann/zlib) are declared in
 # src/foundation/CMakeLists.txt. Do not add option() calls for them here: that
 # would create a BOOL cache entry which the subdirectory's

@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
     std::printf("时长(ms): %lld\n",
                 static_cast<long long>(player.duration_ms()));
     std::printf("视频: %s\n", player.has_video() ? "是" : "否");
+    std::printf("解码: %s\n", player.view().decoder_text.c_str());
     std::printf("音频: %s\n", player.has_audio() ? "是" : "否");
     return 0;
   }

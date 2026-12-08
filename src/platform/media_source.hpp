@@ -39,8 +39,12 @@ class MediaSource {
   // are not re-delivered.
   virtual foundation::Result<void> seek(std::int64_t position_ms) = 0;
 
+  // Options are plain data so callers outside platform can select a decoder
+  // backend without including any GPU header. The default tries hardware and
+  // falls back to software.
   static foundation::Result<std::unique_ptr<MediaSource>> open(
-      const std::filesystem::path& path);
+      const std::filesystem::path& path,
+      const MediaSourceOptions& options = {});
 };
 
 }  // namespace apparch::platform

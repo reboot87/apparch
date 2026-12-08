@@ -45,6 +45,9 @@ struct PlayerView {
   std::uint64_t session = 0;
   // Display name of the current source, without any window decoration.
   std::string media_name;
+  // Ready-to-display decoder label ("硬件解码" / "软件解码"). The view only
+  // prints it; deciding which path won is the player's job.
+  std::string decoder_text;
   // Ready-to-display clock strings: "mm:ss", and "--:--" when unknown.
   std::string position_text;
   std::string duration_text;
@@ -77,7 +80,9 @@ class MediaPlayer final {
 
   // Opens a file and stops any current playback. The source is created on the
   // calling thread; decoding starts only when play() is called.
-  foundation::Result<void> open(const std::filesystem::path& path);
+  foundation::Result<void> open(
+      const std::filesystem::path& path,
+      const platform::MediaSourceOptions& options = {});
 
   foundation::Result<void> play();
   void pause();

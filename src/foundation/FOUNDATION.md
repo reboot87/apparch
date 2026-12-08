@@ -229,12 +229,12 @@ apparch_plugin_entry(void) {
 
 | 层 | 位置 | 说明 |
 |---|---|---|
-| 公共数据 | `src/platform/media_types.hpp` | `MediaFrame` / `AudioFrame` / `MediaInfo` / `MediaSample` / `SampleKind`：纯数据、零平台句柄，解码、编排、界面三层共用。任何层都可以 include，不会带进 `MediaSource` / `AudioOutput` 端口 |
-| 解码 | `src/platform/media_source.hpp` | `MediaSource` 端口，Windows 用 Media Foundation Source Reader 异步回调输出 RGB32 视频和 PCM s16 音频，读取超时返回 `kTimeout`，避免坏文件阻塞线程；其他平台 `kUnsupported`。无第三方依赖 |
+| 公共数据 | `src/platform/media_types.hpp` | `MediaFrame` / `AudioFrame` / `MediaInfo` / `MediaSample` / `SampleKind` / `MediaSourceOptions` / `VideoDecoderBackend`：纯数据、零平台句柄，解码、编排、界面三层共用。任何层都可以 include，不会带进 `MediaSource` / `AudioOutput` 端口 |
+| 解码 | `src/platform/media_source.hpp` | `MediaSource` 端口，Windows 用 Media Foundation Source Reader 异步回调输出 RGB32 视频和 PCM s16 音频，读取超时返回 `kTimeout`，避免坏文件阻塞线程；其他平台 `kUnsupported`。无第三方依赖。默认走 DXVA 硬件解码，失败自动回退软解 |
 | 音频输出 | `src/platform/audio_output.hpp` | `AudioOutput`，Windows 用 WASAPI 共享模式 + `AUTOCONVERTPCM`，`position_ms()` 作为视频主时钟，`ISimpleAudioVolume` 控制音量；其他平台 `kUnsupported` |
 | 同步策略 | `src/domain/playback.hpp` | `PlaybackState`、`SyncPolicy`、`decide_frame()`：纯函数，无时钟、无队列、无 IO。丢帧与等待规则可以穷举测试，不依赖解码器；`application::PlaybackState` 是它的别名 |
 | 播放状态机 | `src/application/media_player.hpp` | `MediaPlayer`：打开/播放/暂停/停止/seek/音量/进度，解码线程按音频时钟（含设备缓冲补偿）调度视频帧，落后超过容差且已有更新帧时跳帧，可注入 fake 源做单元测试 |
-| 视图模型 | 同上，`PlayerView` | 播放器推给界面的全部渲染数据：状态、位置、时长、`duration_known` / `seekable`、音量、`session` 令牌、媒体名、`mm:ss` 文本。界面只把这些字段赋给控件 |
+| 视图模型 | 同上，`PlayerView` | 播放器推给界面的全部渲染数据：状态、位置、时长、`duration_known` / `seekable`、音量、`session` 令牌、媒体名、解码后端文本、`mm:ss` 文本。界面只把这些字段赋给控件 |
 | 界面 | `src/ui/win32/media_player_win32.cpp` | 纯渲染 + 动作转发：视频区、按钮、进度、时间、音量；空格播放暂停、左右键 ±5 秒、Ctrl+O 打开。只调用 open/play/pause/stop/seek/set_volume 与 `session()`，不调用 `state()` / `position_ms()` / `duration_ms()` |
 
 界面职责约定：不得出现 `if (player->state() == ...)` 这类业务判断，需要状态时读最近一次
@@ -247,7 +247,18 @@ seek 前已入队的旧帧。时间格式化、媒体名拼接也由播放器完
 能 `MediaSource::open()` 直接开媒体就不行。
 | 入口 | `tools/media_player_main.cpp` | `apparch_player [文件]` 打开窗口；`apparch_player --info 文件` 无界面打印媒体信息 |
 
-已知边界：无字幕、无播放列表、无硬件加速解码；跳帧只丢弃过期视频帧，
+硬件解码约定：
+- 编译期开关 `APPARCH_ENABLE_HW_DECODE`（默认 1）决定是否编译 DXVA 路径；设为 0 时
+  只走软解，且显式请求 `kHardware` 会返回 `kNotConfigured`，不静默降级。
+- 运行时 `MediaSourceOptions::video_backend`：`kAuto` 先试硬解再回退，`kSoftware`
+  强制软解，`kHardware` 要求硬解且不回退。两者都不能在编译时关闭的路径上启用硬解。
+- D3D11 设备、device manager、纹理全部锁在 `media_source.cpp` 内；硬件帧先由视频处理器
+  转成 RGB32 GPU 纹理，再 stage copy 填回 `MediaFrame.pixels`。公共类型里只有
+  `MediaInfo::hardware_decoding` 这个 bool，界面拿到的是播放器格式化好的中文文本。
+- `ENABLE_VIDEO_PROCESSING` 与 `D3D_MANAGER` 互斥，硬件路径必须用
+  `ENABLE_ADVANCED_VIDEO_PROCESSING`；解码设备的多线程保护必须显式打开。
+
+已知边界：无字幕、无播放列表；跳帧只丢弃过期视频帧，
 不重采样音频也不插值补帧；播放中 seek 由解码线程异步应用，不会卡住界面，
 但如果文件本身在某时间段没有视频帧（例如时间戳存在大段空洞），该时间段只会
 出声不显示画面；HTTPS/网络流不在解码层范围内，`https://` 由 HTTP 客户端明确

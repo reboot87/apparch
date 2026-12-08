@@ -61,6 +61,7 @@ struct MediaPlayer::Impl {
   double volume = 1.0;
   bool has_video = false;
   bool has_audio = false;
+  bool hardware_decoding = false;
   std::string last_error;
   bool audio_opened = false;
   bool audio_paused = false;
@@ -104,6 +105,7 @@ struct MediaPlayer::Impl {
     result.has_audio = has_audio;
     result.session = session;
     result.media_name = media_name;
+    result.decoder_text = hardware_decoding ? "硬件解码" : "软件解码";
     result.position_text = format_clock(result.position_ms);
     result.duration_text =
         result.duration_known ? format_clock(duration) : "--:--";
@@ -404,6 +406,7 @@ struct MediaPlayer::Impl {
       duration = source == nullptr ? 0 : source->info().duration_ms;
       has_video = source != nullptr && source->info().has_video;
       has_audio = source != nullptr && source->info().has_audio && audio != nullptr;
+      hardware_decoding = source != nullptr && source->info().hardware_decoding;
       position = 0;
       audio_base = 0;
       wall_base = 0;
@@ -440,9 +443,10 @@ MediaPlayer::~MediaPlayer() {
 }
 
 foundation::Result<void> MediaPlayer::open(
-    const std::filesystem::path& path) {
+    const std::filesystem::path& path,
+    const platform::MediaSourceOptions& options) {
   foundation::Result<std::unique_ptr<platform::MediaSource>> opened =
-      platform::MediaSource::open(path);
+      platform::MediaSource::open(path, options);
   if (!opened.ok()) {
     impl_->fail(opened.error());
     return foundation::Result<void>(opened.error());

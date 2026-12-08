@@ -43,12 +43,14 @@
 #include "foundation/system/thread.hpp"
 #include "foundation/system/time.hpp"
 #include "platform/http.hpp"
+#include "platform/media_source.hpp"
 #include "platform/store_factory.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -65,6 +67,65 @@
 using namespace apparch;
 using namespace apparch::platform;
 using namespace apparch::test_support;
+
+APPARCH_TEST_CASE("media source options select a decoder backend") {
+  // Plain-data options: selecting a backend must not require a GPU header, and
+  // the default is the resilient path (try hardware, fall back to software).
+  MediaSourceOptions defaults;
+  APPARCH_CHECK(defaults.video_backend == VideoDecoderBackend::kAuto);
+  defaults.video_backend = VideoDecoderBackend::kSoftware;
+  APPARCH_CHECK(defaults.video_backend != VideoDecoderBackend::kAuto);
+
+  MediaInfo info;
+  APPARCH_CHECK(!info.hardware_decoding);
+  info.hardware_decoding = true;
+  APPARCH_CHECK(info.hardware_decoding);
+}
+
+APPARCH_TEST_CASE("hardware and software decoding produce the same frame shape") {
+  // Optional integration test: set APPARCH_TEST_MEDIA_FILE to a short video.
+  // CI runners without a GPU or media sample simply skip it.
+  const char* configured = std::getenv("APPARCH_TEST_MEDIA_FILE");
+  if (configured == nullptr || *configured == '\0') return;
+  const std::filesystem::path media(configured);
+  std::error_code probe;
+  if (!std::filesystem::exists(media, probe)) return;
+
+  const VideoDecoderBackend modes[] = {VideoDecoderBackend::kSoftware,
+                                       VideoDecoderBackend::kHardware};
+  int checked = 0;
+  for (VideoDecoderBackend mode : modes) {
+    MediaSourceOptions options;
+    options.video_backend = mode;
+    auto opened = MediaSource::open(media, options);
+    if (!opened.ok()) {
+      // kHardware reports a clear error when the device has no DXVA decoder;
+      // Auto would have fallen back, so an explicit request may legitimately
+      // fail here. Software, however, must always open a valid sample.
+      APPARCH_CHECK(mode == VideoDecoderBackend::kHardware);
+      continue;
+    }
+    auto source = std::move(opened.value());
+    if (!source->info().has_video) continue;
+    if (mode == VideoDecoderBackend::kHardware) {
+      APPARCH_CHECK(source->info().hardware_decoding);
+    }
+    for (int i = 0; i < 10; ++i) {
+      auto sample = source->read_next();
+      if (!sample.ok()) break;
+      if (sample.value().kind == SampleKind::kEndOfStream) break;
+      if (sample.value().kind != SampleKind::kVideo) continue;
+      const MediaFrame& frame = sample.value().video;
+      APPARCH_CHECK(frame.width > 0 && frame.height > 0);
+      APPARCH_CHECK_EQ(frame.pixels.size(),
+                       static_cast<std::size_t>(frame.width) * 4U *
+                           static_cast<std::size_t>(frame.height));
+      ++checked;
+      break;
+    }
+  }
+  APPARCH_CHECK(checked > 0);
+}
 
 APPARCH_TEST_CASE("http client") {
   // URL parsing needs no network.

@@ -14,6 +14,7 @@ if(WIN32)
   target_link_libraries(apparch_platform PRIVATE
     ws2_32
     mf mfplat mfreadwrite mfuuid
+    d3d11 dxgi
     mmdevapi ole32
   )
 endif()

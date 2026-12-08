@@ -15,6 +15,8 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <d3d11.h>
+#include <dxgi.h>
 #include <wrl/client.h>
 
 #include <atomic>
@@ -58,6 +60,108 @@ struct PendingSample {
   DWORD flags = 0;
   LONGLONG timestamp = 0;
   ComPtr<IMFSample> sample;
+};
+
+// Owns the D3D11 device handed to Media Foundation for DXVA decoding. It lives
+// entirely inside this translation unit so no GPU type reaches a public header.
+// Declaration order matters: Source Reader must be released before the device
+// manager, and the manager before the device, or MF tears down a device that is
+// still being used by a decoder.
+class GpuDecoder {
+ public:
+  bool available() const noexcept { return device_ != nullptr; }
+
+  bool initialize() {
+    D3D_FEATURE_LEVEL level{};
+    const HRESULT status = ::D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+        &device_, &level, &context_);
+    if (FAILED(status)) return false;
+
+    // MF decoders call into D3D from several threads at once.
+    ComPtr<ID3D10Multithread> multithread;
+    if (SUCCEEDED(device_.As(&multithread))) {
+      multithread->SetMultithreadProtected(TRUE);
+    }
+
+    UINT token = 0;
+    ComPtr<IMFDXGIDeviceManager> manager;
+    if (FAILED(::MFCreateDXGIDeviceManager(&token, &manager)) ||
+        FAILED(manager->ResetDevice(device_.Get(), token))) {
+      return false;
+    }
+    token_ = token;
+    manager_ = std::move(manager);
+    return true;
+  }
+
+  void configure(IMFAttributes* attributes) const {
+    // ENABLE_VIDEO_PROCESSING and D3D_MANAGER are mutually exclusive: MF
+    // rejects their combination with E_INVALIDARG. Advanced video processing
+    // is the DXVA-aware variant that works with a device manager.
+    attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+                          TRUE);
+    attributes->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, manager_.Get());
+  }
+
+  // Reads an RGB32 DXGI surface back into top-down CPU pixels. A hardware
+  // frame is a DEFAULT-usage texture, so it is staged before it can be mapped.
+  bool copy_rgb32(IMFSample* sample, MediaFrame& frame) const {
+    ComPtr<IMFMediaBuffer> buffer;
+    if (FAILED(sample->ConvertToContiguousBuffer(&buffer))) return false;
+
+    ComPtr<IMFDXGIBuffer> dxgi_buffer;
+    if (FAILED(buffer.As(&dxgi_buffer))) return false;
+    ComPtr<ID3D11Texture2D> source;
+    if (FAILED(dxgi_buffer->GetResource(IID_PPV_ARGS(&source)))) return false;
+
+    D3D11_TEXTURE2D_DESC source_description{};
+    source->GetDesc(&source_description);
+    const int width = static_cast<int>(source_description.Width);
+    const int height = static_cast<int>(source_description.Height);
+    if (width <= 0 || height <= 0) return false;
+
+    D3D11_TEXTURE2D_DESC staged_description = source_description;
+    staged_description.Usage = D3D11_USAGE_STAGING;
+    staged_description.BindFlags = 0;
+    staged_description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    staged_description.MiscFlags = 0;
+    staged_description.ArraySize = 1;
+    staged_description.MipLevels = 1;
+    staged_description.SampleDesc.Count = 1;
+    staged_description.SampleDesc.Quality = 0;
+
+    ComPtr<ID3D11Texture2D> staged;
+    if (FAILED(device_->CreateTexture2D(&staged_description, nullptr,
+                                        &staged))) {
+      return false;
+    }
+    context_->CopyResource(staged.Get(), source.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(staged.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+      return false;
+    }
+    const std::size_t row_bytes = static_cast<std::size_t>(width) * 4U;
+    frame.pixels.resize(row_bytes * static_cast<std::size_t>(height));
+    const auto* src = static_cast<const std::uint8_t*>(mapped.pData);
+    for (int y = 0; y < height; ++y) {
+      std::memcpy(frame.pixels.data() + static_cast<std::size_t>(y) * row_bytes,
+                  src + static_cast<std::size_t>(y) * mapped.RowPitch,
+                  row_bytes);
+    }
+    context_->Unmap(staged.Get(), 0);
+    frame.width = width;
+    frame.height = height;
+    return true;
+  }
+
+ private:
+  ComPtr<ID3D11Device> device_;
+  ComPtr<ID3D11DeviceContext> context_;
+  ComPtr<IMFDXGIDeviceManager> manager_;
+  UINT token_ = 0;
 };
 
 // Asynchronous Source Reader callback. It only queues the sample; pixel
@@ -134,7 +238,7 @@ bool read_frame_size(IMFMediaType* type, int& width, int& height) {
 class MfMediaSource final : public MediaSource {
  public:
   static foundation::Result<std::unique_ptr<MediaSource>> create(
-      const std::filesystem::path& path);
+      const std::filesystem::path& path, const MediaSourceOptions& options);
 
   ~MfMediaSource() override = default;
 
@@ -149,10 +253,21 @@ class MfMediaSource final : public MediaSource {
  private:
   MfMediaSource() = default;
 
+  // Creates the reader and configures both streams. Returns false when the
+  // video output type cannot be negotiated (hardware paths can fail here on
+  // unsupported codecs), leaving the object ready for a software retry.
+  bool setup_reader(const std::wstring& native, bool hardware);
+  bool configure_video_format();
+  bool configure_audio_format();
+  void discover_stream_indexes();
+
   bool copy_video(IMFSample* sample, MediaFrame& frame) const;
   void copy_audio(IMFSample* sample, AudioFrame& frame) const;
   void refresh_video_format();
 
+  // Declared before reader_/callback_: they are destroyed first, so the GPU
+  // device stays alive until the readers and their callbacks are gone.
+  GpuDecoder gpu_;
   ComPtr<IMFSourceReader> reader_;
   ComPtr<ReadCallback> callback_;
   MediaInfo info_;
@@ -164,8 +279,130 @@ class MfMediaSource final : public MediaSource {
   bool read_requested_ = false;
 };
 
+bool MfMediaSource::setup_reader(const std::wstring& native, bool hardware) {
+  ComPtr<IMFAttributes> attributes;
+  if (FAILED(::MFCreateAttributes(&attributes, 4))) return false;
+
+  if (hardware && gpu_.available()) {
+    gpu_.configure(attributes.Get());
+  } else {
+    // Software path needs the converter MFT inserted for RGB32 output.
+    attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+  }
+  callback_ = new ReadCallback();
+  attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback_.Get());
+  if (FAILED(::MFCreateSourceReaderFromURL(native.c_str(), attributes.Get(),
+                                           &reader_))) {
+    return false;
+  }
+
+  // Duration comes from the presentation descriptor, not from the last sample.
+  PROPVARIANT value;
+  ::PropVariantInit(&value);
+  if (SUCCEEDED(reader_->GetPresentationAttribute(
+          MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &value)) &&
+      value.vt == VT_UI8) {
+    info_.duration_ms =
+        static_cast<std::int64_t>(value.uhVal.QuadPart / 10000ULL);
+  }
+  ::PropVariantClear(&value);
+
+  if (!configure_video_format()) return false;
+  configure_audio_format();
+  discover_stream_indexes();
+
+  if (info_.has_video) {
+    reader_->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+  }
+  if (info_.has_audio) {
+    reader_->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+  }
+  return true;
+}
+
+bool MfMediaSource::configure_video_format() {
+  ComPtr<IMFMediaType> native_type;
+  if (FAILED(reader_->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
+                                         &native_type))) {
+    return false;
+  }
+  // Ask for RGB32: on the hardware path the video processor converts on the
+  // GPU; on the software path the converter MFT does it on the CPU.
+  ComPtr<IMFMediaType> output_type;
+  ::MFCreateMediaType(&output_type);
+  output_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+  output_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+  if (FAILED(reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                                          nullptr, output_type.Get()))) {
+    return false;
+  }
+  ComPtr<IMFMediaType> current;
+  if (FAILED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                                          &current)) ||
+      !read_frame_size(current.Get(), info_.width, info_.height)) {
+    return false;
+  }
+  info_.has_video = true;
+  UINT32 stride = 0;
+  if (SUCCEEDED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride))) {
+    video_stride_ = static_cast<LONG>(stride);
+  }
+  if (video_stride_ == 0) {
+    // Software MF hands out RGB32 bottom-up; GPU textures are top-down and
+    // report their stride explicitly, so this only affects the fallback.
+    video_stride_ = -info_.width * 4;
+  }
+  return true;
+}
+
+bool MfMediaSource::configure_audio_format() {
+  ComPtr<IMFMediaType> native_type;
+  if (FAILED(reader_->GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0,
+                                         &native_type))) {
+    return false;
+  }
+  ComPtr<IMFMediaType> output_type;
+  ::MFCreateMediaType(&output_type);
+  output_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+  output_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+  if (FAILED(reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                                          nullptr, output_type.Get()))) {
+    return false;
+  }
+  ComPtr<IMFMediaType> current;
+  if (FAILED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                                          &current))) {
+    return false;
+  }
+  UINT32 rate = 0;
+  UINT32 channels = 0;
+  current->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+  current->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels);
+  if (rate == 0 || channels == 0) return false;
+  info_.sample_rate = static_cast<int>(rate);
+  info_.channels = static_cast<int>(channels);
+  info_.has_audio = true;
+  return true;
+}
+
+void MfMediaSource::discover_stream_indexes() {
+  // ReadSample() returns zero-based indexes, not the MF_SOURCE_READER_FIRST_*
+  // pseudo IDs used when configuring the streams.
+  for (DWORD index = 0; index < 16; ++index) {
+    ComPtr<IMFMediaType> type;
+    if (FAILED(reader_->GetNativeMediaType(index, 0, &type))) continue;
+    GUID major{};
+    if (FAILED(type->GetGUID(MF_MT_MAJOR_TYPE, &major))) continue;
+    if (info_.has_video && ::IsEqualGUID(major, MFMediaType_Video)) {
+      video_stream_index_ = index;
+    } else if (info_.has_audio && ::IsEqualGUID(major, MFMediaType_Audio)) {
+      audio_stream_index_ = index;
+    }
+  }
+}
+
 foundation::Result<std::unique_ptr<MediaSource>> MfMediaSource::create(
-    const std::filesystem::path& path) {
+    const std::filesystem::path& path, const MediaSourceOptions& options) {
   if (path.empty()) {
     return foundation::Result<std::unique_ptr<MediaSource>>(
         foundation::Error{foundation::ErrorCode::kInvalidArgument,
@@ -188,153 +425,62 @@ foundation::Result<std::unique_ptr<MediaSource>> MfMediaSource::create(
 
   auto source = std::unique_ptr<MfMediaSource>(new MfMediaSource());
   const std::wstring native = path.native();
-  // Without this attribute Source Reader does not insert the video processor
-  // MFT, so SetCurrentMediaType(RGB32) fails for compressed formats.
-  ComPtr<IMFAttributes> attributes;
-  HRESULT status = ::MFCreateAttributes(&attributes, 2);
-  if (FAILED(status)) {
-    return foundation::Result<std::unique_ptr<MediaSource>>(
-        hresult_error(__func__, status, "MFCreateAttributes failed"));
+
+#if APPARCH_ENABLE_HW_DECODE
+  bool try_hardware = options.video_backend != VideoDecoderBackend::kSoftware;
+#else
+  bool try_hardware = false;
+  if (options.video_backend == VideoDecoderBackend::kHardware) {
+    return foundation::Result<std::unique_ptr<MediaSource>>(foundation::Error{
+        foundation::ErrorCode::kNotConfigured,
+        std::string(__func__) +
+            ": hardware decoding was compiled out (APPARCH_ENABLE_HW_DECODE=0)"});
   }
-  attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-  source->callback_ = new ReadCallback();
-  attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK,
-                         source->callback_.Get());
-  status = ::MFCreateSourceReaderFromURL(native.c_str(), attributes.Get(),
-                                         &source->reader_);
-  if (FAILED(status)) {
-    return foundation::Result<std::unique_ptr<MediaSource>>(
-        hresult_error(__func__, status,
-                      "cannot open '" + path.u8string() + "'"));
+#endif
+  if (try_hardware && !source->gpu_.initialize()) {
+    if (options.video_backend == VideoDecoderBackend::kHardware) {
+      return foundation::Result<std::unique_ptr<MediaSource>>(foundation::Error{
+          foundation::ErrorCode::kNotConfigured,
+          std::string(__func__) +
+              ": hardware video decoding is unavailable on this device"});
+    }
+    try_hardware = false;  // Auto: no D3D11 device, fall through to software.
   }
 
-  // Duration comes from the presentation descriptor, not from the last sample.
-  {
-    PROPVARIANT value;
-    ::PropVariantInit(&value);
-    if (SUCCEEDED(source->reader_->GetPresentationAttribute(
-            MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &value)) &&
-        value.vt == VT_UI8) {
-      source->info_.duration_ms =
-          static_cast<std::int64_t>(value.uhVal.QuadPart / 10000ULL);
+  bool ready = source->setup_reader(native, try_hardware);
+  if (!ready && try_hardware) {
+    // The codec may not have a DXVA decoder. Reset state and retry in software.
+    source->reader_.Reset();
+    source->info_ = MediaInfo{};
+    source->video_stride_ = 0;
+    source->video_stream_index_ = 0xFFFFFFFF;
+    source->audio_stream_index_ = 0xFFFFFFFF;
+    if (options.video_backend == VideoDecoderBackend::kHardware) {
+      return foundation::Result<std::unique_ptr<MediaSource>>(foundation::Error{
+          foundation::ErrorCode::kNotConfigured,
+          std::string(__func__) +
+              ": this codec cannot be decoded on the GPU"});
     }
-    ::PropVariantClear(&value);
+    try_hardware = false;
+    ready = source->setup_reader(native, false);
   }
-
-  // Video: ask for RGB32 so the decoder (or the video processor MFT it inserts)
-  // does the colour conversion for us.
-  {
-    ComPtr<IMFMediaType> native_type;
-    if (SUCCEEDED(source->reader_->GetNativeMediaType(
-            MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &native_type))) {
-      ComPtr<IMFMediaType> output_type;
-      ::MFCreateMediaType(&output_type);
-      output_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-      output_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-      if (SUCCEEDED(source->reader_->SetCurrentMediaType(
-              MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
-              output_type.Get()))) {
-        ComPtr<IMFMediaType> current;
-        if (SUCCEEDED(source->reader_->GetCurrentMediaType(
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current)) &&
-            read_frame_size(current.Get(), source->info_.width,
-                            source->info_.height)) {
-          source->info_.has_video = true;
-          UINT32 stride = 0;
-          if (SUCCEEDED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride))) {
-            source->video_stride_ = static_cast<LONG>(stride);
-          }
-          if (source->video_stride_ == 0) {
-            // MF hands out RGB32 bottom-up unless told otherwise.
-            source->video_stride_ = -source->info_.width * 4;
-          }
-        }
-      }
-      if (!source->info_.has_video) {
-        // No usable video: leave the stream out so ReadSample never returns an
-        // unconverted sample.
-        source->reader_->SetStreamSelection(
-            MF_SOURCE_READER_FIRST_VIDEO_STREAM, FALSE);
-      }
-    }
-  }
-
-  // Audio: PCM s16 interleaved, resampled by MF when the file differs.
-  {
-    ComPtr<IMFMediaType> native_type;
-    if (SUCCEEDED(source->reader_->GetNativeMediaType(
-            MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &native_type))) {
-      ComPtr<IMFMediaType> output_type;
-      ::MFCreateMediaType(&output_type);
-      output_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-      output_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-      if (SUCCEEDED(source->reader_->SetCurrentMediaType(
-              MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr,
-              output_type.Get()))) {
-        ComPtr<IMFMediaType> current;
-        if (SUCCEEDED(source->reader_->GetCurrentMediaType(
-                MF_SOURCE_READER_FIRST_AUDIO_STREAM, &current))) {
-          UINT32 rate = 0;
-          UINT32 channels = 0;
-          current->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-          current->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels);
-          if (rate > 0 && channels > 0) {
-            source->info_.sample_rate = static_cast<int>(rate);
-            source->info_.channels = static_cast<int>(channels);
-            source->info_.has_audio = true;
-          }
-        }
-      }
-      if (!source->info_.has_audio) {
-        source->reader_->SetStreamSelection(
-            MF_SOURCE_READER_FIRST_AUDIO_STREAM, FALSE);
-      }
-    }
-  }
-
-  // Remember the real stream indexes: ReadSample() returns those, while the
-  // MF_SOURCE_READER_FIRST_* values above are only selector aliases.
-  for (DWORD index = 0; index < 16; ++index) {
-    ComPtr<IMFMediaType> type;
-    if (FAILED(source->reader_->GetNativeMediaType(index, 0, &type))) {
-      continue;
-    }
-    GUID major{};
-    if (FAILED(type->GetGUID(MF_MT_MAJOR_TYPE, &major))) {
-      continue;
-    }
-    if (source->info_.has_video && ::IsEqualGUID(major, MFMediaType_Video)) {
-      source->video_stream_index_ = index;
-    } else if (source->info_.has_audio &&
-               ::IsEqualGUID(major, MFMediaType_Audio)) {
-      source->audio_stream_index_ = index;
-    }
-  }
-
-  if (!source->info_.has_video && !source->info_.has_audio) {
+  if (!ready) {
     return foundation::Result<std::unique_ptr<MediaSource>>(
         foundation::Error{foundation::ErrorCode::kUnsupported,
                           std::string(__func__) + ": '" + path.u8string() +
                               "' has no decodable audio or video stream"});
   }
-
-  // Make the usable streams explicit; relying on the reader's default
-  // selection can silently turn a file with valid media types into an
-  // immediate end-of-stream.
-  if (source->info_.has_video) {
-    source->reader_->SetStreamSelection(
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
-  }
-  if (source->info_.has_audio) {
-    source->reader_->SetStreamSelection(
-        MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
-  }
+  source->info_.hardware_decoding = try_hardware;
 
   return foundation::Result<std::unique_ptr<MediaSource>>(
       std::unique_ptr<MediaSource>(std::move(source)));
 }
 
 bool MfMediaSource::copy_video(IMFSample* sample, MediaFrame& frame) const {
+  if (info_.hardware_decoding) {
+    return gpu_.copy_rgb32(sample, frame);
+  }
+
   ComPtr<IMFMediaBuffer> buffer;
   if (FAILED(sample->ConvertToContiguousBuffer(&buffer))) return false;
 
@@ -533,8 +679,8 @@ foundation::Result<void> MfMediaSource::seek(std::int64_t position_ms) {
 }  // namespace
 
 foundation::Result<std::unique_ptr<MediaSource>> MediaSource::open(
-    const std::filesystem::path& path) {
-  return MfMediaSource::create(path);
+    const std::filesystem::path& path, const MediaSourceOptions& options) {
+  return MfMediaSource::create(path, options);
 }
 
 }  // namespace apparch::platform
@@ -544,7 +690,8 @@ foundation::Result<std::unique_ptr<MediaSource>> MediaSource::open(
 namespace apparch::platform {
 
 foundation::Result<std::unique_ptr<MediaSource>> MediaSource::open(
-    const std::filesystem::path& /*path*/) {
+    const std::filesystem::path& /*path*/,
+    const MediaSourceOptions& /*options*/) {
   return foundation::Result<std::unique_ptr<MediaSource>>(
       foundation::Error{foundation::ErrorCode::kUnsupported,
                         std::string(__func__) +

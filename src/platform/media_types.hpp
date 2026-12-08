@@ -40,6 +40,18 @@ struct MediaInfo {
   int channels = 0;
   bool has_video = false;
   bool has_audio = false;
+  // Which path actually decoded the video. Data only: callers can show it or
+  // log it, but it grants no access to the GPU device behind it.
+  bool hardware_decoding = false;
+};
+
+// Which video decoder to use. kAuto tries the hardware path and falls back to
+// software; kHardware fails instead of falling back, so callers can tell that
+// hardware decoding was requested but unavailable.
+enum class VideoDecoderBackend { kAuto, kSoftware, kHardware };
+
+struct MediaSourceOptions {
+  VideoDecoderBackend video_backend = VideoDecoderBackend::kAuto;
 };
 
 enum class SampleKind { kVideo, kAudio, kEndOfStream, kTimeout };
