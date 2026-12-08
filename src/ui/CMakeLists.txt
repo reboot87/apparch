@@ -6,6 +6,7 @@ if(WIN32)
     win32/file_manager_win32.cpp
     win32/tools.cpp
     win32/media_player_win32.cpp
+    win32/window_frame_cache.cpp
   )
 else()
   set(APPARCH_UI_SOURCE null/file_manager_null.cpp)
@@ -22,6 +23,6 @@ if(WIN32)
   target_compile_definitions(apparch_ui PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
   target_link_libraries(apparch_ui PRIVATE
     comctl32 comdlg32 gdi32 user32
-    d3d11 dxgi d3dcompiler
+    d3d11 dxgi d3dcompiler dwmapi
   )
 endif()
