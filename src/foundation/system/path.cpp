@@ -30,13 +30,13 @@ Result<void> ensure_dir(const std::filesystem::path& path) {
   if (ec) {
     return Result<void>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot create '" + path.string() + "'", ec));
+        std::string(__func__) + ": cannot create '" + path.u8string() + "'", ec));
   }
   return Result<void>();
 }
 
 std::filesystem::path expand_home(const std::filesystem::path& path) {
-  const std::string text = path.string();
+  const std::string text = path.u8string();
   if (text.empty() || text[0] != '~') return path;
   const std::size_t slash = text.find_first_of("/\\");
   const std::optional<std::filesystem::path> home = home_dir();

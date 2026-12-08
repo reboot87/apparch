@@ -66,7 +66,7 @@ bool install_crash_handler(const CrashOptions& options,
   if (!prepared) {
     if (logger) {
       logger->error("cannot create crash dump directory {}: {}",
-                    options.dump_dir.string(), prepared.error().message.c_str());
+                    options.dump_dir.u8string(), prepared.error().message.c_str());
     }
     return false;
   }
@@ -86,7 +86,7 @@ bool install_crash_handler(const CrashOptions& options,
   if (!started) {
     if (logger) {
       logger->error("crashpad StartHandler failed: handler={}",
-                    options.handler_path.string());
+                    options.handler_path.u8string());
     }
     return false;
   }
@@ -97,7 +97,7 @@ bool install_crash_handler(const CrashOptions& options,
 
   if (logger) {
     logger->info("crash handler installed: backend={} dir={}",
-                 std::string(crash_backend_name()), options.dump_dir.string());
+                 std::string(crash_backend_name()), options.dump_dir.u8string());
   }
   return true;
 }

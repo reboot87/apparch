@@ -1,3 +1,4 @@
+#include "foundation/system/command_line.hpp"
 #include "foundation/system/path.hpp"
 #include "foundation/system/plugin.hpp"
 
@@ -29,17 +30,19 @@ void print_usage() {
 int main(int argc, char** argv) {
   using namespace apparch;
 
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg(argv[i]);
-    if (arg == "-h" || arg == "--help") {
+  // See foundation/system/command_line.hpp: argv bytes are not a valid path.
+  const foundation::CommandLine line = foundation::command_line(argc, argv);
+
+  for (std::size_t i = 1; i < line.size(); ++i) {
+    if (line.text[i] == "-h" || line.text[i] == "--help") {
       print_usage();
       return 0;
     }
   }
 
   std::filesystem::path directory;
-  if (argc > 1) {
-    directory = argv[1];
+  if (line.size() > 1) {
+    directory = line.paths[1];
   } else {
     const foundation::Result<std::filesystem::path> located =
         foundation::executable_dir();
@@ -59,7 +62,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  std::printf("plugin directory: %s\n", directory.string().c_str());
+  std::printf("plugin directory: %s\n", directory.u8string().c_str());
   std::printf("loaded: %zu\n", scan.value().loaded);
   for (const foundation::Plugin& plugin : host.plugins()) {
     const std::optional<foundation::PluginInfo> info = plugin.info();
@@ -71,7 +74,7 @@ int main(int argc, char** argv) {
     if (!info.value().description.empty()) {
       std::printf("    %s\n", info.value().description.c_str());
     }
-    std::printf("    path: %s\n", info.value().path.string().c_str());
+    std::printf("    path: %s\n", info.value().path.u8string().c_str());
     for (const std::string& feature : info.value().features) {
       std::printf("    feature: %s\n", feature.c_str());
     }

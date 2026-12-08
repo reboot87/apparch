@@ -123,15 +123,21 @@ void rotate_if_needed(RingSink& ring) {
     return;
   }
   ring.stream.close();
+  // Build the rotated names in path space: converting through a narrow string
+  // would use the ANSI code page on MSVC and break a non-ASCII log directory.
   for (std::size_t i = ring.max_files; i > 1U; --i) {
-    const auto from = ring.path.string() + "." + std::to_string(i - 1U);
-    const auto to = ring.path.string() + "." + std::to_string(i);
+    std::filesystem::path from = ring.path;
+    from += "." + std::to_string(i - 1U);
+    std::filesystem::path to = ring.path;
+    to += "." + std::to_string(i);
     std::error_code ec;
     std::filesystem::remove(to, ec);
     std::filesystem::rename(from, to, ec);
   }
   std::error_code ec;
-  std::filesystem::rename(ring.path, ring.path.string() + ".1", ec);
+  std::filesystem::path first = ring.path;
+  first += ".1";
+  std::filesystem::rename(ring.path, first, ec);
   ring.stream.open(ring.path, std::ios::out | std::ios::trunc);
 }
 

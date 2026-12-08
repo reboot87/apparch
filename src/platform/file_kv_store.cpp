@@ -29,7 +29,7 @@ class FileKvStore final : public KvStore {
     std::error_code ec;
     std::filesystem::create_directories(root_, ec);
     if (ec) {
-      return foundation::platform_error(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot create kv directory: " + root_.string(), ec);
+      return foundation::platform_error(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot create kv directory: " + root_.u8string(), ec);
     }
     std::ofstream out(key_path(root_, key), std::ios::binary | std::ios::trunc);
     if (!out) {
@@ -37,7 +37,7 @@ class FileKvStore final : public KvStore {
       // attaching a stale GetLastError() would be worse than no code at all.
       return foundation::Error{foundation::ErrorCode::kIo,
                                std::string(__func__) + ": " + "cannot open kv file for write: " +
-                                   key_path(root_, key).string()};
+                                   key_path(root_, key).u8string()};
     }
     out.write(value.data(), static_cast<std::streamsize>(value.size()));
     return true;
@@ -57,7 +57,7 @@ class FileKvStore final : public KvStore {
     std::error_code ec;
     const std::size_t count = std::filesystem::remove(key_path(root_, key), ec);
     if (ec) {
-      return foundation::platform_error(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot remove kv file: " + key_path(root_, key).string(), ec);
+      return foundation::platform_error(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot remove kv file: " + key_path(root_, key).u8string(), ec);
     }
     return count > 0U;
   }
@@ -75,11 +75,11 @@ class FileKvStore final : public KvStore {
       std::ifstream in(item.path(), std::ios::binary);
       std::ostringstream buffer;
       buffer << in.rdbuf();
-      std::string key = item.path().stem().string();
+      std::string key = item.path().stem().u8string();
       entries.push_back({std::move(key), buffer.str()});
     }
     if (ec) {
-      return foundation::platform_error(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot list kv directory: " + root_.string(), ec);
+      return foundation::platform_error(foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot list kv directory: " + root_.u8string(), ec);
     }
     return entries;
   }

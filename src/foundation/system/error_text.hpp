@@ -26,7 +26,7 @@ std::error_code last_system_error() noexcept;
 // has the unified uint code, so no platform type leaks across the boundary.
 //
 //   return platform_error(ErrorCode::kIo,
-//                         "SharedLibrary::open: cannot load '" + path.string() + "'",
+//                         "SharedLibrary::open: cannot load '" + path.u8string() + "'",
 //                         last_system_error());
 Error platform_error(ErrorCode code, std::string context,
                      const std::error_code& native);

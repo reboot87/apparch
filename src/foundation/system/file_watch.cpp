@@ -135,19 +135,19 @@ Result<FileWatcher> FileWatcher::create(const std::filesystem::path& directory,
     if (probe) {
       return Result<FileWatcher>(platform_error(
           ErrorCode::kIo,
-          std::string(__func__) + ": cannot inspect '" + directory.string() +
+          std::string(__func__) + ": cannot inspect '" + directory.u8string() +
               "'",
           probe));
     }
     return Result<FileWatcher>(Error{ErrorCode::kNotFound,
                                      std::string(__func__) + ": '" +
-                                         directory.string() +
+                                         directory.u8string() +
                                          "' does not exist"});
   }
   if (!std::filesystem::is_directory(directory, probe) || probe) {
     return Result<FileWatcher>(Error{ErrorCode::kInvalidArgument,
                                      std::string(__func__) + ": '" +
-                                         directory.string() +
+                                         directory.u8string() +
                                          "' is not a directory"});
   }
 
@@ -161,7 +161,7 @@ Result<FileWatcher> FileWatcher::create(const std::filesystem::path& directory,
   if (handle == INVALID_HANDLE_VALUE) {
     return Result<FileWatcher>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot open '" + directory.string() + "'",
+        std::string(__func__) + ": cannot open '" + directory.u8string() + "'",
         last_system_error()));
   }
 
@@ -201,7 +201,7 @@ Result<FileWatcher> FileWatcher::create(const std::filesystem::path& directory,
     return Result<FileWatcher>(platform_error(
         ErrorCode::kIo,
         std::string(__func__) + ": inotify_add_watch failed for '" +
-            directory.string() + "'",
+            directory.u8string() + "'",
         std::error_code(error, std::system_category())));
   }
 

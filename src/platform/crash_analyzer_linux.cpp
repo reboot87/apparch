@@ -218,7 +218,7 @@ foundation::Result<CrashReport> analyze_minidump(
     const std::filesystem::path& dump_path) {
   std::ifstream input(dump_path, std::ios::binary);
   if (!input) {
-    return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "无法打开转储文件: " + dump_path.string()};
+    return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "无法打开转储文件: " + dump_path.u8string()};
   }
   std::vector<std::uint8_t> bytes;
   bytes.assign(std::istreambuf_iterator<char>(input),
@@ -229,7 +229,7 @@ foundation::Result<CrashReport> analyze_minidump(
   }
 
   CrashReport report;
-  report.dump_path = dump_path.string();
+  report.dump_path = dump_path.u8string();
   report.dump_time = file_time(dump_path);
   report.generated_at = foundation::iso8601(foundation::unix_millis());
   report.os = "Linux";

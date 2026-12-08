@@ -8,6 +8,7 @@
 
 #include "application/media_player.hpp"
 #include "foundation/diagnostics/log.hpp"
+#include "foundation/system/command_line.hpp"
 #include "ui/app.hpp"
 
 namespace {
@@ -26,8 +27,14 @@ int main(int argc, char** argv) {
   bool info_only = false;
   std::filesystem::path path;
 
-  for (int index = 1; index < argc; ++index) {
-    const std::string argument = argv[index];
+  // Not argv[i] directly: see foundation/system/command_line.hpp — the C
+  // runtime's bytes go through the locale when turned into a path, which throws
+  // for any non-ASCII name.
+  const apparch::foundation::CommandLine line =
+      apparch::foundation::command_line(argc, argv);
+
+  for (std::size_t index = 1; index < line.size(); ++index) {
+    const std::string& argument = line.text[index];
     if (argument == "--info") {
       info_only = true;
     } else if (argument == "--help" || argument == "-h") {
@@ -38,7 +45,7 @@ int main(int argc, char** argv) {
       print_usage();
       return 1;
     } else {
-      path = argument;
+      path = line.paths[index];
     }
   }
 

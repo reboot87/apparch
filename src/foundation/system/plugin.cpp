@@ -91,33 +91,33 @@ Result<Plugin> Plugin::load(const std::filesystem::path& library_path) {
   auto entry =
       library.value().symbol<apparch_plugin_entry_fn>(APPARCH_PLUGIN_ENTRY_SYMBOL);
   if (!entry) {
-    return Result<Plugin>(Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "'" + library_path.string() +
+    return Result<Plugin>(Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "'" + library_path.u8string() +
                                 "' is not an apparch plugin: " +
                                 entry.error().message});
   }
 
   const apparch_plugin_descriptor* descriptor = entry.value()();
   if (descriptor == nullptr) {
-    return Result<Plugin>(Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.string() +
+    return Result<Plugin>(Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.u8string() +
                                 "' returned a null descriptor"});
   }
   if (descriptor->abi_version != APPARCH_PLUGIN_ABI_VERSION) {
     return Result<Plugin>(
-        Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.string() + "' requires ABI " +
+        Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.u8string() + "' requires ABI " +
               std::to_string(descriptor->abi_version) +
               " but this host provides " +
               std::to_string(APPARCH_PLUGIN_ABI_VERSION)});
   }
   if (descriptor->struct_size < sizeof(apparch_plugin_descriptor)) {
     return Result<Plugin>(
-        Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.string() +
+        Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.u8string() +
               "' descriptor is smaller than the host's (" +
               std::to_string(descriptor->struct_size) + " < " +
               std::to_string(sizeof(apparch_plugin_descriptor)) + ")"});
   }
   if (descriptor->name == nullptr) {
     return Result<Plugin>(
-        Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.string() + "' has no name"});
+        Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + library_path.u8string() + "' has no name"});
   }
   if (descriptor->feature_count > 0U && descriptor->features == nullptr) {
     return Result<Plugin>(Error{foundation::ErrorCode::kFormat, std::string(__func__) + ": " + "plugin '" + std::string(descriptor->name) +
@@ -249,7 +249,7 @@ Result<void> PluginHost::load(const std::filesystem::path& library_path) {
   const std::string name = info.value().name;
   if (find(name) != nullptr) {
     return Result<void>(Error{foundation::ErrorCode::kAlreadyExists, std::string(__func__) + ": " + "duplicate plugin name '" + name + "' from " +
-                              library_path.string()});
+                              library_path.u8string()});
   }
   plugins_.push_back(std::move(plugin.value()));
   return Result<void>();
@@ -263,7 +263,7 @@ Result<ScanReport> PluginHost::scan(const std::filesystem::path& directory) {
   if (ec) {
     return Result<ScanReport>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot scan '" + directory.string() + "'",
+        std::string(__func__) + ": cannot scan '" + directory.u8string() + "'",
         ec));
   }
 

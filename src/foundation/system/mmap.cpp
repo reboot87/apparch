@@ -92,11 +92,11 @@ Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
       return Result<MappedFile>(Error{ErrorCode::kNotFound,
                                       std::string(__func__) + ": '" +
-                                          path.string() + "' does not exist"});
+                                          path.u8string() + "' does not exist"});
     }
     return Result<MappedFile>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot open '" + path.string() + "'",
+        std::string(__func__) + ": cannot open '" + path.u8string() + "'",
         native_error));
   }
 
@@ -106,7 +106,7 @@ Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
     ::CloseHandle(file);
     return Result<MappedFile>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot size '" + path.string() + "'",
+        std::string(__func__) + ": cannot size '" + path.u8string() + "'",
         std::error_code(static_cast<int>(error), std::system_category())));
   }
   if (file_size.QuadPart == 0) {
@@ -121,7 +121,7 @@ Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
     ::CloseHandle(file);
     return Result<MappedFile>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot map '" + path.string() + "'",
+        std::string(__func__) + ": cannot map '" + path.u8string() + "'",
         std::error_code(static_cast<int>(error), std::system_category())));
   }
 
@@ -132,7 +132,7 @@ Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
     ::CloseHandle(file);
     return Result<MappedFile>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot view '" + path.string() + "'",
+        std::string(__func__) + ": cannot view '" + path.u8string() + "'",
         std::error_code(static_cast<int>(error), std::system_category())));
   }
 
@@ -150,11 +150,11 @@ Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
     if (error == ENOENT) {
       return Result<MappedFile>(Error{ErrorCode::kNotFound,
                                       std::string(__func__) + ": '" +
-                                          path.string() + "' does not exist"});
+                                          path.u8string() + "' does not exist"});
     }
     return Result<MappedFile>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot open '" + path.string() + "'",
+        std::string(__func__) + ": cannot open '" + path.u8string() + "'",
         std::error_code(error, std::system_category())));
   }
 
@@ -164,7 +164,7 @@ Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
     ::close(descriptor);
     return Result<MappedFile>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot size '" + path.string() + "'",
+        std::string(__func__) + ": cannot size '" + path.u8string() + "'",
         std::error_code(error, std::system_category())));
   }
   if (info.st_size == 0) {
@@ -180,7 +180,7 @@ Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
   if (view == MAP_FAILED) {
     return Result<MappedFile>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot map '" + path.string() + "'",
+        std::string(__func__) + ": cannot map '" + path.u8string() + "'",
         std::error_code(map_error, std::system_category())));
   }
 

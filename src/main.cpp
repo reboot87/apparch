@@ -45,7 +45,7 @@ int main() {
   if (!platform::install_crash_handler(crash, app_log)) {
     app_log->warn("crash handler was not installed; continuing without dumps");
   } else {
-    platform::set_crash_annotation("data_dir", root.string());
+    platform::set_crash_annotation("data_dir", root.u8string());
   }
 #endif
 

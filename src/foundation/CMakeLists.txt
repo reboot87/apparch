@@ -61,6 +61,7 @@ add_library(apparch_foundation STATIC
   text/string.cpp
   system/path.cpp
   system/process.cpp
+  system/command_line.cpp
   system/thread.cpp
   system/config.cpp
   system/id.cpp

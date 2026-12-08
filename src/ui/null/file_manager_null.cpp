@@ -15,7 +15,7 @@ int run_file_manager(application::FileBrowser& browser,
                "%s: no GUI implementation on this platform yet.\n",
                options.title.c_str());
   std::fprintf(stderr, "current directory: %s\n",
-               browser.current().string().c_str());
+               browser.current().u8string().c_str());
   std::fprintf(stderr, "try: apparch_files --list <directory>\n");
   return 2;
 }

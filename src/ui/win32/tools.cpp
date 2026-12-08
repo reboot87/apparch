@@ -105,43 +105,43 @@ std::wstring path_tool_answer(int command, const std::wstring& raw) {
   switch (command) {
     case 200:
       result = foundation::expand_home(path);
-      text = "expand_home: " + result.string();
+      text = "expand_home: " + result.u8string();
       break;
     case 201: {
       const foundation::Result<std::filesystem::path> absolute =
           foundation::absolute_lexical(path);
-      text = absolute ? "absolute_lexical: " + absolute.value().string()
+      text = absolute ? "absolute_lexical: " + absolute.value().u8string()
                       : "absolute_lexical: error: " + absolute.error().message;
       break;
     }
     case 202:
       result = path.parent_path();
-      text = "parent_path: " + result.string();
+      text = "parent_path: " + result.u8string();
       break;
     case 203:
       result = path.filename();
-      text = "filename: " + result.string();
+      text = "filename: " + result.u8string();
       break;
     case 204:
       result = path.extension();
-      text = "extension: " + result.string();
+      text = "extension: " + result.u8string();
       break;
     case 205: {
       const std::optional<std::filesystem::path> home = foundation::home_dir();
-      text = home ? "home_dir: " + home.value().string()
+      text = home ? "home_dir: " + home.value().u8string()
                   : "home_dir: <unset>";
       break;
     }
     case 206: {
       const foundation::Result<std::filesystem::path> directory =
           foundation::executable_dir();
-      text = directory ? "executable_dir: " + directory.value().string()
+      text = directory ? "executable_dir: " + directory.value().u8string()
                        : "executable_dir: error: " + directory.error().message;
       break;
     }
     case 207:
       result = foundation::data_dir("apparch");
-      text = "data_dir(\"apparch\"): " + result.string();
+      text = "data_dir(\"apparch\"): " + result.u8string();
       break;
     case 208: {
       const foundation::Result<bool> exists = foundation::file_exists(path);

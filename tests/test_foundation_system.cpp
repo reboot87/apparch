@@ -10,6 +10,7 @@
 #include "foundation/core/bit_flags.hpp"
 #include "foundation/core/bytes.hpp"
 #include "foundation/core/noncopyable.hpp"
+#include "foundation/system/command_line.hpp"
 #include "foundation/system/config.hpp"
 #include "foundation/diagnostics/event.hpp"
 #include "foundation/diagnostics/metrics.hpp"
@@ -434,6 +435,21 @@ APPARCH_TEST_CASE("path helpers") {
   APPARCH_CHECK_EQ(foundation::expand_home("~"), home.value());
   APPARCH_CHECK_EQ(foundation::expand_home("~/notes"), home.value() / "notes");
   APPARCH_CHECK_EQ(foundation::expand_home("notes"), std::filesystem::path("notes"));
+}
+
+APPARCH_TEST_CASE("command line keeps text and paths aligned") {
+  char program[] = "apparch_tests";
+  char* argv[] = {program, nullptr};
+  // On Windows the entry point reads GetCommandLineW() rather than these
+  // values; either way every argument must have both a UTF-8 view and a path
+  // view at the same index, otherwise option values get paired with the wrong
+  // file name.
+  const foundation::CommandLine line = foundation::command_line(1, argv);
+  APPARCH_CHECK(!line.empty());
+  APPARCH_CHECK_EQ(line.text.size(), line.paths.size());
+  for (std::size_t index = 0; index < line.size(); ++index) {
+    APPARCH_CHECK_EQ(line.paths[index].u8string(), line.text[index]);
+  }
 }
 
 APPARCH_TEST_CASE("directory listing") {

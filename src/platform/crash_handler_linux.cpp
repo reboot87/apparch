@@ -437,7 +437,7 @@ bool install_crash_handler(const CrashOptions& options,
   if (!prepared) {
     if (logger) {
       logger->error("cannot create crash dump directory {}: {}",
-                    options.dump_dir.string(), prepared.error().message.c_str());
+                    options.dump_dir.u8string(), prepared.error().message.c_str());
     }
     return false;
   }
@@ -455,7 +455,7 @@ bool install_crash_handler(const CrashOptions& options,
   g_state.store(0);
   if (logger) {
     logger->info("crash handler installed: backend={} dir={} modules={}",
-                 std::string(crash_backend_name()), options.dump_dir.string(),
+                 std::string(crash_backend_name()), options.dump_dir.u8string(),
                  g_module_count);
   }
   return true;

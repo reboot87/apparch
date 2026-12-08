@@ -63,7 +63,7 @@ std::string shared_library_name(std::string_view base) {
 }
 
 bool is_shared_library_path(const std::filesystem::path& path) {
-  const std::string extension = path.extension().string();
+  const std::string extension = path.extension().u8string();
 #if defined(_WIN32)
   return extension == ".dll";
 #elif defined(__APPLE__)
@@ -100,7 +100,7 @@ Result<SharedLibrary> SharedLibrary::open(const std::filesystem::path& path) {
   HMODULE handle = ::LoadLibraryW(path.wstring().c_str());
   if (handle == nullptr) {
     return Result<SharedLibrary>(
-        loader_error(ErrorCode::kIo, std::string(__func__) + ": " + "cannot load '" + path.string() + "'"));
+        loader_error(ErrorCode::kIo, std::string(__func__) + ": " + "cannot load '" + path.u8string() + "'"));
   }
   SharedLibrary library;
   library.handle_ = handle;
@@ -113,7 +113,7 @@ Result<SharedLibrary> SharedLibrary::open(const std::filesystem::path& path) {
   void* handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (handle == nullptr) {
     return Result<SharedLibrary>(
-        loader_error(ErrorCode::kIo, std::string(__func__) + ": " + "cannot load '" + path.string() + "'"));
+        loader_error(ErrorCode::kIo, std::string(__func__) + ": " + "cannot load '" + path.u8string() + "'"));
   }
   SharedLibrary library;
   library.handle_ = handle;
@@ -138,7 +138,7 @@ Result<void*> SharedLibrary::raw_symbol(std::string_view name) const {
   if (address == nullptr) {
     return Result<void*>(loader_error(
         ErrorCode::kNotFound,
-        std::string(__func__) + ": " + "symbol '" + key + "' not found in " + path_.string()));
+        std::string(__func__) + ": " + "symbol '" + key + "' not found in " + path_.u8string()));
   }
   void* raw = nullptr;
   static_assert(sizeof(raw) == sizeof(address),
@@ -151,7 +151,7 @@ Result<void*> SharedLibrary::raw_symbol(std::string_view name) const {
   if (address == nullptr) {
     return Result<void*>(loader_error(
         ErrorCode::kNotFound,
-        std::string(__func__) + ": " + "symbol '" + key + "' not found in " + path_.string()));
+        std::string(__func__) + ": " + "symbol '" + key + "' not found in " + path_.u8string()));
   }
   return Result<void*>(address);
 #endif

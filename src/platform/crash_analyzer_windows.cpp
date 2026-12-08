@@ -587,6 +587,8 @@ class Symbolizer {
       if (!search_path.empty()) {
         search_path += ';';
       }
+      // SymInitialize here is the ANSI entry point: its search path is an OS
+      // path argument, not UTF-8 report text, so keep path::string().
       search_path += directory.string();
     }
 
@@ -867,14 +869,14 @@ foundation::Result<CrashReport> analyze_minidump(
     const std::filesystem::path& dump_path) {
   std::error_code error;
   if (!std::filesystem::exists(dump_path, error)) {
-    return foundation::Error{foundation::ErrorCode::kNotFound, std::string(__func__) + ": " + "dump not found: " + dump_path.string()};
+    return foundation::Error{foundation::ErrorCode::kNotFound, std::string(__func__) + ": " + "dump not found: " + dump_path.u8string()};
   }
 
   DumpImage dump;
   {
     std::ifstream stream(dump_path, std::ios::binary);
     if (!stream) {
-      return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot open dump: " + dump_path.string()};
+      return foundation::Error{foundation::ErrorCode::kIo, std::string(__func__) + ": " + "cannot open dump: " + dump_path.u8string()};
     }
     dump.bytes.assign(std::istreambuf_iterator<char>(stream),
                       std::istreambuf_iterator<char>());
@@ -891,7 +893,7 @@ foundation::Result<CrashReport> analyze_minidump(
   }
 
   CrashReport report;
-  report.dump_path = dump_path.string();
+  report.dump_path = dump_path.u8string();
   report.dump_time = file_time(dump_path);
   report.generated_at = foundation::iso8601(foundation::unix_millis());
   merge_sidecar(dump_path, report);
@@ -918,8 +920,12 @@ foundation::Result<CrashReport> analyze_minidump(
       module.size = item.SizeOfImage;
       module.timestamp = item.TimeDateStamp;
       module.path = read_minidump_string(dump, item.ModuleNameRva);
-      module.name = std::filesystem::path(module.path).filename().string();
-      module.image_found = std::filesystem::exists(module.path, error);
+      // The dump string is UTF-8; say so explicitly instead of letting MSVC
+      // re-read it as ANSI, and reuse the same path for the existence check.
+      const std::filesystem::path module_path =
+          std::filesystem::u8path(module.path);
+      module.name = module_path.filename().u8string();
+      module.image_found = std::filesystem::exists(module_path, error);
       report.modules.push_back(std::move(module));
     }
   }

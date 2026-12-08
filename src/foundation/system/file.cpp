@@ -16,7 +16,7 @@ namespace {
 Error stream_open_error(const char* function,
                         const std::filesystem::path& path) {
   const std::string context =
-      std::string(function) + ": cannot open '" + path.string() + "'";
+      std::string(function) + ": cannot open '" + path.u8string() + "'";
   std::error_code probe_ec;
   const bool exists = std::filesystem::exists(path, probe_ec);
   if (!probe_ec && !exists) {
@@ -39,7 +39,7 @@ Error path_error(const char* function, const char* action,
                  const std::error_code& ec) {
   return platform_error(code,
                         std::string(function) + ": " + action + " '" +
-                            path.string() + "'",
+                            path.u8string() + "'",
                         ec);
 }
 
@@ -85,7 +85,7 @@ Result<void> write_file(const std::filesystem::path& target,
   if (!out) {
     return Result<void>(Error{ErrorCode::kIo,
                               std::string(__func__) + ": cannot write '" +
-                                  target.string() + "'"});
+                                  target.u8string() + "'"});
   }
   return Result<void>();
 }
@@ -97,9 +97,13 @@ Result<void> atomic_write(const std::filesystem::path& target,
     return parent;
   }
 
-  const std::filesystem::path temporary =
-      target.string() + ".tmp-" +
-      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  // Append in path space. Round-tripping through a narrow string would go
+  // through the active code page on MSVC and lose non-ASCII names.
+  std::filesystem::path temporary = target;
+  temporary += ".tmp-" +
+               std::to_string(std::chrono::steady_clock::now()
+                                  .time_since_epoch()
+                                  .count());
   {
     std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
     if (!out) {
@@ -110,7 +114,7 @@ Result<void> atomic_write(const std::filesystem::path& target,
     if (!out) {
       return Result<void>(Error{ErrorCode::kIo,
                                 std::string(__func__) + ": cannot write '" +
-                                    temporary.string() + "'"});
+                                    temporary.u8string() + "'"});
     }
   }
 
@@ -153,7 +157,7 @@ Result<void> copy_file(const std::filesystem::path& from,
   if (!source_exists.value()) {
     return Result<void>(Error{ErrorCode::kNotFound,
                               std::string(__func__) + ": source '" +
-                                  from.string() + "' does not exist"});
+                                  from.u8string() + "' does not exist"});
   }
 
   const Result<void> parent = ensure_parent(__func__, to);
@@ -170,7 +174,7 @@ Result<void> copy_file(const std::filesystem::path& from,
   if (destination_exists && !overwrite) {
     return Result<void>(Error{ErrorCode::kAlreadyExists,
                               std::string(__func__) + ": destination '" +
-                                  to.string() + "' exists"});
+                                  to.u8string() + "' exists"});
   }
   if (destination_exists) {
     // Some standard libraries (notably MinGW) do not honor
@@ -199,7 +203,7 @@ Result<void> move_file(const std::filesystem::path& from,
   if (!source_exists.value()) {
     return Result<void>(Error{ErrorCode::kNotFound,
                               std::string(__func__) + ": source '" +
-                                  from.string() + "' does not exist"});
+                                  from.u8string() + "' does not exist"});
   }
 
   const Result<void> parent = ensure_parent(__func__, to);
@@ -233,7 +237,7 @@ Result<void> remove_path(const std::filesystem::path& path) {
   if (!exists.value()) {
     return Result<void>(Error{ErrorCode::kNotFound,
                               std::string(__func__) + ": path '" +
-                                  path.string() + "' does not exist"});
+                                  path.u8string() + "' does not exist"});
   }
   std::error_code ec;
   // std::filesystem::remove() refuses to delete a non-empty directory, which
@@ -246,7 +250,7 @@ Result<void> remove_path(const std::filesystem::path& path) {
   if (!removed) {
     return Result<void>(Error{ErrorCode::kInvalidState,
                               std::string(__func__) + ": path '" +
-                                  path.string() + "' is a non-empty directory"});
+                                  path.u8string() + "' is a non-empty directory"});
   }
   return Result<void>();
 }
@@ -270,7 +274,7 @@ Result<void> copy_path(const std::filesystem::path& from,
   if (!source_exists.value()) {
     return Result<void>(Error{ErrorCode::kNotFound,
                               std::string(__func__) + ": source '" +
-                                  from.string() + "' does not exist"});
+                                  from.u8string() + "' does not exist"});
   }
 
   std::error_code ec;
@@ -291,7 +295,7 @@ Result<void> copy_path(const std::filesystem::path& from,
   if (destination_exists && !overwrite) {
     return Result<void>(Error{ErrorCode::kAlreadyExists,
                               std::string(__func__) + ": destination '" +
-                                  to.string() + "' exists"});
+                                  to.u8string() + "' exists"});
   }
   std::filesystem::create_directories(to, ec);
   if (ec) {
@@ -344,7 +348,7 @@ Result<std::vector<DirEntry>> list_directory(
     if (probe_ec) {
       return Result<std::vector<DirEntry>>(platform_error(
           ErrorCode::kIo,
-          std::string(__func__) + ": cannot inspect '" + directory.string() +
+          std::string(__func__) + ": cannot inspect '" + directory.u8string() +
               "'",
           probe_ec));
     }
@@ -352,7 +356,7 @@ Result<std::vector<DirEntry>> list_directory(
     // created, the other never can.
     return Result<std::vector<DirEntry>>(
         Error{ErrorCode::kNotFound,
-              std::string(__func__) + ": '" + directory.string() +
+              std::string(__func__) + ": '" + directory.u8string() +
                   "' does not exist"});
   }
 
@@ -362,13 +366,13 @@ Result<std::vector<DirEntry>> list_directory(
   if (ec) {
     return Result<std::vector<DirEntry>>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot inspect '" + directory.string() + "'",
+        std::string(__func__) + ": cannot inspect '" + directory.u8string() + "'",
         ec));
   }
   if (!std::filesystem::is_directory(status)) {
     return Result<std::vector<DirEntry>>(
         Error{ErrorCode::kInvalidArgument,
-              std::string(__func__) + ": '" + directory.string() +
+              std::string(__func__) + ": '" + directory.u8string() +
                   "' is not a directory"});
   }
 
@@ -376,7 +380,7 @@ Result<std::vector<DirEntry>> list_directory(
   if (ec) {
     return Result<std::vector<DirEntry>>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot open '" + directory.string() + "'",
+        std::string(__func__) + ": cannot open '" + directory.u8string() + "'",
         ec));
   }
 

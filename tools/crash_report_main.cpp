@@ -1,3 +1,4 @@
+#include "foundation/system/command_line.hpp"
 #include "foundation/system/file.hpp"
 #include "platform/crash_analyzer.hpp"
 #include "platform/crash_handler.hpp"
@@ -44,8 +45,11 @@ int main(int argc, char** argv) {
   bool latest = false;
   std::filesystem::path latest_dir{"."};
 
-  for (int index = 1; index < argc; ++index) {
-    const std::string argument = argv[index];
+  // See foundation/system/command_line.hpp: argv bytes are not a valid path.
+  const foundation::CommandLine line = foundation::command_line(argc, argv);
+
+  for (std::size_t index = 1; index < line.size(); ++index) {
+    const std::string& argument = line.text[index];
     if (argument == "-h" || argument == "--help") {
       print_usage();
       return 0;
@@ -60,21 +64,26 @@ int main(int argc, char** argv) {
     }
     if (argument == "--latest") {
       latest = true;
-      if (index + 1 < argc && argv[index + 1][0] != '-') {
-        latest_dir = argv[++index];
+      const std::size_t next = index + 1;
+      if (next < line.size() && !line.text[next].empty() &&
+          line.text[next][0] != '-') {
+        latest_dir = line.paths[next];
+        index = next;
       }
       continue;
     }
     if (argument == "--html" || argument == "--json") {
-      if (index + 1 >= argc) {
+      const std::size_t next = index + 1;
+      if (next >= line.size()) {
         std::fprintf(stderr, "missing value for %s\n", argument.c_str());
         return 2;
       }
       if (argument == "--html") {
-        html = argv[++index];
+        html = line.paths[next];
       } else {
-        json = argv[++index];
+        json = line.paths[next];
       }
+      index = next;
       continue;
     }
     if (!argument.empty() && argument[0] == '-') {
@@ -86,13 +95,13 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "only one dump can be analyzed at a time\n");
       return 2;
     }
-    dump = argument;
+    dump = line.paths[index];
   }
 
   if (latest) {
     auto newest = platform::latest_crash_dump(latest_dir);
     if (!newest.ok()) {
-      std::fprintf(stderr, "no dump in %s\n", latest_dir.string().c_str());
+      std::fprintf(stderr, "no dump in %s\n", latest_dir.u8string().c_str());
       return 1;
     }
     dump = newest.value();
@@ -121,22 +130,22 @@ int main(int argc, char** argv) {
     const foundation::Result<void> written =
         platform::write_html_report(report.value(), target);
     if (!written) {
-      std::fprintf(stderr, "cannot write %s: %s\n", target.string().c_str(),
+      std::fprintf(stderr, "cannot write %s: %s\n", target.u8string().c_str(),
                    written.error().message.c_str());
       return 1;
     }
-    std::printf("\nHTML report: %s\n", target.string().c_str());
+    std::printf("\nHTML report: %s\n", target.u8string().c_str());
   }
 
   if (!json.empty()) {
     const foundation::Result<void> written = foundation::atomic_write(
         json, platform::render_json_report(report.value()));
     if (!written) {
-      std::fprintf(stderr, "cannot write %s: %s\n", json.string().c_str(),
+      std::fprintf(stderr, "cannot write %s: %s\n", json.u8string().c_str(),
                    written.error().message.c_str());
       return 1;
     }
-    std::printf("JSON report: %s\n", json.string().c_str());
+    std::printf("JSON report: %s\n", json.u8string().c_str());
   }
   return 0;
 }

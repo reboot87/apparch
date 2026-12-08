@@ -124,7 +124,7 @@ foundation::Result<void> FileBrowser::navigate(
   if (!loaded) {
     last_error_ = loaded.error().message;
     if (logger_) {
-      logger_->warn(APPARCH_HERE, "cannot open {}: {}", target.string().c_str(),
+      logger_->warn(APPARCH_HERE, "cannot open {}: {}", target.u8string().c_str(),
                     last_error_.c_str());
     }
   }
@@ -137,7 +137,7 @@ foundation::Result<void> FileBrowser::refresh() {
     last_error_ = reloaded.error().message;
     if (logger_) {
       logger_->warn(APPARCH_HERE, "cannot refresh {}: {}",
-                    current_.string().c_str(), last_error_.c_str());
+                    current_.u8string().c_str(), last_error_.c_str());
     }
   }
   return reloaded;
@@ -226,7 +226,7 @@ foundation::Result<void> FileBrowser::create_folder(std::string_view name) {
     return foundation::Result<void>(with_context(__func__, created.error()));
   }
   if (logger_) {
-    logger_->info(APPARCH_HERE, "created {}", target.string().c_str());
+    logger_->info(APPARCH_HERE, "created {}", target.u8string().c_str());
   }
   return refresh();
 }
@@ -250,7 +250,7 @@ foundation::Result<void> FileBrowser::create_file(std::string_view name) {
     return foundation::Result<void>(with_context(__func__, created.error()));
   }
   if (logger_) {
-    logger_->info(APPARCH_HERE, "created {}", target.string().c_str());
+    logger_->info(APPARCH_HERE, "created {}", target.u8string().c_str());
   }
   return refresh();
 }
@@ -278,8 +278,8 @@ foundation::Result<void> FileBrowser::rename_entry(
     return foundation::Result<void>(with_context(__func__, renamed.error()));
   }
   if (logger_) {
-    logger_->info(APPARCH_HERE, "renamed {} -> {}", source.string().c_str(),
-                  target.string().c_str());
+    logger_->info(APPARCH_HERE, "renamed {} -> {}", source.u8string().c_str(),
+                  target.u8string().c_str());
   }
   return refresh();
 }
@@ -291,7 +291,7 @@ foundation::Result<void> FileBrowser::remove_entry(
     return foundation::Result<void>(with_context(__func__, removed.error()));
   }
   if (logger_) {
-    logger_->info(APPARCH_HERE, "removed {}", target.string().c_str());
+    logger_->info(APPARCH_HERE, "removed {}", target.u8string().c_str());
   }
   return refresh();
 }
@@ -312,8 +312,8 @@ foundation::Result<void> FileBrowser::copy_into(
     return foundation::Result<void>(with_context(__func__, copied.error()));
   }
   if (logger_) {
-    logger_->info(APPARCH_HERE, "copied {} -> {}", source.string().c_str(),
-                  target.string().c_str());
+    logger_->info(APPARCH_HERE, "copied {} -> {}", source.u8string().c_str(),
+                  target.u8string().c_str());
   }
   // Copying into the folder being shown must be visible immediately; copying
   // somewhere else leaves the current listing untouched.
@@ -345,8 +345,8 @@ foundation::Result<void> FileBrowser::move_into(
     return foundation::Result<void>(with_context(__func__, moved.error()));
   }
   if (logger_) {
-    logger_->info(APPARCH_HERE, "moved {} -> {}", source.string().c_str(),
-                  target.string().c_str());
+    logger_->info(APPARCH_HERE, "moved {} -> {}", source.u8string().c_str(),
+                  target.u8string().c_str());
   }
   return target_directory == current_ ? refresh() : foundation::Result<void>();
 }
@@ -359,7 +359,7 @@ foundation::Result<void> FileBrowser::remove_empty_directory(
   }
   if (logger_) {
     logger_->info(APPARCH_HERE, "removed empty directory {}",
-                  target.string().c_str());
+                  target.u8string().c_str());
   }
   return refresh();
 }

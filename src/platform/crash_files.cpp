@@ -187,7 +187,7 @@ bool write_sidecar(const std::filesystem::path& dump_path,
   root.set("app_name", foundation::JsonValue(current.app_name));
   root.set("app_version", foundation::JsonValue(current.app_version));
   root.set("reason", foundation::JsonValue(std::string(reason)));
-  root.set("dump", foundation::JsonValue(dump_path.filename().string()));
+  root.set("dump", foundation::JsonValue(dump_path.filename().u8string()));
   root.set("created_at",
            foundation::JsonValue(foundation::iso8601(foundation::unix_millis())));
   root.set("backend",

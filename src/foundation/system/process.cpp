@@ -102,7 +102,7 @@ Result<std::string> process_name() {
   if (!path) {
     return Result<std::string>(path.error());
   }
-  return Result<std::string>(path.value().filename().string());
+  return Result<std::string>(path.value().filename().u8string());
 }
 
 std::optional<unsigned> hardware_concurrency() noexcept {
@@ -210,7 +210,9 @@ Result<ProcessResult> run_process(const std::filesystem::path& executable,
   }
 
 #if defined(_WIN32)
-  std::wstring command_line = quote_argument(widen_utf8(executable.string()));
+  // native() is already UTF-16 here; going through a narrow string would
+  // decode with the ANSI code page on MSVC and corrupt non-ASCII directories.
+  std::wstring command_line = quote_argument(executable.native());
   for (const std::string& argument : arguments) {
     command_line.push_back(L' ');
     command_line += quote_argument(widen_utf8(argument));
@@ -267,12 +269,12 @@ Result<ProcessResult> run_process(const std::filesystem::path& executable,
         start_error == ERROR_PATH_NOT_FOUND) {
       return Result<ProcessResult>(
           Error{ErrorCode::kNotFound,
-                std::string(__func__) + ": '" + executable.string() +
+                std::string(__func__) + ": '" + executable.u8string() +
                     "' does not exist"});
     }
     return Result<ProcessResult>(platform_error(
         ErrorCode::kIo,
-        std::string(__func__) + ": cannot start '" + executable.string() + "'",
+        std::string(__func__) + ": cannot start '" + executable.u8string() + "'",
         std::error_code(static_cast<int>(start_error),
                         std::system_category())));
   }

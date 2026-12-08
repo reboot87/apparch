@@ -9,6 +9,7 @@
 
 #include "application/file_browser.hpp"
 #include "foundation/diagnostics/log.hpp"
+#include "foundation/system/command_line.hpp"
 #include "ui/app.hpp"
 
 namespace {
@@ -22,7 +23,7 @@ void print_usage() {
 }
 
 int list_directory(const apparch::application::FileBrowser& browser) {
-  std::printf("%s\n", browser.current().string().c_str());
+  std::printf("%s\n", browser.current().u8string().c_str());
   for (const apparch::application::FileEntry& entry : browser.entries()) {
     std::printf("%-40s %10s  %s%s\n", entry.name.c_str(),
                 entry.size_text.c_str(), entry.modified_text.c_str(),
@@ -42,8 +43,12 @@ int main(int argc, char** argv) {
   bool list_mode = false;
   std::filesystem::path start;
 
-  for (int index = 1; index < argc; ++index) {
-    const std::string argument = argv[index];
+  // See foundation/system/command_line.hpp: argv bytes are not a valid path.
+  const apparch::foundation::CommandLine line =
+      apparch::foundation::command_line(argc, argv);
+
+  for (std::size_t index = 1; index < line.size(); ++index) {
+    const std::string& argument = line.text[index];
     if (argument == "--list") {
       list_mode = true;
     } else if (argument == "--help" || argument == "-h") {
@@ -54,7 +59,7 @@ int main(int argc, char** argv) {
       print_usage();
       return 1;
     } else {
-      start = argument;
+      start = line.paths[index];
     }
   }
 
