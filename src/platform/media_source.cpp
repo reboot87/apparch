@@ -149,7 +149,7 @@ class MfMediaSource final : public MediaSource {
  private:
   MfMediaSource() = default;
 
-  bool copy_video(IMFSample* sample, VideoFrame& frame) const;
+  bool copy_video(IMFSample* sample, MediaFrame& frame) const;
   void copy_audio(IMFSample* sample, AudioFrame& frame) const;
   void refresh_video_format();
 
@@ -182,7 +182,7 @@ foundation::Result<std::unique_ptr<MediaSource>> MfMediaSource::create(
   if (!std::filesystem::exists(path, probe)) {
     return foundation::Result<std::unique_ptr<MediaSource>>(
         foundation::Error{foundation::ErrorCode::kNotFound,
-                          std::string(__func__) + ": '" + path.string() +
+                          std::string(__func__) + ": '" + path.u8string() +
                               "' does not exist"});
   }
 
@@ -205,7 +205,7 @@ foundation::Result<std::unique_ptr<MediaSource>> MfMediaSource::create(
   if (FAILED(status)) {
     return foundation::Result<std::unique_ptr<MediaSource>>(
         hresult_error(__func__, status,
-                      "cannot open '" + path.string() + "'"));
+                      "cannot open '" + path.u8string() + "'"));
   }
 
   // Duration comes from the presentation descriptor, not from the last sample.
@@ -314,7 +314,7 @@ foundation::Result<std::unique_ptr<MediaSource>> MfMediaSource::create(
   if (!source->info_.has_video && !source->info_.has_audio) {
     return foundation::Result<std::unique_ptr<MediaSource>>(
         foundation::Error{foundation::ErrorCode::kUnsupported,
-                          std::string(__func__) + ": '" + path.string() +
+                          std::string(__func__) + ": '" + path.u8string() +
                               "' has no decodable audio or video stream"});
   }
 
@@ -334,7 +334,7 @@ foundation::Result<std::unique_ptr<MediaSource>> MfMediaSource::create(
       std::unique_ptr<MediaSource>(std::move(source)));
 }
 
-bool MfMediaSource::copy_video(IMFSample* sample, VideoFrame& frame) const {
+bool MfMediaSource::copy_video(IMFSample* sample, MediaFrame& frame) const {
   ComPtr<IMFMediaBuffer> buffer;
   if (FAILED(sample->ConvertToContiguousBuffer(&buffer))) return false;
 

@@ -112,6 +112,7 @@ enable_testing()
 # module they came from.
 add_executable(apparch_tests
   tests/test_main.cpp
+  tests/test_domain.cpp
   tests/test_foundation_core.cpp
   tests/test_foundation_text.cpp
   tests/test_foundation_system.cpp

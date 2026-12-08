@@ -44,6 +44,7 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 | `system/file.hpp` | 全部返回 `Result`：`read_file` / `write_file` / `atomic_write` + copy/move/remove/`file_size`/`file_exists` + `list_directory`（`DirEntry`：名字/大小/是否目录/修改时间）+ `walk_directory`（递归遍历，`WalkOptions` 控制深度/符号链接/是否含目录，子目录失败进 `errors` 不中断）。不存在返回 `kNotFound`，类型不对返回 `kInvalidArgument`，其余失败返回 `kIo` 并带平台码文本 |
 | `system/error_text.hpp` | `system_error_text` / `last_system_error` / `platform_error`：平台错误码与 UTF-8 文本 |
 | `system/path.hpp` | `ensure_dir` / `absolute_lexical` / `executable_dir` 返回 `Result`；`home_dir` 返回 `optional`（HOME 可能不存在，属"结果可能不存在"而非失败）+ expand_home / `data_dir` |
+| `system/command_line.hpp` | `command_line(argc, argv)` → `CommandLine{text, paths}`：两个视图按索引对齐。Windows 从 `GetCommandLineW`/`CommandLineToArgvW` 读取，POSIX 直接用 argv；所有工具的入口必须用 `paths[i]` 构造路径 |
 | `system/env.hpp` | `get_env`：跨平台环境变量读取（MSVC 用 `_dupenv_s` 避开 C4996） |
 | `system/process.hpp` | `process_id` / `hardware_concurrency` 返回 `optional`；`executable_path` / `process_name` 返回 `Result`（失败带平台码文本）；`run_process` 启动子进程并捕获 stdout/stderr/退出码，支持工作目录与输出上限（POSIX 下 exec 失败表现为退出码 127） |
 | `system/mmap.hpp` | `MappedFile`：只读整文件内存映射（Windows `CreateFileMapping` / POSIX `mmap`），移动语义，空文件合法，缺失 `kNotFound` |
@@ -99,6 +100,14 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 - **不要用 `error_code::message()` 生成 UTF-8 文本**：MinGW 上它走 ANSI 代码页，
   中文系统会返回 GBK 字节，日志/窗口/崩溃报告里就是乱码。统一走
   `system_error_text()`（Windows 用 `FormatMessageW` 转 UTF-8）。
+- **路径进文本一律用 `u8string()`，不要用 `string()`**：MSVC 的 `path::string()`
+  走活动代码页，中文路径到日志/UI/JSON/崩溃报告里就是乱码甚至抛异常；POSIX 上
+  两者等价。反过来，**文本要变回路径时不能用 `u8string()` 拼**（MSVC 会把 UTF-8
+  当 ANSI 解码），用 `path /=` / `path +=` 在路径空间拼接，见 `file.cpp` 的临时文件
+  和 `log_builtin.cpp` 的日志轮转。
+- **命令行参数不直接进 `std::filesystem::path`**：Windows 的 `argv` 是活动代码页
+  字节，而 MinGW 的窄字符集是 UTF-8，中文文件名会在构造 path 时抛
+  `filesystem_error`。入口统一用 `foundation::command_line(argc, argv).paths[i]`。
 - `system_error_text()` 只处理 `system_category()`；第三方自己的 category 假定文本
   本来就是 UTF-8，直接返回。
 - `to_string(ErrorCode)` 返回稳定英文 token（`"io"` / `"not_found"`），供日志、
@@ -220,10 +229,22 @@ apparch_plugin_entry(void) {
 
 | 层 | 位置 | 说明 |
 |---|---|---|
-| 解码 | `src/platform/media_source.hpp` | `MediaSource` / `MediaSample`，Windows 用 Media Foundation Source Reader 异步回调输出 RGB32 视频和 PCM s16 音频，读取超时返回 `kTimeout`，避免坏文件阻塞线程；其他平台 `kUnsupported`。无第三方依赖 |
+| 公共数据 | `src/platform/media_types.hpp` | `MediaFrame` / `AudioFrame` / `MediaInfo` / `MediaSample` / `SampleKind`：纯数据、零平台句柄，解码、编排、界面三层共用。任何层都可以 include，不会带进 `MediaSource` / `AudioOutput` 端口 |
+| 解码 | `src/platform/media_source.hpp` | `MediaSource` 端口，Windows 用 Media Foundation Source Reader 异步回调输出 RGB32 视频和 PCM s16 音频，读取超时返回 `kTimeout`，避免坏文件阻塞线程；其他平台 `kUnsupported`。无第三方依赖 |
 | 音频输出 | `src/platform/audio_output.hpp` | `AudioOutput`，Windows 用 WASAPI 共享模式 + `AUTOCONVERTPCM`，`position_ms()` 作为视频主时钟，`ISimpleAudioVolume` 控制音量；其他平台 `kUnsupported` |
+| 同步策略 | `src/domain/playback.hpp` | `PlaybackState`、`SyncPolicy`、`decide_frame()`：纯函数，无时钟、无队列、无 IO。丢帧与等待规则可以穷举测试，不依赖解码器；`application::PlaybackState` 是它的别名 |
 | 播放状态机 | `src/application/media_player.hpp` | `MediaPlayer`：打开/播放/暂停/停止/seek/音量/进度，解码线程按音频时钟（含设备缓冲补偿）调度视频帧，落后超过容差且已有更新帧时跳帧，可注入 fake 源做单元测试 |
-| 界面 | `src/ui/win32/media_player_win32.cpp` | 视频区 + 打开/播放/暂停/停止/进度/时间/音量，空格播放暂停、左右键 ±5 秒、Ctrl+O 打开；非 Windows 为 stub |
+| 视图模型 | 同上，`PlayerView` | 播放器推给界面的全部渲染数据：状态、位置、时长、`duration_known` / `seekable`、音量、`session` 令牌、媒体名、`mm:ss` 文本。界面只把这些字段赋给控件 |
+| 界面 | `src/ui/win32/media_player_win32.cpp` | 纯渲染 + 动作转发：视频区、按钮、进度、时间、音量；空格播放暂停、左右键 ±5 秒、Ctrl+O 打开。只调用 open/play/pause/stop/seek/set_volume 与 `session()`，不调用 `state()` / `position_ms()` / `duration_ms()` |
+
+界面职责约定：不得出现 `if (player->state() == ...)` 这类业务判断，需要状态时读最近一次
+`PlayerView`；`session` 由播放器在 open/seek/stop 时递增，界面只比较不生成，用来丢弃
+seek 前已入队的旧帧。时间格式化、媒体名拼接也由播放器完成，界面只做字符串显示。
+
+类型可见性约定：**数据可以上浮，端口不能上浮**。纯数据（`MediaFrame`）任何层都可以 include；
+端口（`MediaSource` / `AudioOutput`）只出现在 platform 内部和 application 的实现文件里，公共头
+用前向声明。判断标准是"拿到这个类型后能不能绕过编排层做事"：只能读像素就可以上浮，
+能 `MediaSource::open()` 直接开媒体就不行。
 | 入口 | `tools/media_player_main.cpp` | `apparch_player [文件]` 打开窗口；`apparch_player --info 文件` 无界面打印媒体信息 |
 
 已知边界：无字幕、无播放列表、无硬件加速解码；跳帧只丢弃过期视频帧，

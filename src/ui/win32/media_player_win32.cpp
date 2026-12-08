@@ -1,8 +1,9 @@
 // Win32 view for application::MediaPlayer.
 //
-// The window owns no playback logic: it forwards commands to MediaPlayer and
-// receives decoded frames through callbacks. Callbacks only queue frames and
-// post a message; all window updates happen on the UI thread.
+// The window owns no playback logic and no playback state: it forwards
+// commands to MediaPlayer, applies the PlayerView it receives to its widgets,
+// and draws the frames it is handed. Callbacks only queue data and post a
+// message; all window updates happen on the UI thread.
 
 #include "ui/app.hpp"
 
@@ -16,7 +17,6 @@
 #include <wrl/client.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -34,8 +34,7 @@ using win32::widen;
 using Microsoft::WRL::ComPtr;
 
 constexpr UINT kFrameMessage = WM_APP + 1;
-constexpr UINT kStateMessage = WM_APP + 2;
-constexpr UINT_PTR kTimerId = 1;
+constexpr UINT kViewMessage = WM_APP + 2;
 
 constexpr int kOpenButton = 1001;
 constexpr int kPlayButton = 1002;
@@ -77,7 +76,7 @@ class VideoRenderer final {
     valid_ = create_render_target();
   }
 
-  void update(const platform::VideoFrame& frame) {
+  void update(const platform::MediaFrame& frame) {
     if (!valid_ || frame.width <= 0 || frame.height <= 0) return;
     if (!ensure_texture(frame.width, frame.height)) return;
 
@@ -330,9 +329,20 @@ struct ViewState {
   std::unique_ptr<VideoRenderer> renderer;
 
   std::mutex frame_mutex;
-  std::deque<platform::VideoFrame> pending_frames;
-  platform::VideoFrame current_frame;
-  std::atomic<std::uint64_t> seek_generation{0};
+  std::deque<platform::MediaFrame> pending_frames;
+  platform::MediaFrame current_frame;
+  // Session token the window currently accepts frames for. Read from the player
+  // right after open/seek; frames from any other session are dropped.
+  std::uint64_t expected_session = 0;
+
+  std::mutex view_mutex;
+  application::PlayerView pending_view;
+  bool has_pending_view = false;
+  // Latest view applied to the widgets. This is the only playback state the
+  // window reads; it never queries the player for status.
+  application::PlayerView view;
+  std::wstring shown_media_name;
+
   bool slider_dragging = false;
 };
 
@@ -341,29 +351,17 @@ ViewState* view_from_window(HWND window) {
       GetWindowLongPtrW(window, GWLP_USERDATA));
 }
 
-// Frames posted before a seek belong to the old media position. Bump the
-// generation so those messages are ignored when they reach the UI thread.
+// Drops frames already queued for painting. Rejecting frames produced before a
+// seek is the session token's job; this only clears the local buffer.
 void clear_frames(ViewState& view) {
-  view.seek_generation.fetch_add(1, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(view.frame_mutex);
     view.pending_frames.clear();
   }
-  view.current_frame = platform::VideoFrame{};
+  view.current_frame = platform::MediaFrame{};
   if (view.video != nullptr) {
     InvalidateRect(view.video, nullptr, TRUE);
   }
-}
-
-std::wstring format_time(std::int64_t milliseconds) {
-  const std::int64_t seconds =
-      std::max<std::int64_t>(0, milliseconds) / 1000;
-  const std::int64_t minutes = seconds / 60;
-  const int rest = static_cast<int>(seconds % 60);
-  std::wstring text = std::to_wstring(minutes);
-  text += rest < 10 ? L":0" : L":";
-  text += std::to_wstring(rest);
-  return text;
 }
 
 bool pick_file(HWND owner, std::filesystem::path& selected) {
@@ -387,32 +385,37 @@ void show_error(HWND owner, const std::string& text) {
 }
 
 void open_file(ViewState& view, const std::filesystem::path& path) {
-  clear_frames(view);
   const foundation::Result<void> opened = view.player->open(path);
   if (!opened.ok()) {
     show_error(view.window, opened.error().message);
     return;
   }
   view.path = path;
-  const std::wstring title = view.title + L" — " + path.filename().wstring();
-  SetWindowTextW(view.window, title.c_str());
-  SendMessageW(view.timeline, TBM_SETPOS, TRUE, 0);
-  SetWindowTextW(view.time_label, L"00:00 / 00:00");
+  // open() bumped the session; accept only frames from the new one. The
+  // widgets are refreshed by the view push that install() triggers, not here.
+  view.expected_session = view.player->session();
+  clear_frames(view);
 }
 
 void request_seek(ViewState& view, std::int64_t target) {
-  clear_frames(view);
   const foundation::Result<void> moved = view.player->seek(target);
   if (!moved.ok()) {
     show_error(view.window, moved.error().message);
+    return;
   }
+  // Read the new token on this thread, before the decoder can post anything
+  // for it, so frames queued for the old position are rejected on arrival.
+  view.expected_session = view.player->session();
+  clear_frames(view);
 }
 
 void seek_to_slider(ViewState& view) {
+  if (!view.view.duration_known) {
+    return;
+  }
   const int tick = static_cast<int>(
       SendMessageW(view.timeline, TBM_GETPOS, 0, 0));
-  const std::int64_t duration = view.player->duration_ms();
-  request_seek(view, duration * tick / 1000);
+  request_seek(view, view.view.duration_ms * tick / 1000);
 }
 
 void layout(ViewState& view, int width, int height) {
@@ -433,7 +436,7 @@ void layout(ViewState& view, int width, int height) {
 // Fallback for machines without D3D11: still letterbox, but GDI scaling is
 // noticeably softer and more expensive than the GPU path.
 void paint_frame_gdi(HDC device, HWND window,
-                     const platform::VideoFrame& frame) {
+                     const platform::MediaFrame& frame) {
   RECT area{};
   GetClientRect(window, &area);
   const HBRUSH black = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
@@ -500,20 +503,30 @@ LRESULT CALLBACK VideoWndProc(HWND window, UINT message, WPARAM wparam,
   return DefWindowProcW(window, message, wparam, lparam);
 }
 
+// Pure assignment: every value comes from the view the player pushed. Nothing
+// here queries the player or decides what state it is in.
 void update_controls(ViewState& view) {
-  const application::PlaybackState playback_state = view.player->state();
+  const application::PlayerView& state = view.view;
   SetWindowTextW(view.play_button,
-                 playback_state == application::PlaybackState::kPlaying ? L"暂停" : L"播放");
-  const std::int64_t position = view.player->position_ms();
-  const std::int64_t duration = view.player->duration_ms();
-  if (!view.slider_dragging && duration > 0) {
+                 state.state == application::PlaybackState::kPlaying ? L"暂停"
+                                                                    : L"播放");
+  if (!view.slider_dragging && state.duration_known && state.duration_ms > 0) {
     const int tick = static_cast<int>(
-        std::min<std::int64_t>(1000, position * 1000 / duration));
+        std::min<std::int64_t>(1000,
+                               state.position_ms * 1000 / state.duration_ms));
     SendMessageW(view.timeline, TBM_SETPOS, TRUE, tick);
   }
   const std::wstring label =
-      format_time(position) + L" / " + format_time(duration);
+      widen(state.position_text) + L" / " + widen(state.duration_text);
   SetWindowTextW(view.time_label, label.c_str());
+
+  const std::wstring media = widen(state.media_name);
+  if (media != view.shown_media_name) {
+    view.shown_media_name = media;
+    const std::wstring caption =
+        media.empty() ? view.title : view.title + L" — " + media;
+    SetWindowTextW(view.window, caption.c_str());
+  }
 }
 
 LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
@@ -560,18 +573,17 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
         GetModuleHandleW(nullptr), nullptr);
     SendMessageW(view->volume, TBM_SETRANGE, TRUE, MAKELONG(0, 100));
     SendMessageW(view->volume, TBM_SETPOS, TRUE, 100);
-    SetTimer(window, kTimerId, 200, nullptr);
     return 0;
   }
 
   ViewState* view = view_from_window(window);
 
   if (message == kFrameMessage && view != nullptr) {
-    if (view->seek_generation.load(std::memory_order_relaxed) !=
-        static_cast<std::uint64_t>(wparam)) {
+    // Frames from an older session were produced before the last seek/open.
+    if (static_cast<std::uint64_t>(wparam) != view->expected_session) {
       return 0;
     }
-    platform::VideoFrame latest;
+    platform::MediaFrame latest;
     {
       std::lock_guard<std::mutex> lock(view->frame_mutex);
       if (view->pending_frames.empty()) {
@@ -589,15 +601,19 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
     return 0;
   }
 
-  if (message == kStateMessage) {
+  if (message == kViewMessage) {
     if (view != nullptr) {
-      update_controls(*view);
-    }
-    return 0;
-  }
-
-  if (message == WM_TIMER) {
-    if (view != nullptr) {
+      {
+        std::lock_guard<std::mutex> lock(view->view_mutex);
+        if (!view->has_pending_view) {
+          return 0;
+        }
+        view->view = std::move(view->pending_view);
+        view->has_pending_view = false;
+      }
+      // Keep the frame filter in sync even for changes the window did not
+      // initiate itself (end of stream, error, stop from a menu).
+      view->expected_session = view->view.session;
       update_controls(*view);
     }
     return 0;
@@ -641,7 +657,7 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
         open_file(*view, chosen);
       }
     } else if (command == kPlayButton) {
-      if (view->player->state() == application::PlaybackState::kPlaying) {
+      if (view->view.state == application::PlaybackState::kPlaying) {
         view->player->pause();
       } else {
         const foundation::Result<void> started = view->player->play();
@@ -649,11 +665,11 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
           show_error(window, started.error().message);
         }
       }
-      update_controls(*view);
+      // Controls follow the view push; no manual refresh here.
     } else if (command == kStopButton) {
-      clear_frames(*view);
       view->player->stop();
-      update_controls(*view);
+      view->expected_session = view->player->session();
+      clear_frames(*view);
     } else if (command == kMenuExit) {
       PostQuitMessage(0);
     }
@@ -663,12 +679,11 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
   if (message == WM_KEYDOWN && view != nullptr) {
     const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     if (wparam == VK_SPACE) {
-      if (view->player->state() == application::PlaybackState::kPlaying) {
+      if (view->view.state == application::PlaybackState::kPlaying) {
         view->player->pause();
       } else {
         view->player->play();
       }
-      update_controls(*view);
       return 0;
     }
     if (control && wparam == 'O') {
@@ -680,7 +695,7 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
     }
     if (wparam == VK_LEFT || wparam == VK_RIGHT) {
       const std::int64_t step = wparam == VK_LEFT ? -5000 : 5000;
-      request_seek(*view, view->player->position_ms() + step);
+      request_seek(*view, view->view.position_ms + step);
       return 0;
     }
   }
@@ -689,7 +704,6 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
     if (view != nullptr) {
       view->renderer.reset();
     }
-    KillTimer(window, kTimerId);
     PostQuitMessage(0);
     return 0;
   }
@@ -750,24 +764,32 @@ int run_media_player(application::MediaPlayer& player,
     return 1;
   }
 
-  player.set_video_frame_handler([window](platform::VideoFrame frame) {
+  player.set_video_frame_handler(
+      [window](platform::MediaFrame frame, std::uint64_t session) {
+        auto* target = view_from_window(window);
+        if (target == nullptr) {
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> lock(target->frame_mutex);
+          // Only the newest frame matters: older ones would only be overwritten
+          // before the UI thread can paint them.
+          target->pending_frames.clear();
+          target->pending_frames.push_back(std::move(frame));
+        }
+        PostMessageW(window, kFrameMessage, static_cast<WPARAM>(session), 0);
+      });
+  player.set_view_handler([window](const application::PlayerView& state) {
     auto* target = view_from_window(window);
     if (target == nullptr) {
       return;
     }
-    std::uint64_t generation = 0;
     {
-      std::lock_guard<std::mutex> lock(target->frame_mutex);
-      generation = target->seek_generation.load(std::memory_order_relaxed);
-      // Only the newest frame matters: older ones would only be overwritten
-      // before the UI thread can paint them.
-      target->pending_frames.clear();
-      target->pending_frames.push_back(std::move(frame));
+      std::lock_guard<std::mutex> lock(target->view_mutex);
+      target->pending_view = state;
+      target->has_pending_view = true;
     }
-    PostMessageW(window, kFrameMessage, static_cast<WPARAM>(generation), 0);
-  });
-  player.set_state_handler([window](application::PlaybackState) {
-    PostMessageW(window, kStateMessage, 0, 0);
+    PostMessageW(window, kViewMessage, 0, 0);
   });
 
   if (!view.path.empty()) {
@@ -781,7 +803,7 @@ int run_media_player(application::MediaPlayer& player,
   }
 
   player.set_video_frame_handler(nullptr);
-  player.set_state_handler(nullptr);
+  player.set_view_handler(nullptr);
   DestroyMenu(menu);
   return static_cast<int>(message.wParam);
 }

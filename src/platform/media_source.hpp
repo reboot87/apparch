@@ -3,51 +3,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
-#include <vector>
 
 #include "foundation/core/result.hpp"
+#include "platform/media_types.hpp"
 
 namespace apparch::platform {
-
-// A decoded video frame. `pixels` is top-down RGB32 (BGRA byte order, which is
-// what both GDI and D3D expect on Windows), tightly packed at width * 4 bytes
-// per row.
-struct VideoFrame {
-  std::vector<std::uint8_t> pixels;
-  int width = 0;
-  int height = 0;
-  std::int64_t timestamp_ms = 0;
-};
-
-// A decoded audio frame: interleaved signed 16-bit PCM.
-struct AudioFrame {
-  std::vector<std::uint8_t> samples;
-  int sample_rate = 0;
-  int channels = 0;
-  std::int64_t timestamp_ms = 0;
-};
-
-struct MediaInfo {
-  std::int64_t duration_ms = 0;
-  int width = 0;
-  int height = 0;
-  int sample_rate = 0;
-  int channels = 0;
-  bool has_video = false;
-  bool has_audio = false;
-};
-
-enum class SampleKind { kVideo, kAudio, kEndOfStream, kTimeout };
-
-// A synchronous read_next() can still return kTimeout while an asynchronous
-// decode is pending. Callers just continue their loop; this keeps a damaged
-// source from blocking a UI thread that needs to join the decoder.
-
-struct MediaSample {
-  SampleKind kind = SampleKind::kEndOfStream;
-  VideoFrame video;
-  AudioFrame audio;
-};
 
 // A decoded media file. Samples come back in stream order, so one thread can
 // drive playback with a single loop:

@@ -73,7 +73,8 @@ APPARCH_TEST_CASE("media player playback") {
 
   application::MediaPlayer player(std::make_unique<FakeMediaSource>(),
                                   std::make_unique<FakeAudioOutput>());
-  player.set_video_frame_handler([&](const platform::VideoFrame& frame) {
+  player.set_video_frame_handler([&](const platform::MediaFrame& frame,
+                                    std::uint64_t /*session*/) {
     std::lock_guard<std::mutex> lock(log_mutex);
     frames->push_back(frame.timestamp_ms);
   });
@@ -110,7 +111,8 @@ APPARCH_TEST_CASE("media player tolerates async decode timeouts") {
   std::mutex log_mutex;
   application::MediaPlayer player(std::make_unique<TimeoutMediaSource>(),
                                   std::make_unique<FakeAudioOutput>());
-  player.set_video_frame_handler([&](const platform::VideoFrame& frame) {
+  player.set_video_frame_handler([&](const platform::MediaFrame& frame,
+                                    std::uint64_t /*session*/) {
     std::lock_guard<std::mutex> lock(log_mutex);
     frames->push_back(frame.timestamp_ms);
   });
@@ -127,7 +129,8 @@ APPARCH_TEST_CASE("media player keeps audio flowing while video is late") {
   std::mutex log_mutex;
   application::MediaPlayer player(std::make_unique<FakeLateVideoSource>(),
                                   std::make_unique<FakeAudioOutput>());
-  player.set_video_frame_handler([&](const platform::VideoFrame& frame) {
+  player.set_video_frame_handler([&](const platform::MediaFrame& frame,
+                                    std::uint64_t /*session*/) {
     std::lock_guard<std::mutex> lock(log_mutex);
     frames->push_back(frame.timestamp_ms);
   });
@@ -146,7 +149,8 @@ APPARCH_TEST_CASE("media player drops stale video frames") {
     application::MediaPlayer player(std::make_unique<FakeBurstVideoSource>(),
                                     std::make_unique<FakeAudioOutput>());
     player.set_frame_drop_enabled(enabled);
-    player.set_video_frame_handler([&](const platform::VideoFrame& frame) {
+    player.set_video_frame_handler([&](const platform::MediaFrame& frame,
+                                    std::uint64_t /*session*/) {
       std::lock_guard<std::mutex> lock(log_mutex);
       frames->push_back(frame.timestamp_ms);
     });
@@ -194,7 +198,7 @@ APPARCH_TEST_CASE("media player seeks without reopening audio") {
   application::MediaPlayer player(std::make_unique<FakeMediaSource>(),
                                   std::move(audio));
   player.set_video_frame_handler(
-      [&](const platform::VideoFrame&) { ++frames; });
+      [&](const platform::MediaFrame&, std::uint64_t /*session*/) { ++frames; });
 
   APPARCH_CHECK(player.play().ok());
   APPARCH_CHECK_EQ(audio_observer->open_count(), 1);
@@ -250,7 +254,8 @@ APPARCH_TEST_CASE("media player seek stop and volume") {
 
   application::MediaPlayer player(std::make_unique<FakeMediaSource>(),
                                   std::move(audio));
-  player.set_video_frame_handler([&](const platform::VideoFrame& frame) {
+  player.set_video_frame_handler([&](const platform::MediaFrame& frame,
+                                    std::uint64_t /*session*/) {
     std::lock_guard<std::mutex> lock(log_mutex);
     frames->push_back(frame.timestamp_ms);
   });
@@ -285,4 +290,56 @@ APPARCH_TEST_CASE("media player seek stop and volume") {
   player.stop();
   APPARCH_CHECK_EQ(player.position_ms(), std::int64_t(0));
   APPARCH_CHECK(player.state() == application::PlaybackState::kStopped);
+}
+
+// The view is the only thing a front end should render from: it must carry the
+// state, ready-to-display text, and a session token that matches the frames.
+APPARCH_TEST_CASE("media player publishes view and session tokens") {
+  application::MediaPlayer player(std::make_unique<FakeMediaSource>(),
+                                  std::make_unique<FakeAudioOutput>());
+
+  std::mutex mutex;
+  std::vector<application::PlayerView> views;
+  std::vector<std::uint64_t> frame_sessions;
+  player.set_view_handler([&](const application::PlayerView& state) {
+    std::lock_guard<std::mutex> lock(mutex);
+    views.push_back(state);
+  });
+  player.set_video_frame_handler(
+      [&](const platform::MediaFrame&, std::uint64_t session) {
+        std::lock_guard<std::mutex> lock(mutex);
+        frame_sessions.push_back(session);
+      });
+
+  // install() already bumped the session once.
+  const std::uint64_t initial_session = player.session();
+  APPARCH_CHECK(initial_session > 0);
+
+  APPARCH_CHECK(player.play().ok());
+  APPARCH_CHECK(wait_for_state(player, application::PlaybackState::kEnded));
+
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    APPARCH_CHECK(!views.empty());
+    APPARCH_CHECK(!frame_sessions.empty());
+    if (!views.empty()) {
+      const application::PlayerView& last = views.back();
+      APPARCH_CHECK(last.state == application::PlaybackState::kEnded);
+      APPARCH_CHECK(last.duration_known);
+      APPARCH_CHECK(!last.position_text.empty());
+      APPARCH_CHECK_EQ(last.duration_text, std::string("0:00"));
+      APPARCH_CHECK_EQ(last.session, initial_session);
+    }
+    // Frames produced before any seek carry the session the view expects.
+    for (const std::uint64_t session : frame_sessions) {
+      APPARCH_CHECK_EQ(session, initial_session);
+    }
+  }
+
+  // A seek invalidates queued frames by bumping the token.
+  APPARCH_CHECK(player.seek(200).ok());
+  APPARCH_CHECK(player.session() != initial_session);
+
+  player.set_view_handler(nullptr);
+  player.set_video_frame_handler(nullptr);
 }

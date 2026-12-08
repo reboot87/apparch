@@ -6,24 +6,62 @@
 #include <memory>
 #include <string>
 
+#include "domain/playback.hpp"
 #include "foundation/core/result.hpp"
 #include "foundation/diagnostics/log.hpp"
-#include "platform/audio_output.hpp"
-#include "platform/media_source.hpp"
+#include "platform/media_types.hpp"
+
+// The ports themselves are only needed by the implementation and by callers
+// that inject a fake (tests). Forward-declaring them keeps decoder and audio
+// backend headers out of every translation unit that includes this one.
+namespace apparch::platform {
+class AudioOutput;
+class MediaSource;
+}  // namespace apparch::platform
 
 namespace apparch::application {
 
-enum class PlaybackState { kStopped, kPlaying, kPaused, kEnded, kError };
+// The state machine's vocabulary lives in the domain layer; the alias keeps
+// existing callers (views, tests) spelled the same way.
+using PlaybackState = domain::PlaybackState;
+
+// Everything a view needs to paint itself. The player fills this in; a view
+// assigns the fields to its widgets and must not read playback state through
+// the query methods below (those exist for tests and one-off diagnostics).
+struct PlayerView {
+  PlaybackState state = PlaybackState::kStopped;
+  std::int64_t position_ms = 0;
+  std::int64_t duration_ms = 0;
+  // A network stream may not know its length up front.
+  bool duration_known = false;
+  // False when the source cannot be repositioned (live or unseekable stream).
+  bool seekable = true;
+  double volume = 1.0;
+  bool has_video = false;
+  bool has_audio = false;
+  // Bumped on open/seek/stop. Frames carry the session they belong to, so a
+  // view can drop frames posted before the last seek without knowing anything
+  // about playback state.
+  std::uint64_t session = 0;
+  // Display name of the current source, without any window decoration.
+  std::string media_name;
+  // Ready-to-display clock strings: "mm:ss", and "--:--" when unknown.
+  std::string position_text;
+  std::string duration_text;
+  std::string error;
+};
 
 // Application-level player state machine. It owns the decoding thread and the
-// audio sink; views only call these methods and receive video frames through a
-// callback, so the same player can be driven by a GUI or by unit tests.
+// audio sink; views only call the action methods, receive a PlayerView for
+// their widgets and frames for their renderer, so the same player can be driven
+// by a GUI or by unit tests.
 class MediaPlayer final {
  public:
-  // Takes the frame by value so a view can move the pixels into its own
-  // renderer instead of copying a multi-megabyte buffer.
-  using VideoFrameHandler = std::function<void(platform::VideoFrame frame)>;
+  // Frames carry the session they were produced for; see PlayerView::session.
+  using VideoFrameHandler = std::function<void(platform::MediaFrame frame,
+                                               std::uint64_t session)>;
   using StateHandler = std::function<void(PlaybackState state)>;
+  using ViewHandler = std::function<void(const PlayerView& view)>;
 
   explicit MediaPlayer(foundation::LoggerPtr logger = nullptr);
 
@@ -51,6 +89,13 @@ class MediaPlayer final {
   void set_volume(double volume);
   double volume() const noexcept;
 
+  // Snapshot of what a view should show right now.
+  PlayerView view() const;
+
+  // Token of the current playback session; compare it against the session that
+  // arrives with each frame. Bumped by open(), seek() and stop().
+  std::uint64_t session() const noexcept;
+
   PlaybackState state() const noexcept;
   std::int64_t position_ms() const noexcept;
   std::int64_t duration_ms() const noexcept;
@@ -70,6 +115,9 @@ class MediaPlayer final {
   // onto its own message loop (e.g. PostMessage) before touching controls.
   void set_video_frame_handler(VideoFrameHandler handler);
   void set_state_handler(StateHandler handler);
+  // Pushed on every state change and, at most every 100 ms, while the position
+  // advances. This is the only thing a view should render from.
+  void set_view_handler(ViewHandler handler);
 
  private:
   struct Impl;

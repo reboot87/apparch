@@ -9,23 +9,34 @@
 #include <utility>
 
 #include "foundation/diagnostics/log_format.hpp"
+// The ports are forward-declared in the public header; Impl owns them, so the
+// implementation needs their complete definitions.
+#include "platform/audio_output.hpp"
+#include "platform/media_source.hpp"
 
 namespace apparch::application {
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// A frame this far behind the audio clock is stale: showing it would lag the
-// sound. The tolerance is deliberately larger than a single frame interval so
-// normal clock jitter and a short decode burst do not cause visible drops.
-constexpr std::int64_t kLateFrameToleranceMs = 50;
-// Some sources emit one bogus frame far in the future after a long seek.
-// Never show it; normal decode lead is far below this.
-constexpr std::int64_t kMaxFrameLeadMs = 2000;
+// Frame scheduling thresholds live in domain::SyncPolicy; see domain/playback.hpp.
 
 foundation::Error invalid_state(const char* function, std::string_view what) {
   return foundation::Error{foundation::ErrorCode::kInvalidState,
                            std::string(function) + ": " + std::string(what)};
+}
+
+// "mm:ss". Lives here rather than in a view so every front end shows the same
+// format and the view has nothing left to compute.
+std::string format_clock(std::int64_t milliseconds) {
+  const std::int64_t total_seconds =
+      std::max<std::int64_t>(0, milliseconds) / 1000;
+  const std::int64_t minutes = total_seconds / 60;
+  const int seconds = static_cast<int>(total_seconds % 60);
+  std::string text = std::to_string(minutes);
+  text += seconds < 10 ? ":0" : ":";
+  text += std::to_string(seconds);
+  return text;
 }
 
 }  // namespace
@@ -53,7 +64,7 @@ struct MediaPlayer::Impl {
   std::string last_error;
   bool audio_opened = false;
   bool audio_paused = false;
-  bool frame_drop_enabled = true;
+  domain::SyncPolicy sync_policy;
   std::uint64_t dropped_frames = 0;
   // While playing, seek() only records the target and returns; the playback
   // thread applies it after the current read finishes so a blocking decoder
@@ -61,11 +72,63 @@ struct MediaPlayer::Impl {
   std::optional<std::int64_t> pending_seek;
   VideoFrameHandler video_handler;
   StateHandler state_handler;
+  ViewHandler view_handler;
   std::thread playback_thread;
+
+  // Bumped by open/seek/stop. Every frame and every PlayerView carries it, so a
+  // view can drop stale frames by comparing tokens instead of inventing its own
+  // generation counter.
+  std::uint64_t session = 0;
+  std::string media_name;
+  Clock::time_point last_view_push{};
 
   void join_thread() {
     if (playback_thread.joinable()) {
       playback_thread.join();
+    }
+  }
+
+  // Must be called with `mutex` held.
+  PlayerView make_view_locked() const {
+    PlayerView result;
+    result.state = state;
+    result.position_ms = state == PlaybackState::kPlaying
+                             ? std::max(position, clock_ms_locked())
+                             : position;
+    result.duration_ms = duration;
+    result.duration_known = duration > 0;
+    // A source without a known length cannot be repositioned reliably.
+    result.seekable = duration > 0;
+    result.volume = volume;
+    result.has_video = has_video;
+    result.has_audio = has_audio;
+    result.session = session;
+    result.media_name = media_name;
+    result.position_text = format_clock(result.position_ms);
+    result.duration_text =
+        result.duration_known ? format_clock(duration) : "--:--";
+    result.error = last_error;
+    return result;
+  }
+
+  // Pushes the view to whoever is rendering. Forced pushes happen on state
+  // changes; position updates are throttled so a fast decode loop does not
+  // flood the view's message queue. Never call this with `mutex` held.
+  void publish_view(bool force) {
+    PlayerView snapshot;
+    ViewHandler handler;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      const Clock::time_point now = Clock::now();
+      if (!force && now - last_view_push < std::chrono::milliseconds(100)) {
+        return;
+      }
+      last_view_push = now;
+      snapshot = make_view_locked();
+      handler = view_handler;
+    }
+    if (handler) {
+      handler(snapshot);
     }
   }
 
@@ -86,6 +149,7 @@ struct MediaPlayer::Impl {
       state = value;
     }
     notify(value);
+    publish_view(true);
   }
 
   void fail(const foundation::Error& error) {
@@ -98,6 +162,7 @@ struct MediaPlayer::Impl {
       logger->error(APPARCH_HERE, "媒体播放失败: {}", error.message);
     }
     notify(PlaybackState::kError);
+    publish_view(true);
   }
 
   // Must be called with `mutex` held.
@@ -150,49 +215,46 @@ struct MediaPlayer::Impl {
     // A video frame must not block the loop: the audio clock only advances
     // while more audio is written. Hold the frame and keep draining audio
     // until it is due, then hand it to the view.
-    std::deque<platform::VideoFrame> pending_videos;
+    std::deque<platform::MediaFrame> pending_videos;
 
     auto deliver_due = [this, &pending_videos](bool force) {
       for (;;) {
         if (pending_videos.empty()) {
           return;
         }
-        platform::VideoFrame frame;
+        platform::MediaFrame frame;
         VideoFrameHandler handler;
+        std::uint64_t frame_session = 0;
         {
           std::lock_guard<std::mutex> lock(mutex);
           if (state != PlaybackState::kPlaying) {
             return;
           }
           const std::int64_t now = schedule_clock_ms_locked();
-          // Skip stale frames only while a newer one is already queued. The
-          // last available frame is still shown so the view never goes black.
-          if (frame_drop_enabled && pending_videos.size() > 1 &&
-              pending_videos.front().timestamp_ms + kLateFrameToleranceMs <
-                  now) {
+          // All sync rules live in the domain layer so they can be tested
+          // without a decoder, a clock or a queue.
+          const domain::FrameDecision decision =
+              domain::decide_frame(pending_videos.front().timestamp_ms, now,
+                                   pending_videos.size(), sync_policy, force);
+          if (decision == domain::FrameDecision::kDropStale ||
+              decision == domain::FrameDecision::kDropFuture) {
             pending_videos.pop_front();
             ++dropped_frames;
             continue;
           }
-          // A sample far ahead of the audio clock cannot belong to the current
-          // position (seen after long seeks on some MP4 sources). Drop it
-          // instead of flashing an unrelated frame.
-          if (pending_videos.front().timestamp_ms > now + kMaxFrameLeadMs) {
-            pending_videos.pop_front();
-            ++dropped_frames;
-            continue;
-          }
-          if (!force && now < pending_videos.front().timestamp_ms) {
+          if (decision == domain::FrameDecision::kWait) {
             return;
           }
           frame = std::move(pending_videos.front());
           pending_videos.pop_front();
           position = std::max(position, frame.timestamp_ms);
           handler = video_handler;
+          frame_session = session;
         }
         if (handler) {
-          handler(std::move(frame));
+          handler(std::move(frame), frame_session);
         }
+        publish_view(false);
       }
     };
 
@@ -280,12 +342,12 @@ struct MediaPlayer::Impl {
         if (audio && has_audio) {
           {
             std::lock_guard<std::mutex> lock(mutex);
-            if (frame_drop_enabled) {
+            if (sync_policy.drop_enabled) {
               const std::int64_t now = schedule_clock_ms_locked();
               // The incoming frame is newer, so nothing needs the stale ones.
               while (!pending_videos.empty() &&
                      pending_videos.front().timestamp_ms +
-                             kLateFrameToleranceMs <
+                             sync_policy.late_tolerance_ms <
                          now) {
                 pending_videos.pop_front();
                 ++dropped_frames;
@@ -320,12 +382,16 @@ struct MediaPlayer::Impl {
           position = std::max(position, clock_ms_locked());
         }
         deliver_due(false);
+        // Audio is what advances the clock, so this is the main position
+        // update path. Throttled inside publish_view.
+        publish_view(false);
       }
     }
   }
 
   void install(std::unique_ptr<platform::MediaSource> new_source,
-               std::unique_ptr<platform::AudioOutput> new_audio) {
+               std::unique_ptr<platform::AudioOutput> new_audio,
+               std::string name) {
     {
       std::lock_guard<std::mutex> lock(mutex);
       state = PlaybackState::kStopped;
@@ -347,8 +413,11 @@ struct MediaPlayer::Impl {
       pending_seek.reset();
       audio_opened = false;
       audio_paused = false;
+      media_name = std::move(name);
+      ++session;
     }
     notify(PlaybackState::kStopped);
+    publish_view(true);
   }
 };
 
@@ -359,7 +428,7 @@ MediaPlayer::MediaPlayer(std::unique_ptr<platform::MediaSource> source,
                          std::unique_ptr<platform::AudioOutput> audio,
                          foundation::LoggerPtr logger)
     : impl_(new Impl(std::move(logger))) {
-  impl_->install(std::move(source), std::move(audio));
+  impl_->install(std::move(source), std::move(audio), {});
 }
 
 MediaPlayer::~MediaPlayer() {
@@ -389,7 +458,12 @@ foundation::Result<void> MediaPlayer::open(
     return foundation::Result<void>(created.error());
   }
 
-  impl_->install(std::move(opened.value()), std::move(audio));
+  // u8string(), not string(): on Windows the latter returns the active code
+  // page, while every consumer of PlayerView::media_name (and the logger)
+  // expects UTF-8. A Chinese file name would otherwise reach the view as
+  // mojibake.
+  impl_->install(std::move(opened.value()), std::move(audio),
+                 path.filename().u8string());
   return foundation::Result<void>();
 }
 
@@ -445,6 +519,7 @@ foundation::Result<void> MediaPlayer::play() {
 
   impl_->playback_thread = std::thread([this]() { impl_->playback_loop(); });
   impl_->notify(PlaybackState::kPlaying);
+  impl_->publish_view(true);
   return foundation::Result<void>();
 }
 
@@ -468,6 +543,7 @@ void MediaPlayer::pause() {
     impl_->audio_paused = true;
   }
   impl_->notify(PlaybackState::kPaused);
+  impl_->publish_view(true);
 }
 
 void MediaPlayer::stop() {
@@ -475,6 +551,8 @@ void MediaPlayer::stop() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->state = PlaybackState::kStopped;
     impl_->pending_seek.reset();
+    // Frames already queued in the view belong to the old session.
+    ++impl_->session;
   }
   impl_->join_thread();
   if (impl_->source != nullptr) {
@@ -494,11 +572,13 @@ void MediaPlayer::stop() {
     impl_->audio_paused = false;
   }
   impl_->notify(PlaybackState::kStopped);
+  impl_->publish_view(true);
 }
 
 foundation::Result<void> MediaPlayer::seek(std::int64_t position_ms) {
   PlaybackState previous = PlaybackState::kStopped;
   std::int64_t target = 0;
+  bool deferred = false;
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->source == nullptr) {
@@ -513,16 +593,27 @@ foundation::Result<void> MediaPlayer::seek(std::int64_t position_ms) {
     impl_->wall_base = target;
     impl_->wall_epoch = Clock::now();
     impl_->dropped_frames = 0;
+    // Invalidates every frame the view may still be holding. Bumped here on the
+    // calling thread, so the caller can read session() right after seek()
+    // returns and discard queued frames before the decoder even wakes up.
+    ++impl_->session;
 
     // While playing, hand the target to the decoder thread and return. A
     // synchronous join would block the UI for as long as ReadSample takes on
     // a sparse or damaged file (several seconds on some MP4s).
     if (previous == PlaybackState::kPlaying) {
       impl_->pending_seek = target;
-      return foundation::Result<void>();
+      deferred = true;
+    } else {
+      impl_->state = PlaybackState::kStopped;
     }
-    impl_->state = PlaybackState::kStopped;
   }
+
+  if (deferred) {
+    impl_->publish_view(true);
+    return foundation::Result<void>();
+  }
+
   impl_->join_thread();
 
   foundation::Result<void> moved = impl_->source->seek(target);
@@ -544,6 +635,7 @@ foundation::Result<void> MediaPlayer::seek(std::int64_t position_ms) {
     impl_->audio->pause();
   }
 
+  // change_state() publishes the view.
   impl_->change_state(previous == PlaybackState::kPaused
                           ? PlaybackState::kPaused
                           : PlaybackState::kStopped);
@@ -551,16 +643,29 @@ foundation::Result<void> MediaPlayer::seek(std::int64_t position_ms) {
 }
 
 void MediaPlayer::set_volume(double value) {
-  std::lock_guard<std::mutex> lock(impl_->mutex);
-  impl_->volume = std::max(0.0, std::min(1.0, value));
-  if (impl_->audio != nullptr) {
-    impl_->audio->set_volume(impl_->volume);
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->volume = std::max(0.0, std::min(1.0, value));
+    if (impl_->audio != nullptr) {
+      impl_->audio->set_volume(impl_->volume);
+    }
   }
+  impl_->publish_view(true);
 }
 
 double MediaPlayer::volume() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   return impl_->volume;
+}
+
+PlayerView MediaPlayer::view() const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->make_view_locked();
+}
+
+std::uint64_t MediaPlayer::session() const noexcept {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->session;
 }
 
 PlaybackState MediaPlayer::state() const noexcept {
@@ -598,12 +703,12 @@ bool MediaPlayer::has_audio() const noexcept {
 
 void MediaPlayer::set_frame_drop_enabled(bool enabled) noexcept {
   std::lock_guard<std::mutex> lock(impl_->mutex);
-  impl_->frame_drop_enabled = enabled;
+  impl_->sync_policy.drop_enabled = enabled;
 }
 
 bool MediaPlayer::frame_drop_enabled() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mutex);
-  return impl_->frame_drop_enabled;
+  return impl_->sync_policy.drop_enabled;
 }
 
 std::uint64_t MediaPlayer::dropped_frames() const noexcept {
@@ -619,6 +724,11 @@ void MediaPlayer::set_video_frame_handler(VideoFrameHandler handler) {
 void MediaPlayer::set_state_handler(StateHandler handler) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->state_handler = std::move(handler);
+}
+
+void MediaPlayer::set_view_handler(ViewHandler handler) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->view_handler = std::move(handler);
 }
 
 }  // namespace apparch::application
