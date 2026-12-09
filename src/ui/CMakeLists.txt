@@ -7,6 +7,7 @@ if(WIN32)
     win32/tools.cpp
     win32/media_player_win32.cpp
     win32/window_frame_cache.cpp
+    win32/net_console_win32.cpp
   )
 else()
   set(APPARCH_UI_SOURCE null/file_manager_null.cpp)

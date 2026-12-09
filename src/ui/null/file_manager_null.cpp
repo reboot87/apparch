@@ -34,4 +34,14 @@ int run_media_player(application::MediaPlayer& player,
   return 2;
 }
 
+int run_net_console(application::NetConsole& console,
+                    const NetConsoleOptions& options) {
+  std::fprintf(stderr, "%s: no GUI implementation on this platform yet.\n",
+               options.title.c_str());
+  std::fprintf(stderr, "transport: %s\n",
+               application::to_string(console.transport()));
+  std::fprintf(stderr, "try: apparch_net --serve <port> or --connect <host:port>\n");
+  return 2;
+}
+
 }  // namespace apparch::ui

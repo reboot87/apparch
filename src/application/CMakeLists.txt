@@ -3,6 +3,7 @@ add_library(apparch_application STATIC
   kv_note_repository.cpp
   file_browser.cpp
   media_player.cpp
+  net_console.cpp
 )
 
 target_include_directories(apparch_application PUBLIC "${CMAKE_SOURCE_DIR}/src")

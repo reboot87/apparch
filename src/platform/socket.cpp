@@ -1,0 +1,1025 @@
+#include "platform/socket.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace apparch::platform {
+namespace {
+
+using foundation::Error;
+using foundation::ErrorCode;
+using foundation::Result;
+
+#if defined(_WIN32)
+using SocketHandle = SOCKET;
+using SockLen = int;
+constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
+int socket_error() noexcept { return ::WSAGetLastError(); }
+void close_socket(SocketHandle handle) noexcept { ::closesocket(handle); }
+bool error_would_block(int code) noexcept {
+  return code == WSAEWOULDBLOCK || code == WSAEINPROGRESS;
+}
+bool error_interrupted(int code) noexcept { return code == WSAEINTR; }
+#else
+using SocketHandle = int;
+using SockLen = socklen_t;
+constexpr SocketHandle kInvalidSocket = -1;
+int socket_error() noexcept { return errno; }
+void close_socket(SocketHandle handle) noexcept { ::close(handle); }
+bool error_would_block(int code) noexcept {
+  return code == EAGAIN || code == EWOULDBLOCK || code == EINPROGRESS;
+}
+bool error_interrupted(int code) noexcept { return code == EINTR; }
+#endif
+
+// Winsock needs a process-wide start-up. std::call_once keeps it to one call;
+// the stack then stays loaded until exit, as it does in every other Windows
+// library.
+std::once_flag g_stack_once;
+bool g_stack_ok = false;
+
+bool ensure_stack() noexcept {
+#if defined(_WIN32)
+  std::call_once(g_stack_once, []() {
+    WSADATA data{};
+    g_stack_ok = ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  });
+  return g_stack_ok;
+#else
+  return true;
+#endif
+}
+
+// 1 ready, 0 timed out, -1 failed. timeout_ms < 0 waits forever.
+int wait_socket(SocketHandle handle, bool for_write, int timeout_ms) noexcept {
+  fd_set read_set;
+  fd_set write_set;
+  FD_ZERO(&read_set);
+  FD_ZERO(&write_set);
+  FD_SET(handle, for_write ? &write_set : &read_set);
+  timeval tv{};
+  timeval* tvp = nullptr;
+  if (timeout_ms >= 0) {
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = static_cast<long>((timeout_ms % 1000) * 1000);
+    tvp = &tv;
+  }
+  const int rc = ::select(static_cast<int>(handle) + 1,
+                          for_write ? nullptr : &read_set,
+                          for_write ? &write_set : nullptr, nullptr, tvp);
+  if (rc > 0) return 1;
+  if (rc == 0) return 0;
+  return error_interrupted(socket_error()) ? 1 : -1;
+}
+
+void set_non_blocking(SocketHandle handle) noexcept {
+#if defined(_WIN32)
+  u_long mode = 1;
+  ::ioctlsocket(handle, FIONBIO, &mode);
+#else
+  const int flags = ::fcntl(handle, F_GETFL, 0);
+  if (flags >= 0) ::fcntl(handle, F_SETFL, flags | O_NONBLOCK);
+#endif
+}
+
+void set_no_delay(SocketHandle handle) noexcept {
+  int on = 1;
+  ::setsockopt(handle, IPPROTO_TCP, TCP_NODELAY,
+               reinterpret_cast<const char*>(&on), sizeof(on));
+}
+
+void set_bind_reuse(SocketHandle handle) noexcept {
+  int on = 1;
+#if defined(_WIN32)
+  // Reuse-address on Windows lets another process steal the port, so fail fast
+  // instead: a port conflict should be visible, not silently shared.
+  ::setsockopt(handle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+               reinterpret_cast<const char*>(&on), sizeof(on));
+#else
+  ::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char*>(&on), sizeof(on));
+#endif
+}
+
+std::string numeric_host(const sockaddr_storage& storage, SockLen length) {
+  char text[NI_MAXHOST]{};
+  if (::getnameinfo(reinterpret_cast<const sockaddr*>(&storage), length, text,
+                    NI_MAXHOST, nullptr, 0, NI_NUMERICHOST) != 0) {
+    return {};
+  }
+  return text;
+}
+
+std::uint16_t port_of(const sockaddr_storage& storage) {
+  if (storage.ss_family == AF_INET) {
+    return ::ntohs(reinterpret_cast<const sockaddr_in*>(&storage)->sin_port);
+  }
+  if (storage.ss_family == AF_INET6) {
+    return ::ntohs(reinterpret_cast<const sockaddr_in6*>(&storage)->sin6_port);
+  }
+  return 0;
+}
+
+Endpoint endpoint_of(const sockaddr_storage& storage, SockLen length) {
+  Endpoint endpoint;
+  endpoint.host = numeric_host(storage, length);
+  endpoint.port = port_of(storage);
+  return endpoint;
+}
+
+// One candidate address plus its sockaddr length.
+struct ResolvedAddress {
+  sockaddr_storage storage{};
+  SockLen length = 0;
+};
+
+// Resolves host/port into every candidate address, in the order the resolver
+// prefers. `socktype` selects TCP or UDP so the same code serves connect, bind
+// and send.
+Result<std::vector<ResolvedAddress>> resolve_addresses(std::string_view host,
+                                                       std::uint16_t port,
+                                                       int socktype,
+                                                       bool passive) {
+  if (!ensure_stack()) {
+    return Error(ErrorCode::kNotConfigured,
+                 std::string(__func__) + ": network stack unavailable");
+  }
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = socktype;
+  hints.ai_flags = passive ? AI_PASSIVE : 0;
+  const std::string host_text(host);
+  const std::string service = std::to_string(port);
+
+  // "Listen on any address" means IPv4-any here, not IPv6-any. Winsock leaves
+  // IPV6_V6ONLY enabled for an AF_INET6 socket, so binding to "::" would accept
+  // ::1 and reject 127.0.0.1 -- a listener that looks fine and refuses every
+  // IPv4 client. Callers that really want IPv6 pass "::" explicitly.
+  if (passive && host_text.empty()) {
+    hints.ai_family = AF_INET;
+  }
+
+  addrinfo* found = nullptr;
+  const int rc = ::getaddrinfo(host_text.empty() ? nullptr : host_text.c_str(),
+                               service.c_str(), &hints, &found);
+  if (rc != 0 || found == nullptr) {
+    return Error(ErrorCode::kNotFound,
+                 std::string(__func__) + ": cannot resolve " +
+                     (host_text.empty() ? std::string("*") : host_text) + ":" +
+                     service);
+  }
+
+  std::vector<ResolvedAddress> addresses;
+  for (const addrinfo* entry = found; entry != nullptr; entry = entry->ai_next) {
+    if (entry->ai_addr == nullptr) continue;
+    ResolvedAddress resolved;
+    std::memcpy(&resolved.storage, entry->ai_addr,
+                static_cast<std::size_t>(entry->ai_addrlen));
+    resolved.length = static_cast<SockLen>(entry->ai_addrlen);
+    addresses.push_back(resolved);
+  }
+  ::freeaddrinfo(found);
+  if (addresses.empty()) {
+    return Error(ErrorCode::kNotFound,
+                 std::string(__func__) + ": no usable address for " +
+                     (host_text.empty() ? std::string("*") : host_text));
+  }
+  return addresses;
+}
+
+// First candidate only. Bind and send do not need the rest: a listener has one
+// family by definition, and a datagram goes to one address.
+Result<sockaddr_storage> resolve_address(std::string_view host,
+                                         std::uint16_t port, int socktype,
+                                         bool passive, SockLen* length) {
+  const Result<std::vector<ResolvedAddress>> addresses =
+      resolve_addresses(host, port, socktype, passive);
+  if (!addresses.ok()) return addresses.error();
+  *length = addresses.value().front().length;
+  return addresses.value().front().storage;
+}
+
+// Non-blocking byte pump over a connected socket. Shared by TCP connections and
+// POSIX IPC channels so the timeout and partial-write rules live in one place.
+class SocketStream {
+ public:
+  explicit SocketStream(SocketHandle handle) : handle_(handle) {
+    set_non_blocking(handle_);
+  }
+
+  ~SocketStream() { close(); }
+
+  SocketStream(const SocketStream&) = delete;
+  SocketStream& operator=(const SocketStream&) = delete;
+
+  Result<std::size_t> send(const void* data, std::size_t size) {
+    if (closed()) {
+      return Error(ErrorCode::kInvalidState,
+                   "SocketStream::send: stream already closed");
+    }
+    const char* bytes = static_cast<const char*>(data);
+    std::size_t sent = 0;
+    while (sent < size) {
+      const std::size_t chunk = std::min<std::size_t>(size - sent, 1U << 20U);
+      const int written =
+          ::send(handle_, bytes + sent, static_cast<int>(chunk), 0);
+      if (written > 0) {
+        sent += static_cast<std::size_t>(written);
+        continue;
+      }
+      const int code = socket_error();
+      if (error_interrupted(code)) continue;
+      if (error_would_block(code) && wait_socket(handle_, true, 5000) == 1) {
+        continue;
+      }
+      close();
+      return Error(ErrorCode::kIo, "SocketStream::send: write failed");
+    }
+    return sent;
+  }
+
+  IoResult receive(void* data, std::size_t capacity, int timeout_ms) {
+    if (closed()) return {IoStatus::kClosed, 0};
+    const std::size_t bounded = std::min<std::size_t>(
+        capacity, static_cast<std::size_t>(std::numeric_limits<int>::max()));
+    for (;;) {
+      const int read =
+          ::recv(handle_, static_cast<char*>(data), static_cast<int>(bounded), 0);
+      if (read > 0) return {IoStatus::kOk, static_cast<std::size_t>(read)};
+      if (read == 0) {
+        close();
+        return {IoStatus::kClosed, 0};
+      }
+      const int code = socket_error();
+      if (error_interrupted(code)) continue;
+      if (!error_would_block(code)) {
+        close();
+        return {IoStatus::kClosed, 0};
+      }
+      const int ready = wait_socket(handle_, false, timeout_ms);
+      if (ready == 0) return {IoStatus::kTimeout, 0};
+      if (ready < 0) {
+        close();
+        return {IoStatus::kClosed, 0};
+      }
+    }
+  }
+
+  void close() {
+    if (handle_ == kInvalidSocket) return;
+    // shutdown() first so the peer sees the close immediately instead of
+    // waiting for the next keepalive probe.
+#if defined(_WIN32)
+    ::shutdown(handle_, SD_BOTH);
+#else
+    ::shutdown(handle_, SHUT_RDWR);
+#endif
+    close_socket(handle_);
+    handle_ = kInvalidSocket;
+  }
+
+  bool closed() const { return handle_ == kInvalidSocket; }
+  SocketHandle handle() const { return handle_; }
+
+ private:
+  SocketHandle handle_ = kInvalidSocket;
+};
+
+class TcpConnectionImpl final : public TcpConnection {
+ public:
+  explicit TcpConnectionImpl(SocketHandle handle) : stream_(handle) {
+    sockaddr_storage storage{};
+    SockLen length = sizeof(storage);
+    if (::getpeername(handle, reinterpret_cast<sockaddr*>(&storage), &length) ==
+        0) {
+      peer_ = endpoint_of(storage, length);
+    }
+    length = sizeof(storage);
+    if (::getsockname(handle, reinterpret_cast<sockaddr*>(&storage), &length) ==
+        0) {
+      local_ = endpoint_of(storage, length);
+    }
+    set_no_delay(handle);
+  }
+
+  Result<std::size_t> send(const void* data, std::size_t size) override {
+    return stream_.send(data, size);
+  }
+
+  IoResult receive(void* data, std::size_t capacity, int timeout_ms) override {
+    return stream_.receive(data, capacity, timeout_ms);
+  }
+
+  void close() override { stream_.close(); }
+  bool closed() const override { return stream_.closed(); }
+
+  std::string peer_text() const override { return describe_endpoint(peer_); }
+
+  Endpoint peer() const override { return peer_; }
+  Endpoint local() const override { return local_; }
+
+ private:
+  SocketStream stream_;
+  Endpoint peer_;
+  Endpoint local_;
+};
+
+class TcpListenerImpl final : public TcpListener {
+ public:
+  TcpListenerImpl(SocketHandle handle, std::uint16_t port)
+      : handle_(handle), port_(port) {}
+
+  ~TcpListenerImpl() override { close(); }
+
+  AcceptResult accept(int timeout_ms) override {
+    AcceptResult result;
+    if (handle_ == kInvalidSocket) {
+      result.status = AcceptStatus::kFailed;
+      result.error = "TcpListener::accept: listener already closed";
+      return result;
+    }
+    const int ready = wait_socket(handle_, false, timeout_ms);
+    if (ready == 0) return result;
+    if (ready < 0) {
+      result.status = AcceptStatus::kFailed;
+      result.error = "TcpListener::accept: wait failed";
+      return result;
+    }
+    sockaddr_storage storage{};
+    SockLen length = sizeof(storage);
+    const SocketHandle client =
+        ::accept(handle_, reinterpret_cast<sockaddr*>(&storage), &length);
+    if (client == kInvalidSocket) {
+      const int code = socket_error();
+      if (error_interrupted(code) || error_would_block(code)) return result;
+      result.status = AcceptStatus::kFailed;
+      result.error = "TcpListener::accept: accept failed";
+      return result;
+    }
+    result.status = AcceptStatus::kAccepted;
+    result.connection = std::make_unique<TcpConnectionImpl>(client);
+    return result;
+  }
+
+  void close() override {
+    if (handle_ == kInvalidSocket) return;
+#if defined(_WIN32)
+    ::shutdown(handle_, SD_BOTH);
+#else
+    ::shutdown(handle_, SHUT_RDWR);
+#endif
+    close_socket(handle_);
+    handle_ = kInvalidSocket;
+  }
+
+  std::uint16_t port() const override { return port_; }
+
+ private:
+  SocketHandle handle_ = kInvalidSocket;
+  std::uint16_t port_ = 0;
+};
+
+class UdpSocketImpl final : public UdpSocket {
+ public:
+  UdpSocketImpl(SocketHandle handle, std::uint16_t port)
+      : handle_(handle), port_(port) {}
+
+  ~UdpSocketImpl() override { close(); }
+
+  Result<std::size_t> send_to(const Endpoint& to, const void* data,
+                              std::size_t size) override {
+    if (handle_ == kInvalidSocket) {
+      return Error(ErrorCode::kInvalidState,
+                   std::string(__func__) + ": socket already closed");
+    }
+    SockLen length = 0;
+    const Result<sockaddr_storage> address =
+        resolve_address(to.host, to.port, SOCK_DGRAM, false, &length);
+    if (!address.ok()) return address.error();
+    const int sent =
+        ::sendto(handle_, static_cast<const char*>(data),
+                 static_cast<int>(size), 0,
+                 reinterpret_cast<const sockaddr*>(&address.value()), length);
+    if (sent < 0) {
+      return Error(ErrorCode::kIo, std::string(__func__) + ": cannot send to " +
+                                       describe_endpoint(to));
+    }
+    return static_cast<std::size_t>(sent);
+  }
+
+  IoResult receive_from(void* data, std::size_t capacity, int timeout_ms,
+                        Endpoint* from) override {
+    if (handle_ == kInvalidSocket) return {IoStatus::kClosed, 0};
+    const int ready = wait_socket(handle_, false, timeout_ms);
+    if (ready == 0) return {IoStatus::kTimeout, 0};
+    if (ready < 0) return {IoStatus::kClosed, 0};
+    sockaddr_storage storage{};
+    SockLen length = sizeof(storage);
+    const std::size_t bounded = std::min<std::size_t>(
+        capacity, static_cast<std::size_t>(std::numeric_limits<int>::max()));
+    const int read = ::recvfrom(handle_, static_cast<char*>(data),
+                                static_cast<int>(bounded), 0,
+                                reinterpret_cast<sockaddr*>(&storage), &length);
+    if (read < 0) {
+      const int code = socket_error();
+      if (error_would_block(code) || error_interrupted(code)) {
+        return {IoStatus::kTimeout, 0};
+      }
+      return {IoStatus::kClosed, 0};
+    }
+    if (from != nullptr) *from = endpoint_of(storage, length);
+    return {IoStatus::kOk, static_cast<std::size_t>(read)};
+  }
+
+  void close() override {
+    if (handle_ == kInvalidSocket) return;
+    close_socket(handle_);
+    handle_ = kInvalidSocket;
+  }
+
+  std::uint16_t port() const override { return port_; }
+
+ private:
+  SocketHandle handle_ = kInvalidSocket;
+  std::uint16_t port_ = 0;
+};
+
+#if defined(_WIN32)
+
+std::wstring pipe_path(std::string_view name) {
+  std::wstring wide(L"\\\\.\\pipe\\apparch-");
+  wide.reserve(name.size() + 15);
+  for (const char character : name) {
+    wide.push_back(static_cast<wchar_t>(static_cast<unsigned char>(character)));
+  }
+  return wide;
+}
+
+// Named pipe channel with overlapped I/O. Overlapped is what makes a timeout
+// possible at all: a synchronous ReadFile on a pipe blocks until data arrives or
+// the peer closes, which would pin the worker thread.
+class PipeChannelImpl final : public ByteChannel {
+ public:
+  PipeChannelImpl(HANDLE pipe, std::string peer)
+      : pipe_(pipe), peer_(std::move(peer)) {
+    read_overlapped_.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    write_overlapped_.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  }
+
+  ~PipeChannelImpl() override { close(); }
+
+  Result<std::size_t> send(const void* data, std::size_t size) override {
+    if (pipe_ == INVALID_HANDLE_VALUE) {
+      return Error(ErrorCode::kInvalidState,
+                   std::string(__func__) + ": pipe already closed");
+    }
+    const char* bytes = static_cast<const char*>(data);
+    std::size_t sent = 0;
+    while (sent < size) {
+      const DWORD chunk =
+          static_cast<DWORD>(std::min<std::size_t>(size - sent, 1U << 20U));
+      ::ResetEvent(write_overlapped_.hEvent);
+      DWORD written = 0;
+      if (::WriteFile(pipe_, bytes + sent, chunk, &written,
+                      &write_overlapped_) == FALSE) {
+        if (::GetLastError() != ERROR_IO_PENDING ||
+            ::WaitForSingleObject(write_overlapped_.hEvent, 5000) !=
+                WAIT_OBJECT_0 ||
+            ::GetOverlappedResult(pipe_, &write_overlapped_, &written, FALSE) ==
+                FALSE) {
+          close();
+          return Error(ErrorCode::kIo,
+                       std::string(__func__) + ": pipe write failed");
+        }
+      }
+      if (written == 0) {
+        close();
+        return Error(ErrorCode::kIo,
+                     std::string(__func__) + ": pipe write made no progress");
+      }
+      sent += written;
+    }
+    return sent;
+  }
+
+  IoResult receive(void* data, std::size_t capacity, int timeout_ms) override {
+    if (pipe_ == INVALID_HANDLE_VALUE) return {IoStatus::kClosed, 0};
+    ::ResetEvent(read_overlapped_.hEvent);
+    DWORD read = 0;
+    if (::ReadFile(pipe_, data, static_cast<DWORD>(capacity), &read,
+                   &read_overlapped_) == FALSE) {
+      const DWORD code = ::GetLastError();
+      if (code == ERROR_BROKEN_PIPE || code == ERROR_PIPE_NOT_CONNECTED) {
+        close();
+        return {IoStatus::kClosed, 0};
+      }
+      if (code != ERROR_IO_PENDING) {
+        close();
+        return {IoStatus::kClosed, 0};
+      }
+      const DWORD wait = ::WaitForSingleObject(
+          read_overlapped_.hEvent,
+          timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms));
+      if (wait == WAIT_TIMEOUT) {
+        // CancelIoEx completes the operation with ERROR_OPERATION_ABORTED, and
+        // the OVERLAPPED must be drained before it can be reused.
+        ::CancelIoEx(pipe_, &read_overlapped_);
+        ::WaitForSingleObject(read_overlapped_.hEvent, INFINITE);
+        DWORD drained = 0;
+        ::GetOverlappedResult(pipe_, &read_overlapped_, &drained, FALSE);
+        return {IoStatus::kTimeout, 0};
+      }
+      if (::GetOverlappedResult(pipe_, &read_overlapped_, &read, FALSE) ==
+          FALSE) {
+        close();
+        return {IoStatus::kClosed, 0};
+      }
+    }
+    if (read == 0) {
+      close();
+      return {IoStatus::kClosed, 0};
+    }
+    return {IoStatus::kOk, read};
+  }
+
+  void close() override {
+    if (pipe_ == INVALID_HANDLE_VALUE) return;
+    ::CancelIoEx(pipe_, nullptr);
+    ::CloseHandle(pipe_);
+    pipe_ = INVALID_HANDLE_VALUE;
+    if (read_overlapped_.hEvent != nullptr) {
+      ::CloseHandle(read_overlapped_.hEvent);
+      read_overlapped_.hEvent = nullptr;
+    }
+    if (write_overlapped_.hEvent != nullptr) {
+      ::CloseHandle(write_overlapped_.hEvent);
+      write_overlapped_.hEvent = nullptr;
+    }
+  }
+
+  bool closed() const override { return pipe_ == INVALID_HANDLE_VALUE; }
+  std::string peer_text() const override { return peer_; }
+
+ private:
+  HANDLE pipe_ = INVALID_HANDLE_VALUE;
+  OVERLAPPED read_overlapped_{};
+  OVERLAPPED write_overlapped_{};
+  std::string peer_;
+};
+
+class PipeServerImpl final : public PipeServer {
+ public:
+  explicit PipeServerImpl(std::string name) : name_(std::move(name)) {
+    path_ = pipe_path(name_);
+  }
+
+  AcceptResult accept(int timeout_ms) override {
+    AcceptResult result;
+    if (closed_) {
+      result.status = AcceptStatus::kFailed;
+      result.error = "PipeServer::accept: server already closed";
+      return result;
+    }
+    // One fresh instance per accept. PIPE_UNLIMITED_INSTANCES keeps several
+    // clients connectable while this keeps the state machine trivial.
+    HANDLE pipe = ::CreateNamedPipeW(
+        path_.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES,
+        64U * 1024U, 64U * 1024U, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+      result.status = AcceptStatus::kFailed;
+      result.error = "PipeServer::accept: cannot create pipe " + name_;
+      return result;
+    }
+    OVERLAPPED overlapped{};
+    overlapped.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    BOOL connected = ::ConnectNamedPipe(pipe, &overlapped);
+    if (connected == FALSE) {
+      const DWORD code = ::GetLastError();
+      if (code == ERROR_PIPE_CONNECTED) {
+        connected = TRUE;
+      } else if (code == ERROR_IO_PENDING) {
+        const DWORD wait = ::WaitForSingleObject(
+            overlapped.hEvent,
+            timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms));
+        if (wait == WAIT_TIMEOUT) {
+          ::CancelIoEx(pipe, &overlapped);
+          ::WaitForSingleObject(overlapped.hEvent, INFINITE);
+          DWORD drained = 0;
+          ::GetOverlappedResult(pipe, &overlapped, &drained, FALSE);
+          ::CloseHandle(overlapped.hEvent);
+          ::CloseHandle(pipe);
+          return result;  // kTimeout
+        }
+        DWORD drained = 0;
+        connected = ::GetOverlappedResult(pipe, &overlapped, &drained, FALSE);
+      }
+    }
+    ::CloseHandle(overlapped.hEvent);
+    if (connected == FALSE) {
+      ::CloseHandle(pipe);
+      result.status = AcceptStatus::kFailed;
+      result.error = "PipeServer::accept: connect failed for " + name_;
+      return result;
+    }
+    result.status = AcceptStatus::kAccepted;
+    result.connection = std::make_unique<PipeChannelImpl>(pipe, "pipe:" + name_);
+    return result;
+  }
+
+  void close() override { closed_ = true; }
+
+ private:
+  std::string name_;
+  std::wstring path_;
+  bool closed_ = false;
+};
+
+Result<std::unique_ptr<ByteChannel>> connect_pipe(std::string_view name,
+                                                 int timeout_ms) {
+  const std::wstring path = pipe_path(name);
+  // WaitNamedPipe covers "the server has no instance waiting yet"; CreateFile
+  // then either succeeds or reports a real error.
+  if (timeout_ms > 0) {
+    ::WaitNamedPipeW(path.c_str(), static_cast<DWORD>(timeout_ms));
+  }
+  HANDLE pipe = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED,
+                              nullptr);
+  if (pipe == INVALID_HANDLE_VALUE) {
+    return Error(ErrorCode::kIo, std::string(__func__) + ": cannot open pipe " +
+                                     std::string(name));
+  }
+  return std::unique_ptr<ByteChannel>(
+      new PipeChannelImpl(pipe, "pipe:" + std::string(name)));
+}
+
+#else  // POSIX: a Unix domain socket plays the same role.
+
+std::string pipe_path(std::string_view name) {
+  return "/tmp/apparch-" + std::string(name) + ".sock";
+}
+
+class PipeChannelImpl final : public ByteChannel {
+ public:
+  PipeChannelImpl(SocketHandle handle, std::string peer)
+      : stream_(handle), peer_(std::move(peer)) {}
+
+  Result<std::size_t> send(const void* data, std::size_t size) override {
+    return stream_.send(data, size);
+  }
+
+  IoResult receive(void* data, std::size_t capacity, int timeout_ms) override {
+    return stream_.receive(data, capacity, timeout_ms);
+  }
+
+  void close() override { stream_.close(); }
+  bool closed() const override { return stream_.closed(); }
+  std::string peer_text() const override { return peer_; }
+
+ private:
+  SocketStream stream_;
+  std::string peer_;
+};
+
+class PipeServerImpl final : public PipeServer {
+ public:
+  PipeServerImpl(SocketHandle handle, std::string path)
+      : handle_(handle), path_(std::move(path)) {}
+
+  ~PipeServerImpl() override { close(); }
+
+  AcceptResult accept(int timeout_ms) override {
+    AcceptResult result;
+    if (handle_ == kInvalidSocket) {
+      result.status = AcceptStatus::kFailed;
+      result.error = "PipeServer::accept: server already closed";
+      return result;
+    }
+    const int ready = wait_socket(handle_, false, timeout_ms);
+    if (ready == 0) return result;
+    if (ready < 0) {
+      result.status = AcceptStatus::kFailed;
+      result.error = "PipeServer::accept: wait failed";
+      return result;
+    }
+    const SocketHandle client = ::accept(handle_, nullptr, nullptr);
+    if (client == kInvalidSocket) {
+      result.status = AcceptStatus::kFailed;
+      result.error = "PipeServer::accept: accept failed";
+      return result;
+    }
+    result.status = AcceptStatus::kAccepted;
+    result.connection = std::make_unique<PipeChannelImpl>(
+        client, "pipe:" + std::string(path_));
+    return result;
+  }
+
+  void close() override {
+    if (handle_ == kInvalidSocket) return;
+    close_socket(handle_);
+    handle_ = kInvalidSocket;
+    ::unlink(path_.c_str());
+  }
+
+ private:
+  SocketHandle handle_ = kInvalidSocket;
+  std::string path_;
+};
+
+Result<std::unique_ptr<ByteChannel>> connect_pipe(std::string_view name,
+                                                 int timeout_ms) {
+  const std::string path = pipe_path(name);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (path.size() >= sizeof(address.sun_path)) {
+    return Error(ErrorCode::kInvalidArgument,
+                 std::string(__func__) + ": pipe name too long");
+  }
+  std::memcpy(address.sun_path, path.c_str(), path.size());
+  const SocketHandle handle = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (handle == kInvalidSocket) {
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": cannot create socket");
+  }
+  if (::connect(handle, reinterpret_cast<sockaddr*>(&address),
+                sizeof(address)) != 0) {
+    close_socket(handle);
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": cannot connect to " + path);
+  }
+  set_no_delay(handle);
+  return std::unique_ptr<ByteChannel>(
+      new PipeChannelImpl(handle, "pipe:" + std::string(name)));
+}
+
+#endif
+
+}  // namespace
+
+bool network_available() { return ensure_stack(); }
+
+Result<std::string> resolve_host(std::string_view host) {
+  SockLen length = 0;
+  const Result<sockaddr_storage> address =
+      resolve_address(host, 0, SOCK_STREAM, false, &length);
+  if (!address.ok()) return address.error();
+  return numeric_host(address.value(), length);
+}
+
+std::string describe_endpoint(const Endpoint& endpoint) {
+  if (endpoint.host.find(':') != std::string::npos) {
+    return "[" + endpoint.host + "]:" + std::to_string(endpoint.port);
+  }
+  return (endpoint.host.empty() ? std::string("*") : endpoint.host) + ":" +
+         std::to_string(endpoint.port);
+}
+
+Result<Endpoint> parse_endpoint(std::string_view text) {
+  if (text.empty()) {
+    return Error(ErrorCode::kInvalidArgument,
+                 std::string(__func__) + ": empty endpoint");
+  }
+  Endpoint endpoint;
+  std::string_view port_text;
+  if (text.front() == '[') {
+    const std::size_t close = text.find(']');
+    if (close == std::string_view::npos || close + 1 >= text.size() ||
+        text[close + 1] != ':') {
+      return Error(ErrorCode::kInvalidArgument,
+                   std::string(__func__) + ": malformed IPv6 endpoint");
+    }
+    endpoint.host = std::string(text.substr(1, close - 1));
+    port_text = text.substr(close + 2);
+  } else {
+    const std::size_t colon = text.rfind(':');
+    if (colon == std::string_view::npos) {
+      port_text = text;  // bare port: listen on every address
+    } else {
+      endpoint.host = std::string(text.substr(0, colon));
+      port_text = text.substr(colon + 1);
+    }
+  }
+  if (port_text.empty() ||
+      !std::all_of(port_text.begin(), port_text.end(), [](char character) {
+        return character >= '0' && character <= '9';
+      })) {
+    return Error(ErrorCode::kInvalidArgument,
+                 std::string(__func__) + ": port is not a number");
+  }
+  const unsigned long port = std::stoul(std::string(port_text));
+  if (port > 65535UL) {
+    return Error(ErrorCode::kInvalidArgument,
+                 std::string(__func__) + ": port out of range");
+  }
+  endpoint.port = static_cast<std::uint16_t>(port);
+  return endpoint;
+}
+
+Result<std::unique_ptr<TcpListener>> TcpListener::bind(const Endpoint& endpoint,
+                                                       int backlog) {
+  SockLen length = 0;
+  const Result<sockaddr_storage> address = resolve_address(
+      endpoint.host, endpoint.port, SOCK_STREAM, true, &length);
+  if (!address.ok()) return address.error();
+  const SocketHandle handle =
+      ::socket(reinterpret_cast<const sockaddr*>(&address.value())->sa_family,
+               SOCK_STREAM, IPPROTO_TCP);
+  if (handle == kInvalidSocket) {
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": cannot create socket");
+  }
+  set_bind_reuse(handle);
+  if (::bind(handle, reinterpret_cast<const sockaddr*>(&address.value()),
+             length) != 0) {
+    close_socket(handle);
+    return Error(ErrorCode::kIo, std::string(__func__) + ": cannot bind " +
+                                     describe_endpoint(endpoint));
+  }
+  if (::listen(handle, backlog) != 0) {
+    close_socket(handle);
+    return Error(ErrorCode::kIo, std::string(__func__) + ": cannot listen on " +
+                                     describe_endpoint(endpoint));
+  }
+  sockaddr_storage bound{};
+  SockLen bound_length = sizeof(bound);
+  if (::getsockname(handle, reinterpret_cast<sockaddr*>(&bound),
+                    &bound_length) != 0) {
+    close_socket(handle);
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": cannot read bound port");
+  }
+  set_non_blocking(handle);
+  return std::unique_ptr<TcpListener>(
+      new TcpListenerImpl(handle, port_of(bound)));
+}
+
+Result<std::unique_ptr<UdpSocket>> UdpSocket::bind(const Endpoint& endpoint) {
+  SockLen length = 0;
+  const Result<sockaddr_storage> address =
+      resolve_address(endpoint.host, endpoint.port, SOCK_DGRAM, true, &length);
+  if (!address.ok()) return address.error();
+  const SocketHandle handle =
+      ::socket(reinterpret_cast<const sockaddr*>(&address.value())->sa_family,
+               SOCK_DGRAM, IPPROTO_UDP);
+  if (handle == kInvalidSocket) {
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": cannot create socket");
+  }
+  set_bind_reuse(handle);
+  if (::bind(handle, reinterpret_cast<const sockaddr*>(&address.value()),
+             length) != 0) {
+    close_socket(handle);
+    return Error(ErrorCode::kIo, std::string(__func__) + ": cannot bind " +
+                                     describe_endpoint(endpoint));
+  }
+  sockaddr_storage bound{};
+  SockLen bound_length = sizeof(bound);
+  if (::getsockname(handle, reinterpret_cast<sockaddr*>(&bound),
+                    &bound_length) != 0) {
+    close_socket(handle);
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": cannot read bound port");
+  }
+  set_non_blocking(handle);
+  return std::unique_ptr<UdpSocket>(new UdpSocketImpl(handle, port_of(bound)));
+}
+
+Result<std::unique_ptr<TcpConnection>> tcp_connect(const Endpoint& endpoint,
+                                                   int timeout_ms) {
+  // A name can resolve to several addresses ("localhost" is both ::1 and
+  // 127.0.0.1). Try them in resolver order and keep the last failure: a
+  // listener that only speaks one family is exactly the common case, and
+  // giving up on the first candidate would make "localhost" unusable.
+  const Result<std::vector<ResolvedAddress>> addresses =
+      resolve_addresses(endpoint.host, endpoint.port, SOCK_STREAM, false);
+  if (!addresses.ok()) return addresses.error();
+
+  const std::size_t count = addresses.value().size();
+  const int per_attempt =
+      std::max(timeout_ms / static_cast<int>(count), 100);
+  std::string last_failure;
+
+  for (const ResolvedAddress& candidate : addresses.value()) {
+    const SocketHandle handle =
+        ::socket(reinterpret_cast<const sockaddr*>(&candidate.storage)
+                     ->sa_family,
+                 SOCK_STREAM, IPPROTO_TCP);
+    if (handle == kInvalidSocket) {
+      last_failure = std::string(__func__) + ": cannot create socket";
+      continue;
+    }
+    // Non-blocking connect plus select, so a black-holed host fails inside the
+    // caller's budget instead of hanging on the OS timeout.
+    set_non_blocking(handle);
+    const int rc =
+        ::connect(handle,
+                  reinterpret_cast<const sockaddr*>(&candidate.storage),
+                  candidate.length);
+    if (rc == 0) {
+      return std::unique_ptr<TcpConnection>(new TcpConnectionImpl(handle));
+    }
+
+    const int code = socket_error();
+    if (!error_would_block(code)) {
+      close_socket(handle);
+      last_failure = std::string(__func__) + ": cannot connect to " +
+                     describe_endpoint(endpoint);
+      continue;
+    }
+    if (wait_socket(handle, true, per_attempt) != 1) {
+      close_socket(handle);
+      last_failure = std::string(__func__) + ": connect to " +
+                     describe_endpoint(endpoint) + " timed out";
+      continue;
+    }
+    int pending = 0;
+    SockLen pending_length = sizeof(pending);
+    ::getsockopt(handle, SOL_SOCKET, SO_ERROR,
+                 reinterpret_cast<char*>(&pending), &pending_length);
+    if (pending != 0) {
+      close_socket(handle);
+      last_failure = std::string(__func__) + ": connect to " +
+                     describe_endpoint(endpoint) + " refused";
+      continue;
+    }
+    return std::unique_ptr<TcpConnection>(new TcpConnectionImpl(handle));
+  }
+
+  if (last_failure.empty()) {
+    last_failure = std::string(__func__) + ": cannot connect to " +
+                   describe_endpoint(endpoint);
+  }
+  return Error(ErrorCode::kIo, last_failure);
+}
+
+Result<std::unique_ptr<PipeServer>> PipeServer::listen(std::string_view name) {
+  if (name.empty()) {
+    return Error(ErrorCode::kInvalidArgument,
+                 std::string(__func__) + ": empty pipe name");
+  }
+#if defined(_WIN32)
+  return std::unique_ptr<PipeServer>(new PipeServerImpl(std::string(name)));
+#else
+  const std::string path = pipe_path(name);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (path.size() >= sizeof(address.sun_path)) {
+    return Error(ErrorCode::kInvalidArgument,
+                 std::string(__func__) + ": pipe name too long");
+  }
+  std::memcpy(address.sun_path, path.c_str(), path.size());
+  ::unlink(path.c_str());
+  const SocketHandle handle = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (handle == kInvalidSocket) {
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": cannot create socket");
+  }
+  if (::bind(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) !=
+          0 ||
+      ::listen(handle, 4) != 0) {
+    close_socket(handle);
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": cannot listen on " + path);
+  }
+  set_non_blocking(handle);
+  return std::unique_ptr<PipeServer>(new PipeServerImpl(handle, path));
+#endif
+}
+
+Result<std::unique_ptr<ByteChannel>> pipe_connect(std::string_view name,
+                                                 int timeout_ms) {
+  if (name.empty()) {
+    return Error(ErrorCode::kInvalidArgument,
+                 std::string(__func__) + ": empty pipe name");
+  }
+  return connect_pipe(name, timeout_ms);
+}
+
+}  // namespace apparch::platform

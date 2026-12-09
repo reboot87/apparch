@@ -1,0 +1,307 @@
+// Network console entry point.
+//
+// The GUI is Win32-only. Everything the window does is also reachable
+// headlessly, so CI and shell users can verify the whole communication stack
+// without a desktop:
+//
+//   apparch_net              窗口
+//   apparch_net --selftest   同一进程内跑通 TCP / UDP / 命名管道
+//   apparch_net --http URL   打印一次 HTTP 请求结果
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+
+#include "application/net_console.hpp"
+#include "foundation/diagnostics/log.hpp"
+#include "foundation/system/command_line.hpp"
+#include "ui/app.hpp"
+
+namespace {
+
+using apparch::application::NetConsole;
+using apparch::application::NetView;
+
+void print_usage() {
+  std::printf(
+      "用法:\n"
+      "  apparch_net                打开网络控制台窗口\n"
+      "  apparch_net --selftest     进程内自检 TCP / UDP / 命名管道\n"
+      "  apparch_net --http URL     发起一次 HTTP 请求并打印结果\n"
+      "  apparch_net --help\n");
+}
+
+// Polls the console's published view. The console publishes at most every
+// 60 ms, so a 20 ms poll gives a prompt answer without busy-waiting.
+template <typename Predicate>
+bool wait_until(NetConsole& console, Predicate predicate, int timeout_ms) {
+  const int step_ms = 20;
+  for (int waited = 0; waited <= timeout_ms; waited += step_ms) {
+    if (predicate(console.view())) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(step_ms));
+  }
+  return predicate(console.view());
+}
+
+// "监听中 :9000" -> 9000. Returns 0 when the view does not carry a port yet.
+std::uint16_t parse_bound_port(const std::string& local_text) {
+  const std::size_t colon = local_text.rfind(':');
+  if (colon == std::string::npos || colon + 1 >= local_text.size()) return 0;
+  int value = 0;
+  for (std::size_t index = colon + 1; index < local_text.size(); ++index) {
+    const char c = local_text[index];
+    if (c < '0' || c > '9') return 0;
+    value = value * 10 + (c - '0');
+    if (value > 65535) return 0;
+  }
+  return static_cast<std::uint16_t>(value);
+}
+
+bool log_contains(const NetView& view, const std::string& needle) {
+  for (const auto& line : view.log) {
+    if (line.text.find(needle) != std::string::npos) return true;
+  }
+  return false;
+}
+
+void print_log_tail(const NetView& view, std::size_t count) {
+  const std::size_t begin =
+      view.log.size() > count ? view.log.size() - count : 0;
+  for (std::size_t index = begin; index < view.log.size(); ++index) {
+    std::printf("    [%s] %s\n", view.log[index].time_text.c_str(),
+                view.log[index].text.c_str());
+  }
+}
+
+int fail(const char* step, const NetView& view) {
+  std::fprintf(stderr, "失败: %s\n", step);
+  std::fprintf(stderr, "状态: %s\n", view.status_text.c_str());
+  print_log_tail(view, 8);
+  return 1;
+}
+
+// --- self test -------------------------------------------------------------
+
+int selftest_tcp(apparch::foundation::LoggerPtr logger) {
+  NetConsole server(logger);
+  NetConsole client(logger);
+  server.set_name("server");
+  server.set_channel("lobby");
+  client.set_name("client");
+  client.set_channel("lobby");
+
+  if (!server.listen_tcp(0)) {
+    std::fprintf(stderr, "TCP 监听失败: %s\n",
+                 server.view().error.c_str());
+    return 1;
+  }
+  std::uint16_t port = 0;
+  if (!wait_until(server, [&port](const NetView& view) {
+        port = parse_bound_port(view.local_text);
+        return port != 0;
+      },
+      2000)) {
+    return fail("TCP 绑定端口", server.view());
+  }
+  std::printf("TCP 服务端监听 :%u\n", static_cast<unsigned>(port));
+
+  if (!client.connect_tcp("127.0.0.1", port)) {
+    std::fprintf(stderr, "TCP 连接参数无效\n");
+    return 1;
+  }
+  if (!wait_until(client, [](const NetView& view) { return view.connected; },
+                  3000)) {
+    return fail("TCP 客户端连接", client.view());
+  }
+  if (!wait_until(server, [](const NetView& view) { return view.connected; },
+                  3000)) {
+    return fail("TCP 服务端接受连接", server.view());
+  }
+  std::printf("TCP 双端已连接\n");
+
+  client.send_text("hello over tcp");
+  if (!wait_until(server, [](const NetView& view) {
+        return log_contains(view, "hello over tcp");
+      },
+      3000)) {
+    return fail("TCP 消息投递", server.view());
+  }
+  std::printf("TCP 消息投递成功，服务端 frames_in=%llu\n",
+              static_cast<unsigned long long>(server.view().frames_in));
+
+  // The server answers through the same framed path, which exercises the
+  // reverse direction and the handshake message pair.
+  server.send_text("ack from server");
+  if (!wait_until(client, [](const NetView& view) {
+        return log_contains(view, "ack from server");
+      },
+      3000)) {
+    return fail("TCP 反向消息投递", client.view());
+  }
+  std::printf("TCP 反向投递成功\n");
+
+  server.stop();
+  client.stop();
+  return 0;
+}
+
+int selftest_udp(apparch::foundation::LoggerPtr logger) {
+  NetConsole receiver(logger);
+  NetConsole sender(logger);
+  receiver.set_name("udp-receiver");
+  sender.set_name("udp-sender");
+
+  if (!receiver.bind_udp(0)) {
+    std::fprintf(stderr, "UDP 绑定失败\n");
+    return 1;
+  }
+  std::uint16_t port = 0;
+  if (!wait_until(receiver, [&port](const NetView& view) {
+        port = parse_bound_port(view.local_text);
+        return port != 0;
+      },
+      2000)) {
+    return fail("UDP 绑定端口", receiver.view());
+  }
+  std::printf("UDP 接收端绑定 :%u\n", static_cast<unsigned>(port));
+
+  if (!sender.bind_udp(0)) {
+    std::fprintf(stderr, "UDP 发送端绑定失败\n");
+    return 1;
+  }
+  if (!wait_until(sender,
+                  [](const NetView& view) {
+                    return !view.local_text.empty();
+                  },
+                  2000)) {
+    return fail("UDP 发送端绑定", sender.view());
+  }
+
+  sender.send_datagram("127.0.0.1", port, "hello over udp");
+  if (!wait_until(receiver, [](const NetView& view) {
+        return log_contains(view, "hello over udp");
+      },
+      3000)) {
+    return fail("UDP 报文投递", receiver.view());
+  }
+  std::printf("UDP 报文投递成功\n");
+
+  receiver.stop();
+  sender.stop();
+  return 0;
+}
+
+int selftest_pipe(apparch::foundation::LoggerPtr logger) {
+  const std::string name = "apparch-selftest";
+  NetConsole server(logger);
+  NetConsole client(logger);
+  server.set_name("pipe-server");
+  client.set_name("pipe-client");
+
+  if (!server.listen_pipe(name)) {
+    std::fprintf(stderr, "命名管道监听失败: %s\n",
+                 server.view().error.c_str());
+    return 1;
+  }
+  if (!wait_until(server,
+                  [](const NetView& view) { return view.listening; }, 2000)) {
+    return fail("命名管道监听", server.view());
+  }
+
+  if (!client.connect_pipe(name)) {
+    std::fprintf(stderr, "命名管道连接参数无效\n");
+    return 1;
+  }
+  if (!wait_until(client, [](const NetView& view) { return view.connected; },
+                  4000)) {
+    return fail("命名管道连接", client.view());
+  }
+  if (!wait_until(server, [](const NetView& view) { return view.connected; },
+                  4000)) {
+    return fail("命名管道接受连接", server.view());
+  }
+  std::printf("命名管道双端已连接\n");
+
+  client.send_text("hello over pipe");
+  if (!wait_until(server, [](const NetView& view) {
+        return log_contains(view, "hello over pipe");
+      },
+      3000)) {
+    return fail("命名管道消息投递", server.view());
+  }
+  std::printf("命名管道消息投递成功\n");
+
+  server.stop();
+  client.stop();
+  return 0;
+}
+
+int run_selftest(apparch::foundation::LoggerPtr logger) {
+  std::printf("== TCP ==\n");
+  if (const int code = selftest_tcp(logger); code != 0) return code;
+  std::printf("== UDP ==\n");
+  if (const int code = selftest_udp(logger); code != 0) return code;
+  std::printf("== 命名管道 ==\n");
+  if (const int code = selftest_pipe(logger); code != 0) return code;
+  std::printf("\n全部通信自检通过\n");
+  return 0;
+}
+
+int run_http(apparch::foundation::LoggerPtr logger, const std::string& url) {
+  NetConsole console(logger);
+  console.request_http("GET", url, "");
+  if (!wait_until(console,
+                  [](const NetView& view) {
+                    return !view.http_busy && !view.http_status_text.empty();
+                  },
+                  15000)) {
+    std::fprintf(stderr, "HTTP 请求超时\n");
+    return 1;
+  }
+  const NetView view = console.view();
+  std::printf("%s\n", view.http_status_text.c_str());
+  print_log_tail(view, 4);
+  return view.http_status_text.rfind("失败", 0) == 0 ? 1 : 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  bool selftest = false;
+  std::string http_url;
+
+  const apparch::foundation::CommandLine line =
+      apparch::foundation::command_line(argc, argv);
+  for (std::size_t index = 1; index < line.size(); ++index) {
+    const std::string& argument = line.text[index];
+    if (argument == "--selftest") {
+      selftest = true;
+    } else if (argument == "--http") {
+      if (index + 1 >= line.size()) {
+        std::fprintf(stderr, "--http 需要 URL\n");
+        return 1;
+      }
+      http_url = line.text[++index];
+    } else if (argument == "--help" || argument == "-h") {
+      print_usage();
+      return 0;
+    } else {
+      std::fprintf(stderr, "未知选项: %s\n", argument.c_str());
+      print_usage();
+      return 1;
+    }
+  }
+
+  apparch::foundation::LoggerRegistry loggers;
+  auto logger = loggers.create("net");
+  logger->set_pattern("[%n][%l] %v");
+
+  if (selftest) return run_selftest(logger);
+  if (!http_url.empty()) return run_http(logger, http_url);
+
+  apparch::application::NetConsole console(logger);
+  apparch::ui::NetConsoleOptions options;
+  return apparch::ui::run_net_console(console, options);
+}

@@ -5,6 +5,7 @@
 
 #include "application/file_browser.hpp"
 #include "application/media_player.hpp"
+#include "application/net_console.hpp"
 
 namespace apparch::ui {
 
@@ -31,5 +32,15 @@ struct MediaPlayerOptions {
 // buildable everywhere; the playback state machine itself is tested headlessly.
 int run_media_player(application::MediaPlayer& player,
                      const MediaPlayerOptions& options);
+
+struct NetConsoleOptions {
+  std::string title = "apparch 网络控制台";
+};
+
+// Runs the platform's network console view until the window closes. The
+// console owns its I/O threads; this function only turns its NetView into
+// widgets and forwards clicks back as commands.
+int run_net_console(application::NetConsole& console,
+                    const NetConsoleOptions& options);
 
 }  // namespace apparch::ui

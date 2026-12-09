@@ -113,6 +113,13 @@ add_executable(apparch_files tools/file_manager_main.cpp)
 target_link_libraries(apparch_files PRIVATE
   apparch_ui apparch_application apparch_foundation)
 
+# Network console: GUI on Windows, --selftest everywhere. The self test drives
+# TCP, UDP and named pipes in one process, so the communication stack is
+# verified by a real program and not only by unit tests.
+add_executable(apparch_net tools/net_main.cpp)
+target_link_libraries(apparch_net PRIVATE
+  apparch_ui apparch_application apparch_foundation)
+
 # Desktop media player: GUI on Windows, --info everywhere for the decode path.
 add_executable(apparch_player tools/media_player_main.cpp)
 target_link_libraries(apparch_player PRIVATE
@@ -131,7 +138,8 @@ add_executable(apparch_tests
   tests/test_foundation_diagnostics.cpp
   tests/test_application.cpp
   tests/test_platform.cpp
-  tests/test_media_player.cpp)
+  tests/test_media_player.cpp
+  tests/test_net.cpp)
 target_include_directories(apparch_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests")
 target_link_libraries(apparch_tests PRIVATE apparch_application apparch_foundation)
 add_test(NAME apparch_unit_tests COMMAND apparch_tests)
@@ -195,7 +203,8 @@ add_custom_target(apparch_symbols
   COMMENT "Collecting debug symbols and writing symbols/manifest.json"
   VERBATIM)
 
-set(APPARCH_SYMBOL_DEPENDENCIES apparch_cli apparch_files apparch_player apparch_tests)
+set(APPARCH_SYMBOL_DEPENDENCIES apparch_cli apparch_files apparch_player apparch_net
+    apparch_tests)
 if(TARGET apparch_crash_report)
   list(APPEND APPARCH_SYMBOL_DEPENDENCIES apparch_crash_report)
 endif()

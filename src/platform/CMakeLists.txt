@@ -2,6 +2,7 @@ add_library(apparch_platform STATIC
   file_kv_store.cpp
   store_factory.cpp
   http.cpp
+  socket.cpp
   media_source.cpp
   audio_output.cpp
 )
