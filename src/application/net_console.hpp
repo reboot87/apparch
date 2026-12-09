@@ -35,6 +35,10 @@ struct NetConsoleConfig {
   std::size_t receive_chunk = 8192;
   std::size_t max_datagram_bytes = 1200;
   std::size_t max_frame_bytes = 1U << 20;
+  std::size_t max_outbound_bytes = 4U << 20;
+  // UDP datagrams carry the same handshake token. Receivers drop unmatched
+  // datagrams unless this is disabled for an open test channel.
+  bool udp_require_token = true;
   std::int64_t heartbeat_interval_ms = 1000;
   int heartbeat_missed_limit = 5;
   domain::BackoffPolicy backoff{};

@@ -89,6 +89,7 @@ void print_protocol() {
       "  流传输（TCP / 命名管道）：4 字节大端长度 + payload，单帧上限由\n"
       "    NetConsoleConfig::max_frame_bytes 决定，默认 1 MiB。\n"
       "  UDP：一个报文一条消息，默认上限 1200 B；不分片、不重组、不重传。\n"
+      "       报文携带与握手相同的令牌，接收端默认拒绝不匹配的来源。\n"
       "  消息头：v1 kind=<类型> [name=<名字>] [channel=<频道>]\n"
       "          [token=<令牌>] [ts=<Unix 毫秒>]\\n<body>\n"
       "  头值中的 %%、空格、=、CR、LF、TAB 使用 %%XX 转义；body 原样传递，\n"
@@ -169,6 +170,9 @@ int selftest_udp(apparch::foundation::LoggerPtr logger) {
   NetConsole sender(logger);
   receiver.set_name("udp-receiver");
   sender.set_name("udp-sender");
+  // UDP now carries the same shared secret as stream handshakes.
+  receiver.set_token("selftest-udp");
+  sender.set_token("selftest-udp");
 
   if (!receiver.bind_udp(0)) {
     std::fprintf(stderr, "UDP 绑定失败\n");

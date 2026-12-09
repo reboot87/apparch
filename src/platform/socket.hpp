@@ -93,6 +93,37 @@ class TcpConnection : public ByteChannel {
   virtual Endpoint local() const = 0;
 };
 
+// Outcome of one step of an asynchronous TCP connect.
+enum class ConnectProgress { kPending, kConnected, kFailed };
+
+struct ConnectAttempt {
+  ConnectProgress progress = ConnectProgress::kPending;
+  std::unique_ptr<TcpConnection> connection;
+  std::string error;
+};
+
+// Non-blocking TCP connect. Resolution and connect() are started once; every
+// later step() checks writability through the reactor and reads SO_ERROR. A
+// caller can therefore keep serving other connections while a peer is slow or
+// unreachable. Every candidate address is tried before the attempt fails.
+class AsyncTcpConnect {
+ public:
+  virtual ~AsyncTcpConnect() = default;
+
+  virtual foundation::Result<void> start(const Endpoint& endpoint,
+                                         int timeout_ms) = 0;
+
+  // Must be called when the reactor reports the descriptor writable, or on a
+  // timer at least once per timeout. Never blocks.
+  virtual ConnectAttempt step() = 0;
+
+  virtual IoDescriptor io_descriptor() const noexcept = 0;
+  virtual void close() = 0;
+  virtual bool finished() const noexcept = 0;
+
+  static foundation::Result<std::unique_ptr<AsyncTcpConnect>> create();
+};
+
 class TcpListener {
  public:
   virtual ~TcpListener() = default;
@@ -162,6 +193,7 @@ class IoReactor {
   virtual foundation::Result<Token> watch(ByteChannel& channel) = 0;
   virtual foundation::Result<Token> watch(TcpListener& listener) = 0;
   virtual foundation::Result<Token> watch(UdpSocket& socket) = 0;
+  virtual foundation::Result<Token> watch(AsyncTcpConnect& connector) = 0;
   virtual foundation::Result<void> unwatch(Token token) = 0;
 
   // Writability is opt-in: sockets are writable nearly all the time, and
@@ -170,6 +202,9 @@ class IoReactor {
 
   // Returns the number of ready descriptors, 0 on timeout and -1 on failure.
   virtual int wait(std::vector<Event>& events, int timeout_ms) = 0;
+
+  // Explanation of the last -1 from wait(), e.g. a descriptor-count limit.
+  virtual std::string error_text() const = 0;
 
   static foundation::Result<std::unique_ptr<IoReactor>> create();
 };

@@ -10,6 +10,12 @@
 #include "foundation/diagnostics/test.hpp"
 #include "platform/socket.hpp"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <sys/select.h>
+#endif
+
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -525,6 +531,7 @@ APPARCH_TEST_CASE("console rejects a peer with the wrong token") {
 
 APPARCH_TEST_CASE("console refuses UDP messages larger than one MTU") {
   application::NetConsole console;
+  console.set_token("udp-limit");
   APPARCH_CHECK(console.bind_udp(0).ok());
   APPARCH_CHECK(wait_for(
       [&console] { return bound_port(console.view().local_text) != 0; }, 2000));
@@ -584,4 +591,105 @@ APPARCH_TEST_CASE("frame decoder survives random chunk boundaries") {
   }
   APPARCH_CHECK_EQ(decoded, messages.size());
   APPARCH_CHECK_EQ(decoder.buffered(), std::size_t(0));
+}
+
+APPARCH_TEST_CASE("asynchronous tcp connect completes without blocking") {
+  auto created = platform::AsyncTcpConnect::create();
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  platform::AsyncTcpConnect& connector = *created.value();
+
+  const auto bound = platform::TcpListener::bind({"127.0.0.1", 0});
+  APPARCH_CHECK(bound.ok());
+  if (!bound.ok()) return;
+
+  APPARCH_CHECK(connector.start({"127.0.0.1", bound.value()->port()}, 2000).ok());
+  platform::ConnectAttempt attempt;
+  for (int i = 0; i < 200; ++i) {
+    attempt = connector.step();
+    if (attempt.progress != platform::ConnectProgress::kPending) break;
+    std::this_thread::sleep_for(5ms);
+  }
+  APPARCH_CHECK(attempt.progress == platform::ConnectProgress::kConnected);
+  if (attempt.progress != platform::ConnectProgress::kConnected) return;
+  APPARCH_CHECK(attempt.connection != nullptr);
+  APPARCH_CHECK(connector.finished());
+
+  const std::vector<std::uint8_t> wire = domain::encode_frame("async-hello");
+  const auto sent = attempt.connection->send(wire.data(), wire.size());
+  APPARCH_CHECK(sent.ok());
+  const platform::AcceptResult accepted = bound.value()->accept(1000);
+  APPARCH_CHECK(accepted.status == platform::AcceptStatus::kAccepted);
+  std::array<std::uint8_t, 64> buffer{};
+  const platform::IoResult got =
+      accepted.connection->receive(buffer.data(), buffer.size(), 2000);
+  APPARCH_CHECK(got.status == platform::IoStatus::kOk);
+  domain::FrameDecoder decoder;
+  decoder.feed(buffer.data(), got.bytes);
+  std::string text;
+  APPARCH_CHECK(decoder.next(&text) == domain::DecodeStatus::kFrame);
+  APPARCH_CHECK_EQ(text, std::string("async-hello"));
+  bound.value()->close();
+}
+
+APPARCH_TEST_CASE("console drops a peer whose outbound queue exceeds the limit") {
+  application::NetConsole server;
+  application::NetConsole client;
+  APPARCH_CHECK(server.listen_tcp(0).ok());
+  APPARCH_CHECK(wait_for([&server] { return bound_port(server.view().local_text) != 0; },
+                         2000));
+  const std::uint16_t port = bound_port(server.view().local_text);
+  APPARCH_CHECK(port != 0);
+  APPARCH_CHECK(client.connect_tcp("127.0.0.1", port).ok());
+  APPARCH_CHECK(wait_for([&server] { return server.view().connected; }, 3000));
+
+  application::NetConsoleConfig tight;
+  tight.max_outbound_bytes = 1;
+  server.configure(tight);
+  // Let the configure command land on the I/O thread.
+  std::this_thread::sleep_for(50ms);
+  APPARCH_CHECK(server.send_text("this will never fit").ok());
+  APPARCH_CHECK(wait_for(
+      [&server] { return log_contains(server.view(), "出站队列超过"); }, 2000));
+  server.stop();
+  client.stop();
+}
+
+APPARCH_TEST_CASE("udp receivers drop datagrams with a different token") {
+  application::NetConsole receiver;
+  application::NetConsole sender;
+  receiver.set_token("right-token");
+  sender.set_token("wrong-token");
+  APPARCH_CHECK(receiver.bind_udp(0).ok());
+  APPARCH_CHECK(sender.bind_udp(0).ok());
+  APPARCH_CHECK(wait_for([&receiver] { return bound_port(receiver.view().local_text) != 0; },
+                         2000));
+  const std::uint16_t port = bound_port(receiver.view().local_text);
+  APPARCH_CHECK(port != 0);
+  APPARCH_CHECK(sender.send_datagram("127.0.0.1", port, "spoofed").ok());
+  APPARCH_CHECK(wait_for(
+      [&receiver] { return log_contains(receiver.view(), "UDP 令牌不匹配"); },
+      2000));
+  APPARCH_CHECK(!log_contains(receiver.view(), "spoofed"));
+  receiver.stop();
+  sender.stop();
+}
+
+APPARCH_TEST_CASE("reactor reports descriptor overflow before touching fd_set") {
+  auto created = platform::IoReactor::create();
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  platform::IoReactor& reactor = *created.value();
+  std::vector<std::unique_ptr<platform::UdpSocket>> sockets;
+  for (int index = 0; index < FD_SETSIZE + 2; ++index) {
+    auto bound = platform::UdpSocket::bind({"127.0.0.1", 0});
+    if (!bound.ok()) break;
+    auto watched = reactor.watch(*bound.value());
+    if (!watched.ok()) break;
+    sockets.push_back(std::move(bound).take());
+  }
+  std::vector<platform::IoReactor::Event> events;
+  APPARCH_CHECK(reactor.wait(events, 0) == -1);
+  APPARCH_CHECK(reactor.error_text().find("FD_SETSIZE") != std::string::npos);
+  for (auto& socket : sockets) socket->close();
 }

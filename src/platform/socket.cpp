@@ -18,6 +18,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -65,7 +66,7 @@ bool error_interrupted(int code) noexcept { return code == EINTR; }
 // the stack then stays loaded until exit, as it does in every other Windows
 // library.
 std::once_flag g_stack_once;
-bool g_stack_ok = false;
+[[maybe_unused]] bool g_stack_ok = false;
 
 bool ensure_stack() noexcept {
 #if defined(_WIN32)
@@ -874,6 +875,10 @@ class PipeServerImpl final : public PipeServer {
 
 Result<std::unique_ptr<ByteChannel>> connect_pipe(std::string_view name,
                                                  int timeout_ms) {
+  // A Unix domain socket connect either succeeds or fails immediately; the
+  // timeout only matters on Windows, where the server may not have an instance
+  // waiting yet.
+  (void)timeout_ms;
   const std::string path = pipe_path(name);
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
@@ -900,6 +905,119 @@ Result<std::unique_ptr<ByteChannel>> connect_pipe(std::string_view name,
 
 #endif
 
+class AsyncTcpConnectImpl final : public AsyncTcpConnect {
+ public:
+  Result<void> start(const Endpoint& endpoint, int timeout_ms) override {
+    close();
+    deadline_ = std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(std::max(timeout_ms, 1));
+    auto resolved = resolve_addresses(endpoint.host, endpoint.port,
+                                      SOCK_STREAM, false);
+    if (!resolved.ok()) {
+      error_ = resolved.error().message;
+      return resolved.error();
+    }
+    candidates_ = std::move(resolved).take();
+    next_ = 0;
+    target_ = endpoint;
+    begin_next();
+    return Result<void>();
+  }
+
+  ConnectAttempt step() override {
+    if (handle_ == kInvalidSocket) {
+      if (finished()) {
+        return {ConnectProgress::kFailed, nullptr,
+                error_.empty() ? "AsyncTcpConnect::step: no address"
+                               : error_};
+      }
+      begin_next();
+      if (handle_ == kInvalidSocket) {
+        return {ConnectProgress::kFailed, nullptr, error_};
+      }
+    }
+    if (std::chrono::steady_clock::now() > deadline_) {
+      error_ = std::string(__func__) + ": connect to " +
+               describe_endpoint(target_) + " timed out";
+      close();
+      return {ConnectProgress::kFailed, nullptr, error_};
+    }
+    const int ready = wait_socket(handle_, true, 0);
+    if (ready == 0) return {ConnectProgress::kPending, nullptr, {}};
+    if (ready < 0) {
+      error_ = std::string(__func__) + ": select failed for " +
+               describe_endpoint(target_);
+      close();
+      return {ConnectProgress::kFailed, nullptr, error_};
+    }
+
+    int pending = 0;
+    SockLen length = sizeof(pending);
+    ::getsockopt(handle_, SOL_SOCKET, SO_ERROR,
+                 reinterpret_cast<char*>(&pending), &length);
+    if (pending == 0) {
+      auto connection = std::make_unique<TcpConnectionImpl>(handle_);
+      handle_ = kInvalidSocket;
+      candidates_.clear();
+      next_ = 0;
+      return {ConnectProgress::kConnected, std::move(connection), {}};
+    }
+
+    close_socket(handle_);
+    handle_ = kInvalidSocket;
+    error_ = std::string(__func__) + ": connect to " +
+             describe_endpoint(target_) + " failed";
+    begin_next();
+    if (finished()) return {ConnectProgress::kFailed, nullptr, error_};
+    return {ConnectProgress::kPending, nullptr, {}};
+  }
+
+  IoDescriptor io_descriptor() const noexcept override {
+    if (handle_ == kInvalidSocket) return {};
+    return {static_cast<std::uintptr_t>(handle_), 1};
+  }
+
+  void close() override {
+    if (handle_ != kInvalidSocket) {
+      close_socket(handle_);
+      handle_ = kInvalidSocket;
+    }
+    candidates_.clear();
+    next_ = 0;
+  }
+
+  bool finished() const noexcept override {
+    return handle_ == kInvalidSocket && next_ >= candidates_.size();
+  }
+
+ private:
+  void begin_next() {
+    while (next_ < candidates_.size()) {
+      const ResolvedAddress& address = candidates_[next_++];
+      handle_ = ::socket(address.storage.ss_family, SOCK_STREAM, IPPROTO_TCP);
+      if (handle_ == kInvalidSocket) continue;
+      set_non_blocking(handle_);
+      const int rc = ::connect(
+          handle_, reinterpret_cast<const sockaddr*>(&address.storage),
+          address.length);
+      if (rc == 0) return;
+      const int code = socket_error();
+      if (error_would_block(code) || error_interrupted(code)) return;
+      close_socket(handle_);
+      handle_ = kInvalidSocket;
+    }
+    error_ = std::string(__func__) + ": no usable address for " +
+             describe_endpoint(target_);
+  }
+
+  SocketHandle handle_ = kInvalidSocket;
+  std::vector<ResolvedAddress> candidates_;
+  std::size_t next_ = 0;
+  Endpoint target_;
+  std::string error_;
+  std::chrono::steady_clock::time_point deadline_{};
+};
+
 // One reactor serves one I/O thread. Sockets are ready when select() says so;
 // Windows named pipes cannot be selected, so they are checked with
 // PeekNamedPipe on every wait. A pipe check is a cheap kernel call and keeps
@@ -916,6 +1034,10 @@ class IoReactorImpl final : public IoReactor {
 
   Result<Token> watch(UdpSocket& socket) override {
     return add(socket.io_descriptor());
+  }
+
+  Result<Token> watch(AsyncTcpConnect& connector) override {
+    return add(connector.io_descriptor());
   }
 
   Result<void> unwatch(Token token) override {
@@ -942,18 +1064,32 @@ class IoReactorImpl final : public IoReactor {
                      std::to_string(token));
   }
 
+  std::string error_text() const override { return error_; }
+
   int wait(std::vector<Event>& events, int timeout_ms) override {
     events.clear();
+    error_.clear();
     if (timeout_ms < 0) timeout_ms = 1000;
 
 #if defined(_WIN32)
+    std::size_t socket_count = 0;
+    for (const auto& registration : registrations_) {
+      if (registration.descriptor.kind == 1) ++socket_count;
+    }
+    // Check before FD_SET: the macro writes into a fixed-size fd_set and a
+    // 65th descriptor would already corrupt memory.
+    if (socket_count > static_cast<std::size_t>(FD_SETSIZE)) {
+      error_ = std::string(__func__) + ": " + std::to_string(socket_count) +
+               " descriptors exceed FD_SETSIZE (" +
+               std::to_string(FD_SETSIZE) + ")";
+      return -1;
+    }
     fd_set readable;
     fd_set writable;
     fd_set failed;
     FD_ZERO(&readable);
     FD_ZERO(&writable);
     FD_ZERO(&failed);
-    int socket_count = 0;
 
     for (const auto& registration : registrations_) {
       if (registration.descriptor.kind == 0) continue;
@@ -978,7 +1114,6 @@ class IoReactorImpl final : public IoReactor {
       FD_SET(handle, &readable);
       FD_SET(handle, &failed);
       if (registration.want_write) FD_SET(handle, &writable);
-      ++socket_count;
     }
 
     if (socket_count == 0) {
@@ -1017,17 +1152,27 @@ class IoReactorImpl final : public IoReactor {
     int highest = -1;
     for (const auto& registration : registrations_) {
       if (registration.descriptor.kind == 0) continue;
-      const int handle = static_cast<int>(registration.descriptor.handle);
-      FD_SET(handle, &readable);
-      FD_SET(handle, &failed);
-      if (registration.want_write) FD_SET(handle, &writable);
-      highest = std::max(highest, handle);
+      highest = std::max(highest,
+                         static_cast<int>(registration.descriptor.handle));
+    }
+    if (highest >= FD_SETSIZE) {
+      error_ = std::string(__func__) + ": descriptor " +
+               std::to_string(highest) + " exceeds FD_SETSIZE (" +
+               std::to_string(FD_SETSIZE) + ")";
+      return -1;
     }
     if (highest < 0) {
       if (timeout_ms > 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
       }
       return 0;
+    }
+    for (const auto& registration : registrations_) {
+      if (registration.descriptor.kind == 0) continue;
+      const int handle = static_cast<int>(registration.descriptor.handle);
+      FD_SET(handle, &readable);
+      FD_SET(handle, &failed);
+      if (registration.want_write) FD_SET(handle, &writable);
     }
     timeval tv{};
     tv.tv_sec = timeout_ms / 1000;
@@ -1071,6 +1216,7 @@ class IoReactorImpl final : public IoReactor {
   }
 
   Token next_ = 1;
+  std::string error_;
   std::vector<Registration> registrations_;
 };
 
@@ -1080,6 +1226,10 @@ bool network_available() { return ensure_stack(); }
 
 Result<std::unique_ptr<IoReactor>> IoReactor::create() {
   return std::unique_ptr<IoReactor>(new IoReactorImpl());
+}
+
+Result<std::unique_ptr<AsyncTcpConnect>> AsyncTcpConnect::create() {
+  return std::unique_ptr<AsyncTcpConnect>(new AsyncTcpConnectImpl());
 }
 
 Result<std::string> resolve_host(std::string_view host) {

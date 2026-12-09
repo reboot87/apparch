@@ -159,6 +159,7 @@ struct NetConsole::Impl {
     // never blocks on a slow consumer: it only flushes on a writability event.
     std::deque<std::vector<std::uint8_t>> outbound;
     std::size_t outbound_offset = 0;
+    std::size_t outbound_bytes = 0;
     platform::IoReactor::Token token = 0;
     bool watching_write = false;
     std::uint64_t frames_in = 0;
@@ -199,6 +200,14 @@ struct NetConsole::Impl {
   std::unique_ptr<platform::TcpListener> tcp_listener;
   std::unique_ptr<platform::PipeServer> pipe_server;
   std::unique_ptr<platform::UdpSocket> udp_socket;
+  // Only one outbound connect is in flight. It is driven by the reactor, so a
+  // black-holed host never blocks the thread serving existing peers.
+  std::unique_ptr<platform::AsyncTcpConnect> pending_connect;
+  platform::IoReactor::Token pending_connect_token = 0;
+  bool connecting = false;
+  std::int64_t last_connect_poll_ms = 0;
+  int accept_failures = 0;
+  std::int64_t next_accept_ms = 0;
   std::vector<std::unique_ptr<Peer>> peers;
   std::unique_ptr<platform::IoReactor> reactor = [] {
     auto created = platform::IoReactor::create();
@@ -419,6 +428,7 @@ struct NetConsole::Impl {
       if (result.status == platform::IoStatus::kOk && result.bytes > 0) {
         bytes_out += result.bytes;
         peer.outbound_offset += result.bytes;
+        peer.outbound_bytes -= result.bytes;
         if (peer.outbound_offset == front.size()) {
           peer.outbound.pop_front();
           peer.outbound_offset = 0;
@@ -454,6 +464,15 @@ struct NetConsole::Impl {
                                     framed.error().message);
       return false;
     }
+    if (peer.outbound_bytes + framed.value().size() >
+        config.max_outbound_bytes) {
+      log_line(LogKind::kError,
+               peer.address + " 出站队列超过 " +
+                   std::to_string(config.max_outbound_bytes) + " B，断开连接");
+      peer.dead = true;
+      return false;
+    }
+    peer.outbound_bytes += framed.value().size();
     peer.outbound.push_back(std::move(framed).take());
     return flush_peer(peer);
   }
@@ -502,45 +521,108 @@ struct NetConsole::Impl {
                  std::to_string(backoff.attempts()) + " 次）");
   }
 
-  void attempt_connect(std::int64_t now) {
-    reconnecting = false;
+  void connect_failed(const std::string& text, std::int64_t now) {
+    log_line(LogKind::kError, "连接失败：" + text);
+    set_error(text);
+    schedule_reconnect(now);
+    if (backoff.exhausted()) {
+      log_line(LogKind::kError, "已达最大重试次数，放弃");
+      client_mode = false;
+      reconnecting = false;
+      dirty = true;
+    }
+  }
 
-    foundation::Result<std::unique_ptr<platform::ByteChannel>> result =
-        foundation::Error(foundation::ErrorCode::kInvalidState,
-                          "attempt_connect: 没有目标");
+  void clear_pending_connect() {
+    if (reactor && pending_connect_token != 0) {
+      reactor->unwatch(pending_connect_token);
+    }
+    pending_connect_token = 0;
+    if (pending_connect) pending_connect->close();
+    pending_connect.reset();
+    connecting = false;
+  }
+
+  void handle_connect_step(std::int64_t now) {
+    if (!pending_connect) return;
+    platform::ConnectAttempt attempt = pending_connect->step();
+    if (attempt.progress == platform::ConnectProgress::kPending) return;
+
+    const bool connected =
+        attempt.progress == platform::ConnectProgress::kConnected &&
+        attempt.connection != nullptr;
+    std::unique_ptr<platform::TcpConnection> connection;
+    if (connected) connection = std::move(attempt.connection);
+    clear_pending_connect();
+    if (connected) {
+      backoff.reset();
+      add_peer(std::move(connection));
+    } else {
+      connect_failed(attempt.error, now);
+    }
+  }
+
+  // Starts one connect attempt. DNS resolution still happens here, but the
+  // wait for a slow or unreachable peer is entirely reactor-driven.
+  void start_connect(std::int64_t now) {
+    reconnecting = false;
+    last_connect_poll_ms = now;
 
     if (pipe_client_mode) {
-      auto pipe = platform::pipe_connect(target_pipe, kConnectTimeoutMs);
-      if (pipe) {
-        result = std::unique_ptr<platform::ByteChannel>(std::move(pipe).take());
-      } else {
-        result = pipe.error();
+      // Zero timeout: CreateFile either finds a waiting instance or fails
+      // immediately, and the existing backoff drives the retry. Waiting here
+      // would pin the I/O thread.
+      auto pipe = platform::pipe_connect(target_pipe, 0);
+      if (!pipe) {
+        connect_failed(pipe.error().message, now);
+        return;
       }
-    } else {
-      auto tcp = platform::tcp_connect({target_host, target_port},
-                                       kConnectTimeoutMs);
-      if (tcp) {
-        result = std::unique_ptr<platform::ByteChannel>(std::move(tcp).take());
-      } else {
-        result = tcp.error();
-      }
-    }
-
-    if (!result) {
-      log_line(LogKind::kError, "连接失败：" + result.error().message);
-      set_error(result.error().message);
-      schedule_reconnect(now);
-      if (backoff.exhausted()) {
-        log_line(LogKind::kError, "已达最大重试次数，放弃");
-        client_mode = false;
-        reconnecting = false;
-        dirty = true;
-      }
+      backoff.reset();
+      add_peer(std::move(pipe).take());
       return;
     }
 
-    backoff.reset();
-    add_peer(std::move(result).take());
+    auto created = platform::AsyncTcpConnect::create();
+    if (!created) {
+      connect_failed(created.error().message, now);
+      return;
+    }
+    auto connector = std::move(created).take();
+    auto started = connector->start({target_host, target_port},
+                                    kConnectTimeoutMs);
+    if (!started) {
+      connect_failed(started.error().message, now);
+      return;
+    }
+    pending_connect = std::move(connector);
+    connecting = true;
+
+    // A localhost connect can finish before the reactor ever sees it.
+    platform::ConnectAttempt immediate = pending_connect->step();
+    if (immediate.progress == platform::ConnectProgress::kConnected &&
+        immediate.connection != nullptr) {
+      auto connection = std::move(immediate.connection);
+      clear_pending_connect();
+      backoff.reset();
+      add_peer(std::move(connection));
+      return;
+    }
+    if (immediate.progress == platform::ConnectProgress::kFailed) {
+      const std::string error = immediate.error;
+      clear_pending_connect();
+      connect_failed(error, now);
+      return;
+    }
+    if (reactor) {
+      auto watched = reactor->watch(*pending_connect);
+      if (watched) {
+        pending_connect_token = watched.value();
+      } else {
+        const std::string error = watched.error().message;
+        clear_pending_connect();
+        connect_failed(error, now);
+      }
+    }
   }
 
   // ---- message handling --------------------------------------------------
@@ -661,21 +743,43 @@ struct NetConsole::Impl {
 
   // ---- transport ticks ---------------------------------------------------
 
+  std::int64_t accept_retry_ms() const {
+    domain::BackoffPolicy policy;
+    policy.initial_ms = 250;
+    policy.max_ms = 5000;
+    policy.jitter = 0;
+    return domain::Backoff(policy).base_delay_ms(std::min(accept_failures, 20));
+  }
+
+  void accept_failed(const std::string& error) {
+    ++accept_failures;
+    next_accept_ms = now_ms() + accept_retry_ms();
+    // Log the first failure and then once per backoff step, not every tick.
+    if (accept_failures == 1 || accept_retry_ms() == 250 ||
+        accept_failures % 8 == 0) {
+      log_line(LogKind::kError, "接受连接失败：" + error);
+    }
+  }
+
   void accept_tcp() {
     platform::AcceptResult result = tcp_listener->accept(0);
     if (result.status == platform::AcceptStatus::kAccepted) {
+      accept_failures = 0;
+      next_accept_ms = 0;
       add_peer(std::move(result.connection));
     } else if (result.status == platform::AcceptStatus::kFailed) {
-      log_line(LogKind::kError, "接受连接失败：" + result.error);
+      accept_failed(result.error);
     }
   }
 
   void accept_pipe() {
     platform::AcceptResult result = pipe_server->accept(0);
     if (result.status == platform::AcceptStatus::kAccepted) {
+      accept_failures = 0;
+      next_accept_ms = 0;
       add_peer(std::move(result.connection));
     } else if (result.status == platform::AcceptStatus::kFailed) {
-      log_line(LogKind::kError, "管道接受失败：" + result.error);
+      accept_failed(result.error);
     }
   }
 
@@ -695,6 +799,12 @@ struct NetConsole::Impl {
       const std::string payload(reinterpret_cast<const char*>(buffer.data()),
                                 result.bytes);
       auto decoded = domain::decode_message(payload);
+      if (decoded && config.udp_require_token &&
+          decoded.value().token != configured_token()) {
+        log_line(LogKind::kError, platform::describe_endpoint(from) +
+                                      " UDP 令牌不匹配，忽略");
+        continue;
+      }
       if (decoded && decoded.value().kind != domain::MessageKind::kUnknown) {
         const domain::Message& message = decoded.value();
         log_line(LogKind::kInbound, platform::describe_endpoint(from) + " " +
@@ -764,7 +874,7 @@ struct NetConsole::Impl {
     std::vector<platform::IoReactor::Event> events;
     const int ready = reactor->wait(events, timeout_ms);
     if (ready < 0) {
-      log_line(LogKind::kError, "I/O 等待失败");
+      log_line(LogKind::kError, "I/O 等待失败：" + reactor->error_text());
       return;
     }
     for (const auto& event : events) {
@@ -775,11 +885,15 @@ struct NetConsole::Impl {
         continue;
       }
       if (listener_token != 0 && event.token == listener_token) {
-        if (event.readable) accept_tcp();
+        if (event.readable && now_ms() >= next_accept_ms) accept_tcp();
         continue;
       }
       if (udp_token != 0 && event.token == udp_token) {
         if (event.readable) drain_udp();
+        continue;
+      }
+      if (pending_connect_token != 0 && event.token == pending_connect_token) {
+        if (event.writable || event.failed) handle_connect_step(now_ms());
         continue;
       }
       for (auto& peer : peers) {
@@ -817,22 +931,30 @@ struct NetConsole::Impl {
     const std::int64_t now = now_ms();
 
     pump(0);
-    if (pipe_server) accept_pipe();
+    if (pipe_server && now >= next_accept_ms) accept_pipe();
+
+    // select() only reports a failed connect as writable on some platforms;
+    // poll the state machine on a timer as well so every timeout is honoured.
+    if (connecting && now - last_connect_poll_ms >= 20) {
+      last_connect_poll_ms = now;
+      handle_connect_step(now);
+    }
 
     reap_peers(now);
 
-    if (client_mode && peers.empty()) {
+    if (client_mode && peers.empty() && !connecting) {
       if (backoff.exhausted()) {
         client_mode = false;
         reconnecting = false;
         dirty = true;
       } else if (now >= next_attempt_ms) {
-        attempt_connect(now);
+        start_connect(now);
       }
     }
   }
 
   void teardown() {
+    clear_pending_connect();
     if (reactor) {
       if (listener_token != 0) reactor->unwatch(listener_token);
       if (udp_token != 0) reactor->unwatch(udp_token);
@@ -861,6 +983,8 @@ struct NetConsole::Impl {
     client_mode = false;
     pipe_client_mode = false;
     reconnecting = false;
+    accept_failures = 0;
+    next_accept_ms = 0;
     backoff.reset();
     next_attempt_ms = 0;
     local_text.clear();
@@ -1070,7 +1194,7 @@ foundation::Result<void> NetConsole::connect_tcp(std::string host,
     impl.next_attempt_ms = 0;
     impl.log_line(LogKind::kInfo,
                   "连接 " + host + ":" + std::to_string(port));
-    impl.attempt_connect(now_ms());
+    impl.start_connect(now_ms());
   });
   return {};
 }
@@ -1090,7 +1214,7 @@ foundation::Result<void> NetConsole::connect_pipe(std::string name) {
     impl.backoff.reset();
     impl.next_attempt_ms = 0;
     impl.log_line(LogKind::kInfo, "连接 pipe:" + name);
-    impl.attempt_connect(now_ms());
+    impl.start_connect(now_ms());
   });
   return {};
 }
@@ -1114,6 +1238,13 @@ foundation::Result<void> NetConsole::send_datagram(std::string host,
     }
     domain::Message message = impl.make_message(domain::MessageKind::kChat);
     message.text = text;
+    if (impl.config.udp_require_token) {
+      message.token = impl.configured_token();
+      if (message.token.empty()) {
+        impl.log_line(LogKind::kError, "UDP 需要令牌，请先设置令牌");
+        return;
+      }
+    }
     const std::string wire = domain::encode_message(message);
     if (wire.empty()) {
       impl.log_line(LogKind::kError, "UDP 消息编码失败");
