@@ -30,6 +30,7 @@ void print_usage() {
       "  apparch_net                打开网络控制台窗口\n"
       "  apparch_net --selftest     进程内自检 TCP / UDP / 命名管道\n"
       "  apparch_net --http URL     发起一次 HTTP 请求并打印结果\n"
+      "  apparch_net --protocol   打印线上协议与限制\n"
       "  apparch_net --help\n");
 }
 
@@ -80,6 +81,22 @@ int fail(const char* step, const NetView& view) {
   std::fprintf(stderr, "状态: %s\n", view.status_text.c_str());
   print_log_tail(view, 8);
   return 1;
+}
+
+void print_protocol() {
+  std::printf(
+      "线上协议 v1（UTF-8）\n"
+      "  流传输（TCP / 命名管道）：4 字节大端长度 + payload，单帧上限由\n"
+      "    NetConsoleConfig::max_frame_bytes 决定，默认 1 MiB。\n"
+      "  UDP：一个报文一条消息，默认上限 1200 B；不分片、不重组、不重传。\n"
+      "  消息头：v1 kind=<类型> [name=<名字>] [channel=<频道>]\n"
+      "          [token=<令牌>] [ts=<Unix 毫秒>]\\n<body>\n"
+      "  头值中的 %%、空格、=、CR、LF、TAB 使用 %%XX 转义；body 原样传递，\n"
+      "  可包含换行。\n"
+      "  类型：hello welcome ping pong chat notice bye；未知类型忽略。\n"
+      "  令牌只出现在 hello / welcome；两端一致才接受连接，空令牌关闭校验。\n"
+      "  HTTP：明文 HTTP/1.1，https 需要 TLS 后端，当前明确拒绝而不是降级。\n"
+      "  命名管道仅允许 SYSTEM、Administrators 与当前用户。\n");
 }
 
 // --- self test -------------------------------------------------------------
@@ -270,6 +287,7 @@ int run_http(apparch::foundation::LoggerPtr logger, const std::string& url) {
 
 int main(int argc, char** argv) {
   bool selftest = false;
+  bool protocol = false;
   std::string http_url;
 
   const apparch::foundation::CommandLine line =
@@ -284,6 +302,8 @@ int main(int argc, char** argv) {
         return 1;
       }
       http_url = line.text[++index];
+    } else if (argument == "--protocol") {
+      protocol = true;
     } else if (argument == "--help" || argument == "-h") {
       print_usage();
       return 0;
@@ -298,6 +318,10 @@ int main(int argc, char** argv) {
   auto logger = loggers.create("net");
   logger->set_pattern("[%n][%l] %v");
 
+  if (protocol) {
+    print_protocol();
+    return 0;
+  }
   if (selftest) return run_selftest(logger);
   if (!http_url.empty()) return run_http(logger, http_url);
 

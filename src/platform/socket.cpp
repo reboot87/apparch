@@ -10,6 +10,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <sddl.h>
 #else
 #include <arpa/inet.h>
 #include <cerrno>
@@ -23,10 +24,12 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace apparch::platform {
@@ -264,6 +267,21 @@ class SocketStream {
     return sent;
   }
 
+  IoResult try_send(const void* data, std::size_t size) {
+    if (closed()) return {IoStatus::kClosed, 0};
+    const std::size_t bounded = std::min<std::size_t>(
+        size, static_cast<std::size_t>(std::numeric_limits<int>::max()));
+    const int written = ::send(handle_, static_cast<const char*>(data),
+                               static_cast<int>(bounded), 0);
+    if (written > 0) return {IoStatus::kOk, static_cast<std::size_t>(written)};
+    const int code = socket_error();
+    if (error_would_block(code) || error_interrupted(code)) {
+      return {IoStatus::kTimeout, 0};
+    }
+    close();
+    return {IoStatus::kClosed, 0};
+  }
+
   IoResult receive(void* data, std::size_t capacity, int timeout_ms) {
     if (closed()) return {IoStatus::kClosed, 0};
     const std::size_t bounded = std::min<std::size_t>(
@@ -332,12 +350,21 @@ class TcpConnectionImpl final : public TcpConnection {
     return stream_.send(data, size);
   }
 
+  IoResult try_send(const void* data, std::size_t size) override {
+    return stream_.try_send(data, size);
+  }
+
   IoResult receive(void* data, std::size_t capacity, int timeout_ms) override {
     return stream_.receive(data, capacity, timeout_ms);
   }
 
   void close() override { stream_.close(); }
   bool closed() const override { return stream_.closed(); }
+
+  IoDescriptor io_descriptor() const noexcept override {
+    if (closed()) return {};
+    return {static_cast<std::uintptr_t>(stream_.handle()), 1};
+  }
 
   std::string peer_text() const override { return describe_endpoint(peer_); }
 
@@ -399,6 +426,11 @@ class TcpListenerImpl final : public TcpListener {
   }
 
   std::uint16_t port() const override { return port_; }
+
+  IoDescriptor io_descriptor() const noexcept override {
+    if (handle_ == kInvalidSocket) return {};
+    return {static_cast<std::uintptr_t>(handle_), 1};
+  }
 
  private:
   SocketHandle handle_ = kInvalidSocket;
@@ -465,6 +497,11 @@ class UdpSocketImpl final : public UdpSocket {
 
   std::uint16_t port() const override { return port_; }
 
+  IoDescriptor io_descriptor() const noexcept override {
+    if (handle_ == kInvalidSocket) return {};
+    return {static_cast<std::uintptr_t>(handle_), 1};
+  }
+
  private:
   SocketHandle handle_ = kInvalidSocket;
   std::uint16_t port_ = 0;
@@ -528,6 +565,39 @@ class PipeChannelImpl final : public ByteChannel {
     return sent;
   }
 
+  IoResult try_send(const void* data, std::size_t size) override {
+    if (pipe_ == INVALID_HANDLE_VALUE) return {IoStatus::kClosed, 0};
+    const DWORD chunk = static_cast<DWORD>(
+        std::min<std::size_t>(size, 1U << 20U));
+    ::ResetEvent(write_overlapped_.hEvent);
+    DWORD written = 0;
+    if (::WriteFile(pipe_, data, chunk, &written, &write_overlapped_) == FALSE) {
+      if (::GetLastError() != ERROR_IO_PENDING) {
+        close();
+        return {IoStatus::kClosed, 0};
+      }
+      if (::WaitForSingleObject(write_overlapped_.hEvent, 0) !=
+          WAIT_OBJECT_0) {
+        // Cancel and drain before the OVERLAPPED can be reused.
+        ::CancelIoEx(pipe_, &write_overlapped_);
+        ::WaitForSingleObject(write_overlapped_.hEvent, INFINITE);
+        DWORD drained = 0;
+        ::GetOverlappedResult(pipe_, &write_overlapped_, &drained, FALSE);
+        return {IoStatus::kTimeout, 0};
+      }
+      if (::GetOverlappedResult(pipe_, &write_overlapped_, &written, FALSE) ==
+          FALSE) {
+        close();
+        return {IoStatus::kClosed, 0};
+      }
+    }
+    if (written == 0) {
+      close();
+      return {IoStatus::kClosed, 0};
+    }
+    return {IoStatus::kOk, static_cast<std::size_t>(written)};
+  }
+
   IoResult receive(void* data, std::size_t capacity, int timeout_ms) override {
     if (pipe_ == INVALID_HANDLE_VALUE) return {IoStatus::kClosed, 0};
     ::ResetEvent(read_overlapped_.hEvent);
@@ -584,6 +654,12 @@ class PipeChannelImpl final : public ByteChannel {
   }
 
   bool closed() const override { return pipe_ == INVALID_HANDLE_VALUE; }
+
+  IoDescriptor io_descriptor() const noexcept override {
+    if (pipe_ == INVALID_HANDLE_VALUE) return {};
+    return {reinterpret_cast<std::uintptr_t>(pipe_), 2};
+  }
+
   std::string peer_text() const override { return peer_; }
 
  private:
@@ -597,7 +673,10 @@ class PipeServerImpl final : public PipeServer {
  public:
   explicit PipeServerImpl(std::string name) : name_(std::move(name)) {
     path_ = pipe_path(name_);
+    event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
   }
+
+  ~PipeServerImpl() override { close(); }
 
   AcceptResult accept(int timeout_ms) override {
     AcceptResult result;
@@ -606,58 +685,88 @@ class PipeServerImpl final : public PipeServer {
       result.error = "PipeServer::accept: server already closed";
       return result;
     }
-    // One fresh instance per accept. PIPE_UNLIMITED_INSTANCES keeps several
-    // clients connectable while this keeps the state machine trivial.
-    HANDLE pipe = ::CreateNamedPipeW(
-        path_.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES,
-        64U * 1024U, 64U * 1024U, 0, nullptr);
-    if (pipe == INVALID_HANDLE_VALUE) {
+    // Keep one instance alive between accept() calls. Creating and destroying
+    // one on every zero-timeout poll would close the very instance a client is
+    // trying to open, and made "listen then connect" racy.
+    if (pending_ == INVALID_HANDLE_VALUE) {
+      // Restrict the pipe to SYSTEM, Administrators and the current owner.
+      // A NULL DACL here would let any local process join the console.
+      PSECURITY_DESCRIPTOR descriptor = nullptr;
+      SECURITY_ATTRIBUTES attributes{};
+      attributes.nLength = sizeof(attributes);
+      if (::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+              L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)",
+              SDDL_REVISION_1, &descriptor, nullptr) != FALSE) {
+        attributes.lpSecurityDescriptor = descriptor;
+      }
+      pending_ = ::CreateNamedPipeW(
+          path_.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+          PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+          PIPE_UNLIMITED_INSTANCES, 64U * 1024U, 64U * 1024U, 0,
+          descriptor == nullptr ? nullptr : &attributes);
+      if (descriptor != nullptr) ::LocalFree(descriptor);
+    }
+    if (pending_ == INVALID_HANDLE_VALUE) {
       result.status = AcceptStatus::kFailed;
       result.error = "PipeServer::accept: cannot create pipe " + name_;
       return result;
     }
+
     OVERLAPPED overlapped{};
-    overlapped.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    BOOL connected = ::ConnectNamedPipe(pipe, &overlapped);
+    overlapped.hEvent = event_;
+    ::ResetEvent(event_);
+    BOOL connected = ::ConnectNamedPipe(pending_, &overlapped);
     if (connected == FALSE) {
       const DWORD code = ::GetLastError();
       if (code == ERROR_PIPE_CONNECTED) {
         connected = TRUE;
       } else if (code == ERROR_IO_PENDING) {
         const DWORD wait = ::WaitForSingleObject(
-            overlapped.hEvent,
-            timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms));
+            event_, timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms));
         if (wait == WAIT_TIMEOUT) {
-          ::CancelIoEx(pipe, &overlapped);
-          ::WaitForSingleObject(overlapped.hEvent, INFINITE);
+          ::CancelIoEx(pending_, &overlapped);
+          ::WaitForSingleObject(event_, INFINITE);
           DWORD drained = 0;
-          ::GetOverlappedResult(pipe, &overlapped, &drained, FALSE);
-          ::CloseHandle(overlapped.hEvent);
-          ::CloseHandle(pipe);
-          return result;  // kTimeout
+          ::GetOverlappedResult(pending_, &overlapped, &drained, FALSE);
+          return result;  // kTimeout; pending_ stays usable
         }
         DWORD drained = 0;
-        connected = ::GetOverlappedResult(pipe, &overlapped, &drained, FALSE);
+        connected = ::GetOverlappedResult(pending_, &overlapped, &drained,
+                                          FALSE);
       }
     }
-    ::CloseHandle(overlapped.hEvent);
     if (connected == FALSE) {
-      ::CloseHandle(pipe);
       result.status = AcceptStatus::kFailed;
       result.error = "PipeServer::accept: connect failed for " + name_;
       return result;
     }
+
+    const HANDLE accepted = pending_;
+    pending_ = INVALID_HANDLE_VALUE;
     result.status = AcceptStatus::kAccepted;
-    result.connection = std::make_unique<PipeChannelImpl>(pipe, "pipe:" + name_);
+    result.connection = std::make_unique<PipeChannelImpl>(accepted,
+                                                          "pipe:" + name_);
     return result;
   }
 
-  void close() override { closed_ = true; }
+  void close() override {
+    closed_ = true;
+    if (pending_ != INVALID_HANDLE_VALUE) {
+      ::CancelIoEx(pending_, nullptr);
+      ::CloseHandle(pending_);
+      pending_ = INVALID_HANDLE_VALUE;
+    }
+    if (event_ != nullptr) {
+      ::CloseHandle(event_);
+      event_ = nullptr;
+    }
+  }
 
  private:
   std::string name_;
   std::wstring path_;
+  HANDLE pending_ = INVALID_HANDLE_VALUE;
+  HANDLE event_ = nullptr;
   bool closed_ = false;
 };
 
@@ -695,12 +804,22 @@ class PipeChannelImpl final : public ByteChannel {
     return stream_.send(data, size);
   }
 
+  IoResult try_send(const void* data, std::size_t size) override {
+    return stream_.try_send(data, size);
+  }
+
   IoResult receive(void* data, std::size_t capacity, int timeout_ms) override {
     return stream_.receive(data, capacity, timeout_ms);
   }
 
   void close() override { stream_.close(); }
   bool closed() const override { return stream_.closed(); }
+
+  IoDescriptor io_descriptor() const noexcept override {
+    if (closed()) return {};
+    return {static_cast<std::uintptr_t>(stream_.handle()), 1};
+  }
+
   std::string peer_text() const override { return peer_; }
 
  private:
@@ -781,9 +900,187 @@ Result<std::unique_ptr<ByteChannel>> connect_pipe(std::string_view name,
 
 #endif
 
+// One reactor serves one I/O thread. Sockets are ready when select() says so;
+// Windows named pipes cannot be selected, so they are checked with
+// PeekNamedPipe on every wait. A pipe check is a cheap kernel call and keeps
+// the same interface for both transports.
+class IoReactorImpl final : public IoReactor {
+ public:
+  Result<Token> watch(ByteChannel& channel) override {
+    return add(channel.io_descriptor());
+  }
+
+  Result<Token> watch(TcpListener& listener) override {
+    return add(listener.io_descriptor());
+  }
+
+  Result<Token> watch(UdpSocket& socket) override {
+    return add(socket.io_descriptor());
+  }
+
+  Result<void> unwatch(Token token) override {
+    for (auto it = registrations_.begin(); it != registrations_.end(); ++it) {
+      if (it->token == token) {
+        registrations_.erase(it);
+        return Result<void>();
+      }
+    }
+    return Error(ErrorCode::kNotFound,
+                 std::string(__func__) + ": unknown token " +
+                     std::to_string(token));
+  }
+
+  Result<void> watch_write(Token token, bool enable) override {
+    for (auto& registration : registrations_) {
+      if (registration.token == token) {
+        registration.want_write = enable;
+        return Result<void>();
+      }
+    }
+    return Error(ErrorCode::kNotFound,
+                 std::string(__func__) + ": unknown token " +
+                     std::to_string(token));
+  }
+
+  int wait(std::vector<Event>& events, int timeout_ms) override {
+    events.clear();
+    if (timeout_ms < 0) timeout_ms = 1000;
+
+#if defined(_WIN32)
+    fd_set readable;
+    fd_set writable;
+    fd_set failed;
+    FD_ZERO(&readable);
+    FD_ZERO(&writable);
+    FD_ZERO(&failed);
+    int socket_count = 0;
+
+    for (const auto& registration : registrations_) {
+      if (registration.descriptor.kind == 0) continue;
+      if (registration.descriptor.kind == 2) {
+        const HANDLE pipe =
+            reinterpret_cast<HANDLE>(registration.descriptor.handle);
+        DWORD available = 0;
+        if (::PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) ==
+            FALSE) {
+          events.push_back({registration.token, false, false, true});
+          continue;
+        }
+        if (available > 0) {
+          events.push_back({registration.token, true, false, false});
+        } else if (registration.want_write) {
+          events.push_back({registration.token, false, true, false});
+        }
+        continue;
+      }
+      const SOCKET handle =
+          static_cast<SOCKET>(registration.descriptor.handle);
+      FD_SET(handle, &readable);
+      FD_SET(handle, &failed);
+      if (registration.want_write) FD_SET(handle, &writable);
+      ++socket_count;
+    }
+
+    if (socket_count == 0) {
+      if (events.empty() && timeout_ms > 0) {
+        ::Sleep(static_cast<DWORD>(timeout_ms));
+      }
+      return static_cast<int>(events.size());
+    }
+
+    timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = static_cast<long>((timeout_ms % 1000) * 1000);
+    const int rc = ::select(0, &readable, &writable, &failed, &tv);
+    if (rc < 0) return -1;
+    if (rc > 0) {
+      for (const auto& registration : registrations_) {
+        if (registration.descriptor.kind != 1) continue;
+        const SOCKET handle =
+            static_cast<SOCKET>(registration.descriptor.handle);
+        Event event{registration.token, FD_ISSET(handle, &readable) != 0,
+                    FD_ISSET(handle, &writable) != 0,
+                    FD_ISSET(handle, &failed) != 0};
+        if (event.readable || event.writable || event.failed) {
+          events.push_back(event);
+        }
+      }
+    }
+    return static_cast<int>(events.size());
+#else
+    fd_set readable;
+    fd_set writable;
+    fd_set failed;
+    FD_ZERO(&readable);
+    FD_ZERO(&writable);
+    FD_ZERO(&failed);
+    int highest = -1;
+    for (const auto& registration : registrations_) {
+      if (registration.descriptor.kind == 0) continue;
+      const int handle = static_cast<int>(registration.descriptor.handle);
+      FD_SET(handle, &readable);
+      FD_SET(handle, &failed);
+      if (registration.want_write) FD_SET(handle, &writable);
+      highest = std::max(highest, handle);
+    }
+    if (highest < 0) {
+      if (timeout_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+      }
+      return 0;
+    }
+    timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = static_cast<long>((timeout_ms % 1000) * 1000);
+    const int rc = ::select(highest + 1, &readable, &writable, &failed, &tv);
+    if (rc < 0) {
+      if (error_interrupted(socket_error())) return 0;
+      return -1;
+    }
+    if (rc > 0) {
+      for (const auto& registration : registrations_) {
+        if (registration.descriptor.kind == 0) continue;
+        const int handle = static_cast<int>(registration.descriptor.handle);
+        Event event{registration.token, FD_ISSET(handle, &readable) != 0,
+                    FD_ISSET(handle, &writable) != 0,
+                    FD_ISSET(handle, &failed) != 0};
+        if (event.readable || event.writable || event.failed) {
+          events.push_back(event);
+        }
+      }
+    }
+    return static_cast<int>(events.size());
+#endif
+  }
+
+ private:
+  struct Registration {
+    Token token = 0;
+    IoDescriptor descriptor{};
+    bool want_write = false;
+  };
+
+  Result<Token> add(IoDescriptor descriptor) {
+    if (descriptor.kind == 0) {
+      return Error(ErrorCode::kInvalidState,
+                   std::string(__func__) + ": descriptor is closed");
+    }
+    const Token token = next_++;
+    registrations_.push_back({token, descriptor, false});
+    return token;
+  }
+
+  Token next_ = 1;
+  std::vector<Registration> registrations_;
+};
+
 }  // namespace
 
 bool network_available() { return ensure_stack(); }
+
+Result<std::unique_ptr<IoReactor>> IoReactor::create() {
+  return std::unique_ptr<IoReactor>(new IoReactorImpl());
+}
 
 Result<std::string> resolve_host(std::string_view host) {
   SockLen length = 0;

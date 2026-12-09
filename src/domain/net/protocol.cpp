@@ -157,6 +157,10 @@ std::string encode_message(const Message& message) {
     out += " channel=";
     out += escape_header_value(message.channel);
   }
+  if (!message.token.empty()) {
+    out += " token=";
+    out += escape_header_value(message.token);
+  }
   if (message.stamp_ms != 0) {
     out += " ts=";
     out += std::to_string(message.stamp_ms);
@@ -211,6 +215,8 @@ foundation::Result<Message> decode_message(std::string_view wire) {
       message.name = decoded;
     } else if (key == "channel") {
       message.channel = decoded;
+    } else if (key == "token") {
+      message.token = decoded;
     } else if (key == "ts") {
       if (!parse_int64(decoded, &message.stamp_ms)) {
         return foundation::Error(foundation::ErrorCode::kFormat,

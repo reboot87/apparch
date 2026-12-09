@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "domain/net/backoff.hpp"
 #include "domain/net/protocol.hpp"
 #include "foundation/core/result.hpp"
 #include "foundation/diagnostics/log.hpp"
@@ -26,6 +27,18 @@ enum class TransportKind {
 
 // Stable lowercase token for logs and tests.
 const char* to_string(TransportKind kind) noexcept;
+
+// Runtime limits. Values are applied on the I/O thread by configure(); the
+// defaults keep the console predictable for an interactive diagnostic tool.
+struct NetConsoleConfig {
+  std::size_t max_peers = 8;
+  std::size_t receive_chunk = 8192;
+  std::size_t max_datagram_bytes = 1200;
+  std::size_t max_frame_bytes = 1U << 20;
+  std::int64_t heartbeat_interval_ms = 1000;
+  int heartbeat_missed_limit = 5;
+  domain::BackoffPolicy backoff{};
+};
 
 // Colour class of a log line. The view maps these onto brushes; the console
 // never formats anything for display beyond the text itself.
@@ -128,8 +141,14 @@ class NetConsole final {
   void request_http(std::string method, std::string url, std::string body);
 
   // --- identity ------------------------------------------------------------
+  // Applies limits on the I/O thread; call before starting a transport for a
+  // clean slate. Changing the backoff policy resets the failure counter.
+  void configure(NetConsoleConfig config);
   void set_name(std::string name);
   void set_channel(std::string channel);
+  // Shared secret sent in the handshake. An empty token disables the check;
+  // both peers must be configured with the same value to talk to each other.
+  void set_token(std::string token);
 
   // --- observation ---------------------------------------------------------
   void set_view_handler(ViewHandler handler);

@@ -7,6 +7,8 @@
 #include <string_view>
 #include <vector>
 
+#include "foundation/core/result.hpp"
+
 namespace apparch::domain {
 
 // Wire framing for the stream transports (TCP, named pipes). A stream gives no
@@ -70,12 +72,26 @@ inline bool append_frame(std::vector<std::uint8_t>& out,
   return append_frame(out, payload.data(), payload.size(), limits);
 }
 
-// Builds a standalone framed message.
+// Builds a standalone framed message. An empty result means the payload was
+// rejected by the limits; prefer try_encode_frame in production code so the
+// rejection cannot be mistaken for a valid zero-length frame.
 inline std::vector<std::uint8_t> encode_frame(std::string_view payload,
                                               const FrameLimits& limits = {}) {
   std::vector<std::uint8_t> out;
   out.reserve(payload.size() + 4);
   append_frame(out, payload, limits);
+  return out;
+}
+
+inline foundation::Result<std::vector<std::uint8_t>> try_encode_frame(
+    std::string_view payload, const FrameLimits& limits = {}) {
+  std::vector<std::uint8_t> out;
+  out.reserve(payload.size() + 4);
+  if (!append_frame(out, payload, limits)) {
+    return foundation::Error(
+        foundation::ErrorCode::kInvalidArgument,
+        "try_encode_frame: payload rejected by frame limits");
+  }
   return out;
 }
 

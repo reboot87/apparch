@@ -57,6 +57,9 @@ struct Message {
   MessageKind kind = MessageKind::kUnknown;
   std::string name;     // sender name, set by kHello and copied into kChat
   std::string channel;  // room or topic
+  // Shared secret presented in kHello. Empty means the peer did not send one;
+  // the server decides whether that is acceptable.
+  std::string token;
   std::int64_t stamp_ms = 0;
   std::string text;     // body: chat line, notice, ping note, ...
 };

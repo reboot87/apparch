@@ -2,6 +2,7 @@
 // the transport half exercises the real platform sockets on loopback so a
 // regression in framing, timeouts or Winsock initialisation is caught here
 // rather than by clicking buttons in the GUI.
+#include "application/net_console.hpp"
 #include "domain/net/backoff.hpp"
 #include "domain/net/frame.hpp"
 #include "domain/net/heartbeat.hpp"
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,6 +28,29 @@ namespace {
 
 std::string as_text(const std::vector<std::uint8_t>& bytes) {
   return std::string(bytes.begin(), bytes.end());
+}
+
+bool log_contains(const apparch::application::NetView& view,
+                  const std::string& needle) {
+  for (const auto& line : view.log) {
+    if (line.text.find(needle) != std::string::npos) return true;
+  }
+  return false;
+}
+
+std::uint16_t bound_port(const std::string& text) {
+  const std::size_t colon = text.rfind(':');
+  if (colon == std::string::npos || colon + 1 >= text.size()) return 0;
+  return static_cast<std::uint16_t>(std::stoul(text.substr(colon + 1)));
+}
+
+template <typename Predicate>
+bool wait_for(Predicate predicate, int timeout_ms) {
+  for (int waited = 0; waited <= timeout_ms; waited += 20) {
+    if (predicate()) return true;
+    std::this_thread::sleep_for(20ms);
+  }
+  return predicate();
 }
 
 }  // namespace
@@ -410,4 +435,153 @@ APPARCH_TEST_CASE("named pipe loopback carries framed messages") {
   client->close();
   accepted.connection->close();
   served.value()->close();
+}
+
+APPARCH_TEST_CASE("reactor waits for listeners and byte channels") {
+  auto created = platform::IoReactor::create();
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  platform::IoReactor& reactor = *created.value();
+
+  const auto bound = platform::TcpListener::bind({"127.0.0.1", 0});
+  APPARCH_CHECK(bound.ok());
+  if (!bound.ok()) return;
+  auto listener_watch = reactor.watch(*bound.value());
+  APPARCH_CHECK(listener_watch.ok());
+  if (!listener_watch.ok()) return;
+
+  std::vector<platform::IoReactor::Event> events;
+  APPARCH_CHECK_EQ(reactor.wait(events, 40), 0);  // nothing pending yet
+
+  auto client = platform::tcp_connect({"127.0.0.1", bound.value()->port()}, 3000);
+  APPARCH_CHECK(client.ok());
+  if (!client.ok()) {
+    reactor.unwatch(listener_watch.value());
+    return;
+  }
+  APPARCH_CHECK(reactor.wait(events, 2000) > 0);
+  bool listener_ready = false;
+  for (const auto& event : events) {
+    if (event.token == listener_watch.value() && event.readable) {
+      listener_ready = true;
+    }
+  }
+  APPARCH_CHECK(listener_ready);
+  reactor.unwatch(listener_watch.value());
+
+  const platform::AcceptResult accepted = bound.value()->accept(0);
+  APPARCH_CHECK(accepted.status == platform::AcceptStatus::kAccepted);
+  if (accepted.status != platform::AcceptStatus::kAccepted) return;
+  auto channel_watch = reactor.watch(*accepted.connection);
+  APPARCH_CHECK(channel_watch.ok());
+  if (!channel_watch.ok()) return;
+
+  const std::vector<std::uint8_t> wire = domain::encode_frame("reactor");
+  const platform::IoResult sent = client.value()->try_send(wire.data(), wire.size());
+  APPARCH_CHECK(sent.status == platform::IoStatus::kOk);
+  APPARCH_CHECK_EQ(sent.bytes, wire.size());
+  APPARCH_CHECK(reactor.wait(events, 2000) > 0);
+  bool channel_ready = false;
+  for (const auto& event : events) {
+    if (event.token == channel_watch.value() && event.readable) {
+      channel_ready = true;
+    }
+  }
+  APPARCH_CHECK(channel_ready);
+
+  reactor.unwatch(channel_watch.value());
+  accepted.connection->close();
+  client.value()->close();
+  bound.value()->close();
+}
+
+
+APPARCH_TEST_CASE("protocol carries an escaped handshake token") {
+  domain::Message message;
+  message.kind = domain::MessageKind::kHello;
+  message.name = "alice";
+  message.token = "secret token%1";
+  const auto decoded = domain::decode_message(domain::encode_message(message));
+  APPARCH_CHECK(decoded.ok());
+  APPARCH_CHECK_EQ(decoded.value().token, std::string("secret token%1"));
+}
+
+APPARCH_TEST_CASE("console rejects a peer with the wrong token") {
+  application::NetConsole server;
+  application::NetConsole client;
+  server.set_token("correct-horse");
+  client.set_token("wrong-horse");
+  APPARCH_CHECK(server.listen_tcp(0).ok());
+  APPARCH_CHECK(wait_for([&server] { return bound_port(server.view().local_text) != 0; },
+                         2000));
+  const std::uint16_t port = bound_port(server.view().local_text);
+  APPARCH_CHECK(port != 0);
+  APPARCH_CHECK(client.connect_tcp("127.0.0.1", port).ok());
+  APPARCH_CHECK(wait_for(
+      [&server] { return log_contains(server.view(), "令牌不匹配"); }, 3000));
+  server.stop();
+  client.stop();
+}
+
+APPARCH_TEST_CASE("console refuses UDP messages larger than one MTU") {
+  application::NetConsole console;
+  APPARCH_CHECK(console.bind_udp(0).ok());
+  APPARCH_CHECK(wait_for(
+      [&console] { return bound_port(console.view().local_text) != 0; }, 2000));
+  const std::uint16_t port = bound_port(console.view().local_text);
+  APPARCH_CHECK(port != 0);
+  APPARCH_CHECK(console.send_datagram("127.0.0.1", port,
+                                      std::string(2000, 'x')).ok());
+  APPARCH_CHECK(wait_for(
+      [&console] { return log_contains(console.view(), "超过 1200 B 上限"); },
+      2000));
+  console.stop();
+}
+
+APPARCH_TEST_CASE("checked frame encoding reports rejected payloads") {
+  auto rejected = domain::try_encode_frame("");
+  APPARCH_CHECK(!rejected.ok());
+  APPARCH_CHECK(!rejected.error().message.empty());
+  auto accepted = domain::try_encode_frame("payload");
+  APPARCH_CHECK(accepted.ok());
+  APPARCH_CHECK_EQ(accepted.value().size(), std::size_t(11));
+}
+
+
+APPARCH_TEST_CASE("frame decoder survives random chunk boundaries") {
+  std::mt19937 rng(20261209);
+  std::uniform_int_distribution<int> size_dist(1, 180);
+  std::uniform_int_distribution<int> chunk_dist(1, 37);
+
+  std::vector<std::string> messages;
+  std::vector<std::uint8_t> stream;
+  for (int index = 0; index < 120; ++index) {
+    messages.emplace_back(static_cast<std::size_t>(size_dist(rng)),
+                          static_cast<char>('a' + (index % 26)));
+    const auto frame = domain::encode_frame(messages.back());
+    stream.insert(stream.end(), frame.begin(), frame.end());
+  }
+
+  domain::FrameDecoder decoder;
+  std::size_t decoded = 0;
+  std::size_t offset = 0;
+  while (offset < stream.size()) {
+    const std::size_t chunk = std::min<std::size_t>(
+        static_cast<std::size_t>(chunk_dist(rng)), stream.size() - offset);
+    decoder.feed(stream.data() + offset, chunk);
+    offset += chunk;
+    std::string payload;
+    for (;;) {
+      const domain::DecodeStatus status = decoder.next(&payload);
+      if (status == domain::DecodeStatus::kNeedMore) break;
+      APPARCH_CHECK(status == domain::DecodeStatus::kFrame);
+      APPARCH_CHECK(decoded < messages.size());
+      if (decoded < messages.size()) {
+        APPARCH_CHECK_EQ(payload, messages[decoded]);
+      }
+      ++decoded;
+    }
+  }
+  APPARCH_CHECK_EQ(decoded, messages.size());
+  APPARCH_CHECK_EQ(decoder.buffered(), std::size_t(0));
 }

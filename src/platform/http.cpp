@@ -1,31 +1,15 @@
 #include "platform/http.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <system_error>
 #include <utility>
 
-#include "foundation/system/error_text.hpp"
 #include "foundation/text/string.hpp"
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <cerrno>
-#include <netdb.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
-#endif
+#include "platform/socket.hpp"
 
 namespace apparch::platform {
 
@@ -36,56 +20,6 @@ using foundation::ErrorCode;
 using foundation::Result;
 
 namespace {
-
-#if defined(_WIN32)
-using SocketHandle = SOCKET;
-constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
-
-void close_socket(SocketHandle socket) noexcept {
-  if (socket != kInvalidSocket) ::closesocket(socket);
-}
-
-std::error_code last_socket_error() noexcept {
-  return std::error_code(::WSAGetLastError(), std::system_category());
-}
-
-// Winsock must be initialised per process; RAII keeps the pair balanced even
-// when an early return happens in the middle of a request.
-class WinsockScope {
- public:
-  WinsockScope() {
-    WSADATA data{};
-    ok_ = ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
-  }
-  ~WinsockScope() {
-    if (ok_) ::WSACleanup();
-  }
-  WinsockScope(const WinsockScope&) = delete;
-  WinsockScope& operator=(const WinsockScope&) = delete;
-  bool ok() const noexcept { return ok_; }
-
- private:
-  bool ok_ = false;
-};
-
-#else
-using SocketHandle = int;
-constexpr SocketHandle kInvalidSocket = -1;
-
-void close_socket(SocketHandle socket) noexcept {
-  if (socket != kInvalidSocket) ::close(socket);
-}
-
-std::error_code last_socket_error() noexcept {
-  return std::error_code(errno, std::system_category());
-}
-
-class WinsockScope {
- public:
-  bool ok() const noexcept { return true; }
-};
-
-#endif
 
 Error unsupported_scheme(std::string_view scheme) {
   return Error{foundation::ErrorCode::kUnsupported,
@@ -306,72 +240,14 @@ Result<HttpResponse> http_request(const HttpRequest& request) {
             parsed.value().scheme + "'"});
   }
 
-  WinsockScope winsock;
-  if (!winsock.ok()) {
-    return Result<HttpResponse>(Error{foundation::ErrorCode::kNotConfigured,
-                                      std::string(__func__) +
-                                          ": WSAStartup failed"});
-  }
-
-  struct addrinfo hints {};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_protocol = IPPROTO_TCP;
-
-  struct addrinfo* candidates = nullptr;
-  const int resolved = ::getaddrinfo(parsed.value().host.c_str(),
-                                     parsed.value().port.c_str(), &hints,
-                                     &candidates);
-  if (resolved != 0) {
-#if defined(_WIN32)
-    const std::string reason = std::to_string(resolved);
-#else
-    const std::string reason = ::gai_strerror(resolved);
-#endif
-    return Result<HttpResponse>(
-        Error{foundation::ErrorCode::kNotFound,
-              std::string(__func__) + ": cannot resolve '" +
-                  parsed.value().host + "': " + reason});
-  }
-
-  SocketHandle socket = kInvalidSocket;
-  for (struct addrinfo* candidate = candidates; candidate != nullptr;
-       candidate = candidate->ai_next) {
-    socket = ::socket(candidate->ai_family, candidate->ai_socktype,
-                      candidate->ai_protocol);
-    if (socket == kInvalidSocket) continue;
-    if (::connect(socket, candidate->ai_addr,
-                  static_cast<int>(candidate->ai_addrlen)) == 0) {
-      break;
-    }
-    close_socket(socket);
-    socket = kInvalidSocket;
-  }
-  ::freeaddrinfo(candidates);
-
-  if (socket == kInvalidSocket) {
-    return Result<HttpResponse>(foundation::platform_error(
-        foundation::ErrorCode::kIo,
-        std::string(__func__) + ": cannot connect to " + parsed.value().host +
-            ":" + parsed.value().port,
-        last_socket_error()));
-  }
-
-  // Bound both directions; a stalled peer must not hang the caller forever.
-#if defined(_WIN32)
-  const DWORD timeout = static_cast<DWORD>(request.timeout_millis);
-  ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO,
-               reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-  ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
-               reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-#else
-  struct timeval timeout {};
-  timeout.tv_sec = static_cast<time_t>(request.timeout_millis / 1000U);
-  timeout.tv_usec =
-      static_cast<suseconds_t>((request.timeout_millis % 1000U) * 1000U);
-  ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-  ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-#endif
+  Endpoint endpoint;
+  endpoint.host = parsed.value().host;
+  endpoint.port = static_cast<std::uint16_t>(std::stoul(parsed.value().port));
+  auto connection = tcp_connect(endpoint,
+                                static_cast<int>(std::min<std::size_t>(
+                                    request.timeout_millis, 60000U)));
+  if (!connection) return connection.error();
+  platform::ByteChannel& channel = *connection.value();
 
   // Build the request head. Connection: close keeps the read loop simple and
   // is allowed by HTTP/1.1.
@@ -405,42 +281,43 @@ Result<HttpResponse> http_request(const HttpRequest& request) {
   head += "\r\n";
   head += request.body;
 
-  std::size_t sent = 0;
-  while (sent < head.size()) {
-    const int written =
-        ::send(socket, head.data() + sent,
-               static_cast<int>(head.size() - sent), 0);
-    if (written <= 0) {
-      close_socket(socket);
-      return Result<HttpResponse>(foundation::platform_error(
-          foundation::ErrorCode::kIo,
-          std::string(__func__) + ": send failed", last_socket_error()));
-    }
-    sent += static_cast<std::size_t>(written);
+  const auto written = channel.send(head.data(), head.size());
+  if (!written) {
+    return Result<HttpResponse>(Error{
+        foundation::ErrorCode::kIo,
+        std::string(__func__) + ": send failed: " + written.error().message});
   }
 
   std::string raw;
-  char buffer[16U * 1024U];
+  std::array<char, 16U * 1024U> buffer{};
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(request.timeout_millis);
   for (;;) {
-    const int received =
-        ::recv(socket, buffer, static_cast<int>(sizeof(buffer)), 0);
-    if (received < 0) {
-      close_socket(socket);
-      return Result<HttpResponse>(foundation::platform_error(
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               deadline - std::chrono::steady_clock::now())
+                               .count();
+    if (remaining <= 0) {
+      return Result<HttpResponse>(Error{
           foundation::ErrorCode::kIo,
-          std::string(__func__) + ": receive failed", last_socket_error()));
+          std::string(__func__) + ": receive timed out"});
     }
-    if (received == 0) break;  // peer closed: end of response
-    raw.append(buffer, static_cast<std::size_t>(received));
+    const IoResult result =
+        channel.receive(buffer.data(), buffer.size(), static_cast<int>(remaining));
+    if (result.status == IoStatus::kTimeout) {
+      return Result<HttpResponse>(Error{
+          foundation::ErrorCode::kIo,
+          std::string(__func__) + ": receive timed out"});
+    }
+    if (result.status == IoStatus::kClosed || result.bytes == 0) break;
+    raw.append(buffer.data(), result.bytes);
     if (raw.size() > request.max_body_bytes + (256U * 1024U)) {
-      close_socket(socket);
       return Result<HttpResponse>(Error{
           foundation::ErrorCode::kFormat,
           std::string(__func__) + ": response exceeds " +
               std::to_string(request.max_body_bytes) + " bytes"});
     }
   }
-  close_socket(socket);
+  channel.close();
 
   const Result<ParsedHead> head_parsed = parse_head(raw);
   if (!head_parsed) {

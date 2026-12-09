@@ -73,10 +73,14 @@ std::string one_line(std::string text) {
 }
 
 constexpr std::size_t kMaxLogLines = 300;
-constexpr std::size_t kMaxPeers = 8;
-constexpr std::size_t kReceiveChunk = 8192;
-constexpr int kIoTimeoutMs = 12;
 constexpr int kConnectTimeoutMs = 3000;
+// One datagram must fit in a typical Ethernet MTU. The UDP transport does no
+// fragmentation or reassembly, so a larger message is rejected up front with a
+// clear error instead of being dropped silently by the network.
+// Defaults moved to NetConsoleConfig in application/net_console.hpp.
+// Requests are independent; one slow host must not queue every other UI
+// action behind it. Three workers is enough for a diagnostic console.
+constexpr int kHttpWorkers = 3;
 
 // A queued command. std::function is not usable here because the commands own
 // the listener/socket they hand to the I/O thread, and a unique_ptr makes the
@@ -151,6 +155,12 @@ struct NetConsole::Impl {
     domain::HeartbeatMonitor heartbeat;
     std::string address;  // "127.0.0.1:5000" or "pipe:demo"
     std::string name;     // from kHello, empty until handshaked
+    // Outbound frames wait here when the peer is not writable. The I/O thread
+    // never blocks on a slow consumer: it only flushes on a writability event.
+    std::deque<std::vector<std::uint8_t>> outbound;
+    std::size_t outbound_offset = 0;
+    platform::IoReactor::Token token = 0;
+    bool watching_write = false;
     std::uint64_t frames_in = 0;
     std::uint64_t frames_out = 0;
     bool handshaked = false;
@@ -164,6 +174,8 @@ struct NetConsole::Impl {
   };
 
   foundation::LoggerPtr logger;
+  // I/O-thread owned; configure() queues updates so no lock is needed here.
+  NetConsoleConfig config;
 
   // --- shared -------------------------------------------------------------
   mutable std::mutex mutex;
@@ -177,6 +189,9 @@ struct NetConsole::Impl {
   std::string last_error;
   std::string display_name = "console";
   std::string display_channel = "lobby";
+  // Shared secret. Guarded by `mutex` because the view thread can update it
+  // while the I/O thread is composing handshakes.
+  std::string access_token;
   std::atomic<TransportKind> kind{TransportKind::kNone};
 
   // --- I/O thread owned ---------------------------------------------------
@@ -185,6 +200,12 @@ struct NetConsole::Impl {
   std::unique_ptr<platform::PipeServer> pipe_server;
   std::unique_ptr<platform::UdpSocket> udp_socket;
   std::vector<std::unique_ptr<Peer>> peers;
+  std::unique_ptr<platform::IoReactor> reactor = [] {
+    auto created = platform::IoReactor::create();
+    return created ? std::move(created).take() : nullptr;
+  }();
+  platform::IoReactor::Token listener_token = 0;
+  platform::IoReactor::Token udp_token = 0;
   domain::Backoff backoff;
   std::mt19937 rng{std::random_device{}()};
   std::int64_t next_attempt_ms = 0;
@@ -205,7 +226,7 @@ struct NetConsole::Impl {
   std::uint64_t next_log_seq = 1;
 
   // --- HTTP thread owned --------------------------------------------------
-  std::thread http_thread;
+  std::vector<std::thread> http_threads;
   std::mutex http_mutex;  // guards http_jobs only
   std::condition_variable http_cv;
   std::deque<HttpJob> http_jobs;
@@ -214,7 +235,7 @@ struct NetConsole::Impl {
   // written by the HTTP thread. They get their own lock, and no code ever holds
   // it together with `mutex`, so there is no lock ordering to get wrong.
   mutable std::mutex http_state_mutex;
-  bool http_busy = false;
+  int http_inflight = 0;
   std::string http_status_text;
 
   explicit Impl(foundation::LoggerPtr log) : logger(std::move(log)) {}
@@ -269,7 +290,7 @@ struct NetConsole::Impl {
     view.error = last_error;
     {
       std::lock_guard<std::mutex> http_lock(http_state_mutex);
-      view.http_busy = http_busy;
+      view.http_busy = http_inflight > 0;
       view.http_status_text = http_status_text;
     }
     view.listening = (tcp_listener != nullptr) || (pipe_server != nullptr);
@@ -362,9 +383,14 @@ struct NetConsole::Impl {
 
   domain::HeartbeatPolicy heartbeat_policy() const {
     domain::HeartbeatPolicy policy;
-    policy.interval_ms = 1000;
-    policy.missed_limit = 5;
+    policy.interval_ms = config.heartbeat_interval_ms;
+    policy.missed_limit = config.heartbeat_missed_limit;
     return policy;
+  }
+
+  std::string configured_token() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return access_token;
   }
 
   domain::Message make_message(domain::MessageKind message_kind) const {
@@ -373,40 +399,90 @@ struct NetConsole::Impl {
     message.name = display_name;
     message.channel = display_channel;
     message.stamp_ms = wall_ms();
+    // Only the handshake carries the secret; chat traffic keeps it off the
+    // wire after the peer has been accepted.
+    if (message_kind == domain::MessageKind::kHello ||
+        message_kind == domain::MessageKind::kWelcome) {
+      message.token = configured_token();
+    }
     return message;
+  }
+
+  // Sends as much as the socket accepts right now. When the peer is slow the
+  // remainder stays queued and writability is watched until it drains.
+  bool flush_peer(Peer& peer) {
+    while (!peer.outbound.empty()) {
+      const std::vector<std::uint8_t>& front = peer.outbound.front();
+      const std::uint8_t* bytes = front.data() + peer.outbound_offset;
+      const std::size_t remaining = front.size() - peer.outbound_offset;
+      const platform::IoResult result = peer.channel->try_send(bytes, remaining);
+      if (result.status == platform::IoStatus::kOk && result.bytes > 0) {
+        bytes_out += result.bytes;
+        peer.outbound_offset += result.bytes;
+        if (peer.outbound_offset == front.size()) {
+          peer.outbound.pop_front();
+          peer.outbound_offset = 0;
+          ++peer.frames_out;
+          ++frames_out;
+        }
+        continue;
+      }
+      if (result.status == platform::IoStatus::kTimeout) {
+        if (!peer.watching_write && reactor && peer.token != 0) {
+          reactor->watch_write(peer.token, true);
+          peer.watching_write = true;
+        }
+        return true;  // queued, not failed
+      }
+      log_line(LogKind::kError, "发送失败：" + peer.address);
+      return false;
+    }
+    if (peer.watching_write && reactor && peer.token != 0) {
+      reactor->watch_write(peer.token, false);
+      peer.watching_write = false;
+    }
+    return true;
   }
 
   bool send_message(Peer& peer, const domain::Message& message) {
     if (!peer.channel || peer.channel->closed()) return false;
-    std::vector<std::uint8_t> framed;
-    if (!domain::append_frame(framed, domain::encode_message(message))) {
-      log_line(LogKind::kError, "消息过大，无法发送");
+    domain::FrameLimits limits;
+    limits.max_frame_size = config.max_frame_bytes;
+    auto framed = domain::try_encode_frame(domain::encode_message(message), limits);
+    if (!framed) {
+      log_line(LogKind::kError, "消息过大，无法发送：" +
+                                    framed.error().message);
       return false;
     }
-    auto sent = peer.channel->send(framed.data(), framed.size());
-    if (!sent) {
-      log_line(LogKind::kError, "发送失败：" + sent.error().message);
-      return false;
-    }
-    bytes_out += sent.value();
-    ++peer.frames_out;
-    ++frames_out;
-    return true;
+    peer.outbound.push_back(std::move(framed).take());
+    return flush_peer(peer);
   }
 
   void add_peer(std::unique_ptr<platform::ByteChannel> channel) {
     if (!channel) return;
-    if (peers.size() >= kMaxPeers) {
+    if (peers.size() >= config.max_peers) {
       log_line(LogKind::kError,
-               "拒绝连接：已达 " + std::to_string(kMaxPeers) + " 个上限");
+               "拒绝连接：已达 " + std::to_string(config.max_peers) + " 个上限");
       channel->close();
       return;
     }
     auto peer = std::make_unique<Peer>();
     peer->address = channel->peer_text();
     peer->channel = std::move(channel);
+    domain::FrameLimits limits;
+    limits.max_frame_size = config.max_frame_bytes;
+    peer->decoder = domain::FrameDecoder(limits);
     peer->heartbeat = domain::HeartbeatMonitor(heartbeat_policy());
     peer->heartbeat.start(now_ms());
+    if (reactor) {
+      auto watched = reactor->watch(*peer->channel);
+      if (watched) {
+        peer->token = watched.value();
+      } else {
+        log_line(LogKind::kError, "无法监听 " + peer->address + "：" +
+                                      watched.error().message);
+      }
+    }
     log_line(LogKind::kInfo, "已连接 " + peer->address);
 
     Peer& reference = *peer;
@@ -480,6 +556,13 @@ struct NetConsole::Impl {
 
     switch (message.kind) {
       case domain::MessageKind::kHello: {
+        const std::string expected = configured_token();
+        if (!expected.empty() && message.token != expected) {
+          log_line(LogKind::kError,
+                   one_line(peer.address) + " 令牌不匹配，拒绝连接");
+          peer.dead = true;
+          break;
+        }
         peer.handshaked = true;
         if (!message.name.empty()) peer.name = message.name;
         log_line(LogKind::kInbound,
@@ -492,11 +575,18 @@ struct NetConsole::Impl {
         send_message(peer, welcome);
         break;
       }
-      case domain::MessageKind::kWelcome:
+      case domain::MessageKind::kWelcome: {
+        const std::string expected = configured_token();
+        if (!expected.empty() && message.token != expected) {
+          log_line(LogKind::kError, "服务器令牌不匹配，断开连接");
+          peer.dead = true;
+          break;
+        }
         peer.handshaked = true;
         log_line(LogKind::kInbound, "服务器接受 name=" + message.name +
                                         " channel=" + message.channel);
         break;
+      }
       case domain::MessageKind::kPing: {
         domain::Message pong;
         pong.kind = domain::MessageKind::kPong;
@@ -547,12 +637,12 @@ struct NetConsole::Impl {
   }
 
   void read_peer(Peer& peer) {
-    std::uint8_t buffer[kReceiveChunk];
+    std::vector<std::uint8_t> buffer(config.receive_chunk);
     // The first read may wait for the timer tick; the remaining rounds drain
     // whatever is already queued so a burst is not spread over many ticks.
     for (int round = 0; round < 4; ++round) {
-      const platform::IoResult result = peer.channel->receive(
-          buffer, sizeof(buffer), round == 0 ? kIoTimeoutMs : 0);
+      const platform::IoResult result =
+          peer.channel->receive(buffer.data(), buffer.size(), 0);
       if (result.status == platform::IoStatus::kTimeout) return;
       if (result.status == platform::IoStatus::kClosed) {
         peer.dead = true;
@@ -561,7 +651,7 @@ struct NetConsole::Impl {
       if (result.bytes == 0) return;
       bytes_in += result.bytes;
       peer.heartbeat.on_inbound(now_ms());
-      peer.decoder.feed(buffer, result.bytes);
+      peer.decoder.feed(buffer.data(), result.bytes);
       if (!drain_frames(peer)) {
         peer.dead = true;
         return;
@@ -572,7 +662,7 @@ struct NetConsole::Impl {
   // ---- transport ticks ---------------------------------------------------
 
   void accept_tcp() {
-    platform::AcceptResult result = tcp_listener->accept(kIoTimeoutMs);
+    platform::AcceptResult result = tcp_listener->accept(0);
     if (result.status == platform::AcceptStatus::kAccepted) {
       add_peer(std::move(result.connection));
     } else if (result.status == platform::AcceptStatus::kFailed) {
@@ -581,7 +671,7 @@ struct NetConsole::Impl {
   }
 
   void accept_pipe() {
-    platform::AcceptResult result = pipe_server->accept(kIoTimeoutMs);
+    platform::AcceptResult result = pipe_server->accept(0);
     if (result.status == platform::AcceptStatus::kAccepted) {
       add_peer(std::move(result.connection));
     } else if (result.status == platform::AcceptStatus::kFailed) {
@@ -590,11 +680,11 @@ struct NetConsole::Impl {
   }
 
   void drain_udp() {
-    std::uint8_t buffer[kReceiveChunk];
+    std::vector<std::uint8_t> buffer(config.receive_chunk);
     for (int round = 0; round < 8; ++round) {
       platform::Endpoint from;
-      const platform::IoResult result = udp_socket->receive_from(
-          buffer, sizeof(buffer), round == 0 ? kIoTimeoutMs : 0, &from);
+      const platform::IoResult result =
+          udp_socket->receive_from(buffer.data(), buffer.size(), 0, &from);
       if (result.status != platform::IoStatus::kOk || result.bytes == 0) return;
 
       bytes_in += result.bytes;
@@ -602,7 +692,7 @@ struct NetConsole::Impl {
       has_udp_peer = true;
       udp_peer = from;
 
-      const std::string payload(reinterpret_cast<const char*>(buffer),
+      const std::string payload(reinterpret_cast<const char*>(buffer.data()),
                                 result.bytes);
       auto decoded = domain::decode_message(payload);
       if (decoded && decoded.value().kind != domain::MessageKind::kUnknown) {
@@ -638,6 +728,10 @@ struct NetConsole::Impl {
       }
 
       if (dead) {
+        if (reactor && peer.token != 0) {
+          reactor->unwatch(peer.token);
+          peer.token = 0;
+        }
         if (peer.channel) peer.channel->close();
         log_line(LogKind::kInfo, "断开 " + peer.address);
         it = peers.erase(it);
@@ -654,16 +748,76 @@ struct NetConsole::Impl {
            udp_socket == nullptr && peers.empty() && !client_mode;
   }
 
+  // Waits on every watchable descriptor at once. Named pipes are not
+  // selectable on Windows, so they are accepted from tick() with a zero
+  // timeout instead; the reactor still polls their channels for data.
+  void pump(int timeout_ms) {
+    if (!reactor) {
+      if (tcp_listener) accept_tcp();
+      if (udp_socket) drain_udp();
+      for (auto& peer : peers) {
+        if (peer->channel && !peer->channel->closed()) read_peer(*peer);
+      }
+      return;
+    }
+
+    std::vector<platform::IoReactor::Event> events;
+    const int ready = reactor->wait(events, timeout_ms);
+    if (ready < 0) {
+      log_line(LogKind::kError, "I/O 等待失败");
+      return;
+    }
+    for (const auto& event : events) {
+      if (event.failed) {
+        for (auto& peer : peers) {
+          if (peer->token == event.token) peer->dead = true;
+        }
+        continue;
+      }
+      if (listener_token != 0 && event.token == listener_token) {
+        if (event.readable) accept_tcp();
+        continue;
+      }
+      if (udp_token != 0 && event.token == udp_token) {
+        if (event.readable) drain_udp();
+        continue;
+      }
+      for (auto& peer : peers) {
+        if (peer->token != event.token) continue;
+        if (event.readable) read_peer(*peer);
+        if (event.writable && !peer->dead) flush_peer(*peer);
+        break;
+      }
+    }
+  }
+
+  void watch_listener() {
+    if (!reactor || !tcp_listener) return;
+    auto watched = reactor->watch(*tcp_listener);
+    if (watched) {
+      listener_token = watched.value();
+    } else {
+      log_line(LogKind::kError, "无法监听 TCP 端口：" +
+                                    watched.error().message);
+    }
+  }
+
+  void watch_udp() {
+    if (!reactor || !udp_socket) return;
+    auto watched = reactor->watch(*udp_socket);
+    if (watched) {
+      udp_token = watched.value();
+    } else {
+      log_line(LogKind::kError, "无法监听 UDP 端口：" +
+                                    watched.error().message);
+    }
+  }
+
   void tick() {
     const std::int64_t now = now_ms();
 
-    if (tcp_listener) accept_tcp();
+    pump(0);
     if (pipe_server) accept_pipe();
-    if (udp_socket) drain_udp();
-
-    for (auto& peer : peers) {
-      if (peer->channel && !peer->channel->closed()) read_peer(*peer);
-    }
 
     reap_peers(now);
 
@@ -679,6 +833,15 @@ struct NetConsole::Impl {
   }
 
   void teardown() {
+    if (reactor) {
+      if (listener_token != 0) reactor->unwatch(listener_token);
+      if (udp_token != 0) reactor->unwatch(udp_token);
+      for (auto& peer : peers) {
+        if (peer->token != 0) reactor->unwatch(peer->token);
+      }
+    }
+    listener_token = 0;
+    udp_token = 0;
     for (auto& peer : peers) {
       if (peer->channel) peer->channel->close();
     }
@@ -711,8 +874,10 @@ struct NetConsole::Impl {
       bool should_stop = false;
       {
         std::unique_lock<std::mutex> lock(mutex);
-        if (commands.empty() && idle()) {
-          wakeup.wait_for(lock, std::chrono::milliseconds(100), [this] {
+        // Even with live peers the loop sleeps between readiness checks: a
+        // connected socket used to spin here and burn a full CPU core.
+        if (!stop_flag && commands.empty()) {
+          wakeup.wait_for(lock, std::chrono::milliseconds(20), [this] {
             return stop_flag || !commands.empty();
           });
         }
@@ -745,8 +910,11 @@ struct NetConsole::Impl {
       }
       {
         std::lock_guard<std::mutex> lock(http_state_mutex);
-        http_busy = true;
-        http_status_text = job.method + " " + job.url + " ...";
+        ++http_inflight;
+        http_status_text = http_inflight > 1
+                               ? "HTTP 进行中 " + std::to_string(http_inflight) +
+                                     " 个请求"
+                               : job.method + " " + job.url + " ...";
       }
       // The status line lives with the view, which the I/O thread publishes, so
       // this thread only marks it dirty and wakes that loop.
@@ -778,7 +946,7 @@ struct NetConsole::Impl {
 
       {
         std::lock_guard<std::mutex> lock(http_state_mutex);
-        http_busy = false;
+        --http_inflight;
         http_status_text = outcome;
       }
       {
@@ -801,7 +969,9 @@ NetConsole::NetConsole(foundation::LoggerPtr logger)
                                       : "网络栈不可用");
   impl_->cached_view = impl_->build_view();
   impl_->io_thread = std::thread([this] { impl_->run(); });
-  impl_->http_thread = std::thread([this] { impl_->run_http(); });
+  for (int index = 0; index < kHttpWorkers; ++index) {
+    impl_->http_threads.emplace_back([this] { impl_->run_http(); });
+  }
 }
 
 NetConsole::~NetConsole() {
@@ -817,7 +987,9 @@ NetConsole::~NetConsole() {
     impl_->http_stop = true;
   }
   impl_->http_cv.notify_all();
-  if (impl_->http_thread.joinable()) impl_->http_thread.join();
+  for (auto& thread : impl_->http_threads) {
+    if (thread.joinable()) thread.join();
+  }
 }
 
 foundation::Result<void> NetConsole::listen_tcp(std::uint16_t port) {
@@ -831,6 +1003,7 @@ foundation::Result<void> NetConsole::listen_tcp(std::uint16_t port) {
     impl.teardown();
     impl.kind.store(TransportKind::kTcpServer);
     impl.tcp_listener = std::move(listener);
+    impl.watch_listener();
     impl.local_text = ":" + std::to_string(actual);
     impl.log_line(LogKind::kInfo, "TCP 监听 " + impl.local_text);
   });
@@ -868,6 +1041,7 @@ foundation::Result<void> NetConsole::bind_udp(std::uint16_t port) {
     impl.teardown();
     impl.kind.store(TransportKind::kUdp);
     impl.udp_socket = std::move(socket);
+    impl.watch_udp();
     impl.local_text = ":" + std::to_string(actual);
     impl.log_line(LogKind::kInfo, "UDP 绑定 " + impl.local_text);
   });
@@ -941,6 +1115,17 @@ foundation::Result<void> NetConsole::send_datagram(std::string host,
     domain::Message message = impl.make_message(domain::MessageKind::kChat);
     message.text = text;
     const std::string wire = domain::encode_message(message);
+    if (wire.empty()) {
+      impl.log_line(LogKind::kError, "UDP 消息编码失败");
+      return;
+    }
+    if (wire.size() > impl.config.max_datagram_bytes) {
+      impl.log_line(LogKind::kError,
+                    "UDP 消息 " + std::to_string(wire.size()) +
+                        " B 超过 " +
+                        std::to_string(impl.config.max_datagram_bytes) + " B 上限");
+      return;
+    }
     auto sent = impl.udp_socket->send_to({host, port}, wire.data(), wire.size());
     if (!sent) {
       impl.log_line(LogKind::kError, "UDP 发送失败：" + sent.error().message);
@@ -993,6 +1178,9 @@ void NetConsole::drop_peer(std::size_t index) {
   impl.post([&impl, index] {
     if (index >= impl.peers.size()) return;
     auto it = impl.peers.begin() + static_cast<std::ptrdiff_t>(index);
+    if (impl.reactor && (*it)->token != 0) {
+      impl.reactor->unwatch((*it)->token);
+    }
     if ((*it)->channel) (*it)->channel->close();
     impl.log_line(LogKind::kInfo, "主动断开 " + (*it)->address);
     impl.peers.erase(it);
@@ -1039,6 +1227,22 @@ void NetConsole::set_channel(std::string channel) {
     impl.display_channel = channel;
     impl.dirty = true;
   });
+}
+
+void NetConsole::configure(NetConsoleConfig config) {
+  Impl& impl = *impl_;
+  impl.post([&impl, config = std::move(config)] {
+    impl.config = config;
+    impl.backoff = domain::Backoff(config.backoff);
+  });
+}
+
+void NetConsole::set_token(std::string token) {
+  Impl& impl = *impl_;
+  {
+    std::lock_guard<std::mutex> lock(impl.mutex);
+    impl.access_token = std::move(token);
+  }
 }
 
 void NetConsole::set_view_handler(ViewHandler handler) {

@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "foundation/core/result.hpp"
 
@@ -35,6 +36,14 @@ enum class IoStatus { kOk, kTimeout, kClosed };
 struct IoResult {
   IoStatus status = IoStatus::kOk;
   std::size_t bytes = 0;
+};
+
+// Opaque readiness descriptor used only by IoReactor. The integer is a socket
+// or pipe handle on the current platform; no platform type crosses this
+// boundary. kind 0 = not pollable, 1 = socket, 2 = named pipe.
+struct IoDescriptor {
+  std::uintptr_t handle = 0;
+  int kind = 0;
 };
 
 // Outcome of waiting for an incoming connection. Three states for the same
@@ -58,6 +67,11 @@ class ByteChannel {
   virtual foundation::Result<std::size_t> send(const void* data,
                                                std::size_t size) = 0;
 
+  // Writes what the transport accepts right now. kTimeout means "try again
+  // when writable"; it is not a failure. Used by the I/O reactor so a slow
+  // peer cannot block the thread that serves every other connection.
+  virtual IoResult try_send(const void* data, std::size_t size) = 0;
+
   // Reads what is available up to `capacity`. timeout_ms < 0 waits forever.
   virtual IoResult receive(void* data, std::size_t capacity,
                            int timeout_ms) = 0;
@@ -67,6 +81,10 @@ class ByteChannel {
 
   // Human-readable peer for logs, e.g. "127.0.0.1:5000" or "pipe:demo".
   virtual std::string peer_text() const = 0;
+
+  // Readiness handle for IoReactor. Callers other than the reactor must not
+  // interpret it.
+  virtual IoDescriptor io_descriptor() const noexcept = 0;
 };
 
 class TcpConnection : public ByteChannel {
@@ -82,6 +100,7 @@ class TcpListener {
   virtual AcceptResult accept(int timeout_ms) = 0;
   virtual void close() = 0;
   virtual std::uint16_t port() const = 0;
+  virtual IoDescriptor io_descriptor() const noexcept = 0;
 
   // Binds and listens. Port 0 asks the system for a free port, which port()
   // then reports; that is how tests stay off fixed ports.
@@ -103,6 +122,7 @@ class UdpSocket {
 
   virtual void close() = 0;
   virtual std::uint16_t port() const = 0;
+  virtual IoDescriptor io_descriptor() const noexcept = 0;
 
   static foundation::Result<std::unique_ptr<UdpSocket>> bind(
       const Endpoint& endpoint);
@@ -120,6 +140,38 @@ class PipeServer {
   // `name` is a plain identifier; the backend adds whatever prefix it needs.
   static foundation::Result<std::unique_ptr<PipeServer>> listen(
       std::string_view name);
+};
+
+// Readiness reactor for one I/O thread. It watches listeners, datagram sockets
+// and byte channels at once, so an idle connection costs no thread and a busy
+// one cannot starve its neighbours. Named pipes are not selectable on Windows;
+// the reactor polls those descriptors with PeekNamedPipe on each wait instead.
+class IoReactor {
+ public:
+  using Token = std::uint64_t;
+
+  struct Event {
+    Token token = 0;
+    bool readable = false;
+    bool writable = false;
+    bool failed = false;
+  };
+
+  virtual ~IoReactor() = default;
+
+  virtual foundation::Result<Token> watch(ByteChannel& channel) = 0;
+  virtual foundation::Result<Token> watch(TcpListener& listener) = 0;
+  virtual foundation::Result<Token> watch(UdpSocket& socket) = 0;
+  virtual foundation::Result<void> unwatch(Token token) = 0;
+
+  // Writability is opt-in: sockets are writable nearly all the time, and
+  // watching them unconditionally would spin the reactor.
+  virtual foundation::Result<void> watch_write(Token token, bool enable) = 0;
+
+  // Returns the number of ready descriptors, 0 on timeout and -1 on failure.
+  virtual int wait(std::vector<Event>& events, int timeout_ms) = 0;
+
+  static foundation::Result<std::unique_ptr<IoReactor>> create();
 };
 
 // Connects to a TCP endpoint. `timeout_ms` bounds both name resolution and the

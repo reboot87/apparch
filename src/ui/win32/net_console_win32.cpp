@@ -52,6 +52,8 @@ enum : int {
   kNameLabel = 1020,
   kChannelLabel = 1021,
   kSendLabel = 1022,
+  kTokenEdit = 1023,
+  kTokenLabel = 1024,
 };
 
 enum : int {
@@ -94,6 +96,8 @@ struct ViewState {
   HWND port = nullptr;
   HWND name = nullptr;
   HWND channel = nullptr;
+  HWND token = nullptr;
+  HWND token_label = nullptr;
   HWND start = nullptr;
   HWND stop = nullptr;
   HWND drop = nullptr;
@@ -296,6 +300,8 @@ void layout(ViewState& state, int width, int height) {
   MoveWindow(state.name, kMargin + 44, 38, 150, 22, TRUE);
   MoveWindow(state.channel_label, kMargin + 194, 42, 44, 18, TRUE);
   MoveWindow(state.channel, kMargin + 238, 38, 150, 22, TRUE);
+  MoveWindow(state.token_label, kMargin + 398, 42, 44, 18, TRUE);
+  MoveWindow(state.token, kMargin + 442, 38, 200, 22, TRUE);
 
   // Row 2: status line.
   MoveWindow(state.status, kMargin, 68, content, 20, TRUE);
@@ -372,6 +378,8 @@ void create_children(ViewState& state) {
   state.name = make_edit(state, L"console", kNameEdit);
   state.channel_label = make_label(state, L"频道", kChannelLabel);
   state.channel = make_edit(state, L"lobby", kChannelEdit);
+  state.token_label = make_label(state, L"令牌", kTokenLabel);
+  state.token = make_edit(state, L"", kTokenEdit);
 
   state.status = make_label(state, L"未连接", kStatusLabel);
 
@@ -421,8 +429,9 @@ void create_children(ViewState& state) {
   const HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
   for (HWND control : {state.transport, state.host, state.port, state.name,
                        state.channel, state.start, state.stop, state.drop,
-                       state.log, state.send, state.send_button,
-                       state.http_method, state.http_url, state.http_button,
+                       state.log, state.send, state.send_button, state.token,
+                       state.token_label, state.http_method, state.http_url,
+                       state.http_button,
                        state.status, state.http_status, state.transport_label,
                        state.host_label, state.port_label, state.name_label,
                        state.channel_label, state.send_label}) {
@@ -456,6 +465,7 @@ void do_start(ViewState& state) {
 
   state.console->set_name(narrow(get_text(state.name)));
   state.console->set_channel(narrow(get_text(state.channel)));
+  state.console->set_token(narrow(get_text(state.token)));
 
   foundation::Result<void> started = foundation::Error(
       foundation::ErrorCode::kUnsupported, "未知传输类型");

@@ -13,6 +13,7 @@ target_link_libraries(apparch_platform PUBLIC apparch_foundation)
 # Winsock lives in ws2_32 on Windows; POSIX sockets are in libc.
 if(WIN32)
   target_link_libraries(apparch_platform PRIVATE
+    advapi32
     ws2_32
     mf mfplat mfreadwrite mfuuid
     d3d11 dxgi
