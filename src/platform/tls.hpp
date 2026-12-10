@@ -22,6 +22,10 @@ struct TlsOptions {
   std::string ca_file;      // empty means the system trust store
   std::string cert_file;    // server certificate / client certificate
   std::string key_file;     // private key for cert_file
+  // In-memory PEM alternative for embedded certificates and tests. File paths
+  // take precedence when both are supplied.
+  std::string certificate_pem;
+  std::string private_key_pem;
   int handshake_timeout_ms = 5000;
 };
 

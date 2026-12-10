@@ -7,7 +7,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feature/**"]
   pull_request:
   workflow_dispatch:
 
@@ -126,6 +126,7 @@ jobs:
             mingw-w64-x86_64-binutils
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-openssl
 
       - name: Configure
         shell: msys2 {0}
@@ -229,6 +230,7 @@ jobs:
           sudo apt-get update &&
           sudo apt-get install -y
           libfmt-dev libspdlog-dev nlohmann-json3-dev libsqlite3-dev
+          libssl-dev
 
       - name: Configure
         run: >
@@ -238,6 +240,7 @@ jobs:
           -DAPPARCH_LOG_BACKEND=1
           -DAPPARCH_JSON_BACKEND=1
           -DAPPARCH_WITH_SQLITE=ON
+          -DAPPARCH_TLS_BACKEND=openssl
 
       - name: Build
         run: cmake --build build/alternate

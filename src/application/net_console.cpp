@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -222,7 +223,12 @@ struct NetConsole::Impl {
     std::string sha256;
     std::string state;
     bool outbound = false;
-    std::string bytes;  // outbound payload or inbound accumulation
+    std::string bytes;  // outbound payload only
+    // Inbound transfers stream to a `.part` file and hash incrementally.
+    std::ofstream output;
+    foundation::Sha256Stream hash;
+    std::filesystem::path temp_path;
+    std::filesystem::path final_path;
   };
 
   struct FileJob {
@@ -858,9 +864,18 @@ struct NetConsole::Impl {
     return nullptr;
   }
 
+  static void discard_transfer(FileTransfer& transfer) {
+    if (!transfer.outbound && !transfer.temp_path.empty()) {
+      transfer.output.close();
+      std::error_code ignored;
+      std::filesystem::remove(transfer.temp_path, ignored);
+    }
+  }
+
   void erase_transfer(const std::string& key) {
     for (auto it = transfers.begin(); it != transfers.end(); ++it) {
       if ((*it)->peer == key) {
+        discard_transfer(**it);
         transfers.erase(it);
         dirty = true;
         return;
@@ -983,6 +998,27 @@ struct NetConsole::Impl {
     transfer->size = message.file_size;
     transfer->sha256 = message.file_sha256;
     transfer->state = "接收中";
+
+    std::filesystem::path directory;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      directory = download_directory;
+    }
+    std::error_code ignored;
+    std::filesystem::create_directories(directory, ignored);
+    transfer->final_path = directory / transfer->name;
+    transfer->temp_path = transfer->final_path;
+    transfer->temp_path += ".part";
+    transfer->output.open(transfer->temp_path, std::ios::binary |
+                                                   std::ios::out |
+                                                   std::ios::trunc);
+    if (!transfer->output.is_open()) {
+      log_line(LogKind::kError,
+               "无法创建临时文件：" + transfer->temp_path.string());
+      send_file_ack(peer, message, 0, "write-failed");
+      return;
+    }
+
     FileTransfer& created = *transfers.emplace_back(std::move(transfer));
     log_line(LogKind::kInbound, "接收文件 " + created.name + " (" +
                                     message.file_id + ")");
@@ -1004,7 +1040,17 @@ struct NetConsole::Impl {
       send_file_ack(peer, message, transfer->done, "bad-chunk");
       return;
     }
-    transfer->bytes.append(message.text);
+    transfer->output.write(message.text.data(),
+                           static_cast<std::streamsize>(message.text.size()));
+    transfer->output.flush();
+    if (!transfer->output) {
+      transfer->state = "失败";
+      log_line(LogKind::kError, "文件写入失败：" + transfer->temp_path.string());
+      send_file_ack(peer, message, transfer->done, "write-failed");
+      erase_transfer(transfer->peer);
+      return;
+    }
+    transfer->hash.update(message.text);
     transfer->done = message.file_offset + message.text.size();
     dirty = true;
     if (transfer->done < transfer->size) {
@@ -1012,32 +1058,31 @@ struct NetConsole::Impl {
       return;
     }
 
-    const std::string digest = foundation::sha256(std::string_view(
-        transfer->bytes.data(), transfer->bytes.size())).hex();
+    transfer->output.close();
+    const std::string digest = transfer->hash.finish().hex();
     if (digest != transfer->sha256) {
       transfer->state = "失败";
       log_line(LogKind::kError, "文件校验失败：" + transfer->name);
       send_file_ack(peer, message, transfer->done, "sha256-mismatch");
+      erase_transfer(transfer->peer);
       return;
     }
-    std::filesystem::path directory;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      directory = download_directory;
-    }
-    const std::filesystem::path target =
-        std::filesystem::path(directory) / transfer->name;
-    const auto written = foundation::atomic_write(target, transfer->bytes);
-    if (!written) {
+    std::error_code error;
+    std::filesystem::remove(transfer->final_path, error);
+    std::filesystem::rename(transfer->temp_path, transfer->final_path, error);
+    if (error) {
       transfer->state = "失败";
       log_line(LogKind::kError,
-               "文件写入失败：" + written.error().message);
+               "文件落盘失败：" + error.message());
       send_file_ack(peer, message, transfer->done, "write-failed");
+      erase_transfer(transfer->peer);
       return;
     }
+    transfer->temp_path.clear();
     transfer->state = "完成";
     log_line(LogKind::kInbound,
-             "文件接收完成 " + transfer->name + " -> " + target.string());
+             "文件接收完成 " + transfer->name + " -> " +
+                 transfer->final_path.string());
     send_file_ack(peer, message, transfer->done, "ok");
   }
 
@@ -1581,7 +1626,7 @@ struct NetConsole::Impl {
     next_attempt_ms = 0;
     local_text.clear();
     has_udp_peer = false;
-    transfers.clear();
+    while (!transfers.empty()) erase_transfer(transfers.front()->peer);
     dirty = true;
     kind.store(TransportKind::kNone);
   }
@@ -2017,6 +2062,7 @@ void NetConsole::cancel_file(std::string transfer_id) {
     }
     for (auto it = impl.transfers.begin(); it != impl.transfers.end();) {
       if ((*it)->id == transfer_id) {
+        Impl::discard_transfer(**it);
         it = impl.transfers.erase(it);
       } else {
         ++it;

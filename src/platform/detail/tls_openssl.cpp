@@ -4,7 +4,9 @@
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #include <algorithm>
 #include <chrono>
@@ -94,6 +96,40 @@ std::string ssl_error_text() {
   char buffer[256] = {};
   ERR_error_string_n(code, buffer, sizeof(buffer));
   return std::string(buffer);
+}
+
+bool load_certificate(SSL_CTX* context, const TlsOptions& options) {
+  if (!options.cert_file.empty()) {
+    return SSL_CTX_use_certificate_chain_file(context,
+                                              options.cert_file.c_str()) == 1;
+  }
+  if (options.certificate_pem.empty()) return false;
+  BIO* bio = BIO_new_mem_buf(options.certificate_pem.data(),
+                             static_cast<int>(options.certificate_pem.size()));
+  if (bio == nullptr) return false;
+  X509* certificate = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  if (certificate == nullptr) return false;
+  const int result = SSL_CTX_use_certificate(context, certificate);
+  X509_free(certificate);
+  return result == 1;
+}
+
+bool load_private_key(SSL_CTX* context, const TlsOptions& options) {
+  if (!options.key_file.empty()) {
+    return SSL_CTX_use_PrivateKey_file(context, options.key_file.c_str(),
+                                       SSL_FILETYPE_PEM) == 1;
+  }
+  if (options.private_key_pem.empty()) return false;
+  BIO* bio = BIO_new_mem_buf(options.private_key_pem.data(),
+                             static_cast<int>(options.private_key_pem.size()));
+  if (bio == nullptr) return false;
+  EVP_PKEY* key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  if (key == nullptr) return false;
+  const int result = SSL_CTX_use_PrivateKey(context, key);
+  EVP_PKEY_free(key);
+  return result == 1;
 }
 
 std::int64_t steady_ms() {
@@ -248,7 +284,8 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
     return Error(ErrorCode::kInvalidArgument, "tls_wrap: no transport");
   }
   if (mode == TlsMode::kServer &&
-      (options.cert_file.empty() || options.key_file.empty())) {
+      ((options.cert_file.empty() && options.certificate_pem.empty()) ||
+       (options.key_file.empty() && options.private_key_pem.empty()))) {
     return Error(ErrorCode::kNotConfigured,
                  "tls_wrap: server mode needs cert_file and key_file");
   }
@@ -282,10 +319,8 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
                    "TLS default trust store failed: " + ssl_error_text());
     }
   } else {
-    if (SSL_CTX_use_certificate_chain_file(context,
-                                           options.cert_file.c_str()) != 1 ||
-        SSL_CTX_use_PrivateKey_file(context, options.key_file.c_str(),
-                                    SSL_FILETYPE_PEM) != 1 ||
+    if (!load_certificate(context, options) ||
+        !load_private_key(context, options) ||
         SSL_CTX_check_private_key(context) != 1) {
       SSL_CTX_free(context);
       return Error(ErrorCode::kInvalidArgument,

@@ -67,6 +67,19 @@ enum : int {
   kLogSearchEdit = 1027,
   kLogSearchLabel = 1028,
   kPeerLabel = 1029,
+  kTlsEnable = 1030,
+  kTlsVerify = 1031,
+  kTlsCaEdit = 1032,
+  kTlsCertEdit = 1033,
+  kTlsKeyEdit = 1034,
+  kTlsServerEdit = 1035,
+  kTlsCaLabel = 1036,
+  kTlsCertLabel = 1037,
+  kTlsKeyLabel = 1038,
+  kTlsServerLabel = 1039,
+  kCancelTransferButton = 1040,
+  kTransferList = 1041,
+  kTransferLabel = 1042,
 };
 
 enum : int {
@@ -119,11 +132,24 @@ struct ViewState {
   HWND stop = nullptr;
   HWND drop = nullptr;
   HWND file_button = nullptr;
+  HWND cancel_transfer = nullptr;
   HWND log = nullptr;
   HWND peer_list = nullptr;
   HWND peer_label = nullptr;
+  HWND transfer_list = nullptr;
+  HWND transfer_label = nullptr;
   HWND log_search = nullptr;
   HWND log_search_label = nullptr;
+  HWND tls_enable = nullptr;
+  HWND tls_verify = nullptr;
+  HWND tls_ca = nullptr;
+  HWND tls_cert = nullptr;
+  HWND tls_key = nullptr;
+  HWND tls_server = nullptr;
+  HWND tls_ca_label = nullptr;
+  HWND tls_cert_label = nullptr;
+  HWND tls_key_label = nullptr;
+  HWND tls_server_label = nullptr;
   HWND send = nullptr;
   HWND send_button = nullptr;
   HWND http_method = nullptr;
@@ -141,6 +167,7 @@ struct ViewState {
   std::uint64_t last_log_seq = 0;
   std::vector<application::NetLogLine> all_lines;
   int selected_peer = -1;
+  int selected_transfer = -1;
   bool updating_peers = false;
   // Rolling throughput, computed from successive NetViews.
   std::uint64_t last_bytes_in = 0;
@@ -337,6 +364,48 @@ void apply_peers(ViewState& state, const application::NetView& view) {
   state.updating_peers = false;
 }
 
+void apply_transfers(ViewState& state, const application::NetView& view) {
+  if (state.transfer_list == nullptr) return;
+  state.updating_peers = true;
+  const std::wstring previous =
+      state.selected_transfer >= 0 &&
+              static_cast<std::size_t>(state.selected_transfer) <
+                  view.transfers.size()
+          ? widen(view.transfers[static_cast<std::size_t>(state.selected_transfer)].id)
+          : std::wstring();
+  ListView_DeleteAllItems(state.transfer_list);
+  for (std::size_t index = 0; index < view.transfers.size(); ++index) {
+    const auto& transfer = view.transfers[index];
+    LVITEMW item{};
+    item.mask = LVIF_TEXT | LVIF_PARAM;
+    item.iItem = static_cast<int>(index);
+    const std::wstring name =
+        widen(std::string(transfer.outbound ? "↑ " : "↓ ") + transfer.name);
+    item.pszText = const_cast<wchar_t*>(name.c_str());
+    item.lParam = static_cast<LPARAM>(index);
+    ListView_InsertItem(state.transfer_list, &item);
+    const int percent =
+        static_cast<int>(transfer.done * 100 /
+                         std::max<std::uint64_t>(1, transfer.size));
+    set_sub_item(state.transfer_list, static_cast<int>(index), 1,
+                 std::to_wstring(percent) + L"%");
+    set_sub_item(state.transfer_list, static_cast<int>(index), 2,
+                 widen(transfer.state));
+  }
+  state.selected_transfer = -1;
+  if (!previous.empty()) {
+    for (std::size_t index = 0; index < view.transfers.size(); ++index) {
+      if (widen(view.transfers[index].id) != previous) continue;
+      state.selected_transfer = static_cast<int>(index);
+      ListView_SetItemState(state.transfer_list, state.selected_transfer,
+                            LVIS_SELECTED | LVIS_FOCUSED,
+                            LVIS_SELECTED | LVIS_FOCUSED);
+      break;
+    }
+  }
+  state.updating_peers = false;
+}
+
 // ---- applying a view ------------------------------------------------------
 
 std::wstring counter_text(const application::NetView& view, double rate_in,
@@ -428,6 +497,7 @@ void apply_view(ViewState& state, const application::NetView& view) {
 
   append_log(state, view.log);
   apply_peers(state, view);
+  apply_transfers(state, view);
 
   // A client that gave up needs a visible cue beyond the log.
   EnableWindow(state.stop, view.transport != application::TransportKind::kNone
@@ -435,6 +505,7 @@ void apply_view(ViewState& state, const application::NetView& view) {
                                : FALSE);
   EnableWindow(state.drop, view.connected ? TRUE : FALSE);
   EnableWindow(state.file_button, view.connected ? TRUE : FALSE);
+  EnableWindow(state.cancel_transfer, view.transfers.empty() ? FALSE : TRUE);
   EnableWindow(state.send_button, view.transport != application::TransportKind::kNone
                                       ? TRUE
                                       : FALSE);
@@ -443,7 +514,7 @@ void apply_view(ViewState& state, const application::NetView& view) {
 // ---- layout ---------------------------------------------------------------
 
 constexpr int kMargin = 10;
-constexpr int kLogTop = 96;
+constexpr int kLogTop = 142;
 // Height reserved below the log. Starting at send_y (log bottom + 8), the
 // three rows occupy 74 px; add the leading gap and an 8 px bottom margin gives
 // 90 px. Overshooting leaves a dead band under the status line that looks like
@@ -465,6 +536,7 @@ void layout(ViewState& state, int width, int height) {
   MoveWindow(state.stop, actions + 68, 7, 62, 24, TRUE);
   MoveWindow(state.drop, actions + 136, 7, 62, 24, TRUE);
   MoveWindow(state.file_button, actions + 204, 7, 62, 24, TRUE);
+  MoveWindow(state.cancel_transfer, actions + 272, 7, 62, 24, TRUE);
 
   // Row 1: identity.
   MoveWindow(state.name_label, kMargin, 42, 44, 18, TRUE);
@@ -477,8 +549,22 @@ void layout(ViewState& state, int width, int height) {
   MoveWindow(state.log_search, kMargin + 698, 38,
              std::max(content - 698, 80), 22, TRUE);
 
-  // Row 2: status line.
-  MoveWindow(state.status, kMargin, 68, content, 20, TRUE);
+  // Row 2/3: TLS configuration.
+  MoveWindow(state.tls_enable, kMargin, 68, 80, 20, TRUE);
+  MoveWindow(state.tls_verify, kMargin + 88, 68, 104, 20, TRUE);
+  MoveWindow(state.tls_ca_label, kMargin + 200, 72, 40, 18, TRUE);
+  MoveWindow(state.tls_ca, kMargin + 240, 68,
+             std::max(content - 240, 80), 22, TRUE);
+  MoveWindow(state.tls_cert_label, kMargin, 96, 40, 18, TRUE);
+  MoveWindow(state.tls_cert, kMargin + 44, 92, 220, 22, TRUE);
+  MoveWindow(state.tls_key_label, kMargin + 274, 96, 40, 18, TRUE);
+  MoveWindow(state.tls_key, kMargin + 318, 92, 220, 22, TRUE);
+  MoveWindow(state.tls_server_label, kMargin + 548, 96, 44, 18, TRUE);
+  MoveWindow(state.tls_server, kMargin + 596, 92,
+             std::max(content - 596, 80), 22, TRUE);
+
+  // Row 4: status line.
+  MoveWindow(state.status, kMargin, 118, content, 20, TRUE);
 
   // Log list and peer list fill the middle.
   const int log_height = std::max(height - kLogTop - kBottomRows, 60);
@@ -486,8 +572,14 @@ void layout(ViewState& state, int width, int height) {
   const int log_width = std::max(content - peers_width - 8, 200);
   MoveWindow(state.log, kMargin, kLogTop, log_width, log_height, TRUE);
   const int peers_x = kMargin + log_width + 8;
+  const int peer_height = std::max(log_height / 2 - 12, 60);
   MoveWindow(state.peer_label, peers_x, kLogTop - 18, peers_width, 18, TRUE);
-  MoveWindow(state.peer_list, peers_x, kLogTop, peers_width, log_height, TRUE);
+  MoveWindow(state.peer_list, peers_x, kLogTop, peers_width, peer_height, TRUE);
+  const int transfer_y = kLogTop + peer_height + 22;
+  MoveWindow(state.transfer_label, peers_x, transfer_y - 18, peers_width, 18,
+             TRUE);
+  MoveWindow(state.transfer_list, peers_x, transfer_y, peers_width,
+             std::max(log_height - (transfer_y - kLogTop), 40), TRUE);
 
   // Send row.
   const int send_y = kLogTop + log_height + 8;
@@ -553,6 +645,7 @@ void create_children(ViewState& state) {
   state.stop = make_button(state, L"停止", kStopButton);
   state.drop = make_button(state, L"断开", kDropButton);
   state.file_button = make_button(state, L"文件", kFileButton);
+  state.cancel_transfer = make_button(state, L"取消传输", kCancelTransferButton);
 
   state.name_label = make_label(state, L"名称", kNameLabel);
   state.name = make_edit(state, L"console", kNameEdit);
@@ -564,6 +657,25 @@ void create_children(ViewState& state) {
   state.status = make_label(state, L"未连接", kStatusLabel);
   state.log_search_label = make_label(state, L"过滤", kLogSearchLabel);
   state.log_search = make_edit(state, L"", kLogSearchEdit);
+
+  state.tls_enable = CreateWindowExW(
+      0, L"Button", L"启用 TLS",
+      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 80, 20, state.window,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTlsEnable)), instance,
+      nullptr);
+  state.tls_verify = CreateWindowExW(
+      0, L"Button", L"校验证书",
+      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 104, 20, state.window,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTlsVerify)), instance,
+      nullptr);
+  state.tls_ca_label = make_label(state, L"CA", kTlsCaLabel);
+  state.tls_ca = make_edit(state, L"", kTlsCaEdit);
+  state.tls_cert_label = make_label(state, L"证书", kTlsCertLabel);
+  state.tls_cert = make_edit(state, L"", kTlsCertEdit);
+  state.tls_key_label = make_label(state, L"私钥", kTlsKeyLabel);
+  state.tls_key = make_edit(state, L"", kTlsKeyEdit);
+  state.tls_server_label = make_label(state, L"SNI", kTlsServerLabel);
+  state.tls_server = make_edit(state, L"", kTlsServerEdit);
 
   state.log = CreateWindowExW(
       WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
@@ -607,6 +719,25 @@ void create_children(ViewState& state) {
     ListView_InsertColumn(state.peer_list, index, &column);
   }
 
+  state.transfer_label = make_label(state, L"文件传输", kTransferLabel);
+  state.transfer_list = CreateWindowExW(
+      WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+      WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+      0, 0, 100, 100, state.window,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTransferList)), instance,
+      nullptr);
+  ListView_SetExtendedListViewStyle(
+      state.transfer_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+  const Column transfer_columns[] = {{L"文件", 88}, {L"进度", 62}, {L"状态", 52}};
+  for (int index = 0; index < 3; ++index) {
+    LVCOLUMNW column{};
+    column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+    column.pszText = const_cast<wchar_t*>(transfer_columns[index].title);
+    column.cx = transfer_columns[index].width;
+    column.iSubItem = index;
+    ListView_InsertColumn(state.transfer_list, index, &column);
+  }
+
   state.send_label = make_label(state, L"发送", kSendLabel);
   state.send = make_edit(state, L"", kSendEdit);
   state.send_button = make_button(state, L"发送", kSendButton);
@@ -630,9 +761,14 @@ void create_children(ViewState& state) {
   const HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
   for (HWND control : {state.transport, state.host, state.port, state.name,
                        state.channel, state.start, state.stop, state.drop,
-                       state.file_button, state.log, state.peer_list,
-                       state.peer_label, state.log_search,
-                       state.log_search_label, state.send,
+                       state.file_button, state.cancel_transfer, state.log,
+                       state.peer_list, state.transfer_list, state.peer_label,
+                       state.transfer_label, state.log_search,
+                       state.log_search_label, state.tls_enable,
+                       state.tls_verify, state.tls_ca, state.tls_cert,
+                       state.tls_key, state.tls_server, state.tls_ca_label,
+                       state.tls_cert_label, state.tls_key_label,
+                       state.tls_server_label, state.send,
                        state.send_button, state.token,
                        state.token_label, state.http_method, state.http_url,
                        state.http_button,
@@ -642,10 +778,12 @@ void create_children(ViewState& state) {
     SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
   }
 
+  SendMessageW(state.tls_verify, BM_SETCHECK, BST_CHECKED, 0);
   refresh_field_labels(state);
   EnableWindow(state.stop, FALSE);
   EnableWindow(state.drop, FALSE);
   EnableWindow(state.file_button, FALSE);
+  EnableWindow(state.cancel_transfer, FALSE);
   EnableWindow(state.send_button, FALSE);
 }
 
@@ -681,6 +819,18 @@ void save_config(ViewState& state) {
              std::to_string(static_cast<int>(SendMessageW(
                  state.http_method, CB_GETCURSEL, 0, 0))));
   config.set("http_url", narrow(get_text(state.http_url)));
+  config.set("tls_enable",
+             SendMessageW(state.tls_enable, BM_GETCHECK, 0, 0) == BST_CHECKED
+                 ? "1"
+                 : "0");
+  config.set("tls_verify",
+             SendMessageW(state.tls_verify, BM_GETCHECK, 0, 0) == BST_CHECKED
+                 ? "1"
+                 : "0");
+  config.set("tls_ca", narrow(get_text(state.tls_ca)));
+  config.set("tls_cert", narrow(get_text(state.tls_cert)));
+  config.set("tls_key", narrow(get_text(state.tls_key)));
+  config.set("tls_server", narrow(get_text(state.tls_server)));
   (void)config.save(config_path());
 }
 
@@ -707,6 +857,20 @@ void load_config(ViewState& state) {
     SendMessageW(state.http_method, CB_SETCURSEL,
                  static_cast<WPARAM>(method.value()), 0);
   }
+  const auto tls_enable = config.get_bool("tls_enable");
+  if (tls_enable) {
+    SendMessageW(state.tls_enable, BM_SETCHECK,
+                 tls_enable.value() ? BST_CHECKED : BST_UNCHECKED, 0);
+  }
+  const auto tls_verify = config.get_bool("tls_verify");
+  if (tls_verify) {
+    SendMessageW(state.tls_verify, BM_SETCHECK,
+                 tls_verify.value() ? BST_CHECKED : BST_UNCHECKED, 0);
+  }
+  set_text(state.tls_ca, widen(config.get("tls_ca", "")));
+  set_text(state.tls_cert, widen(config.get("tls_cert", "")));
+  set_text(state.tls_key, widen(config.get("tls_key", "")));
+  set_text(state.tls_server, widen(config.get("tls_server", "")));
   refresh_field_labels(state);
 }
 
@@ -739,6 +903,17 @@ void do_start(ViewState& state) {
   const application::TransportKind kind = selected_transport(state);
   const std::string address = narrow(get_text(state.host));
   const std::uint16_t port = parse_port(narrow(get_text(state.port)));
+
+  application::NetConsoleConfig config;
+  config.require_tls =
+      SendMessageW(state.tls_enable, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  config.tls_verify_peer =
+      SendMessageW(state.tls_verify, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  config.tls_ca_file = narrow(get_text(state.tls_ca));
+  config.tls_cert_file = narrow(get_text(state.tls_cert));
+  config.tls_key_file = narrow(get_text(state.tls_key));
+  config.tls_server_name = narrow(get_text(state.tls_server));
+  state.console->configure(config);
 
   state.console->set_name(narrow(get_text(state.name)));
   state.console->set_channel(narrow(get_text(state.channel)));
@@ -864,6 +1039,21 @@ void handle_command(ViewState& state, int command, WORD notification) {
     case kSendButton:
       do_send(state);
       break;
+    case kCancelTransferButton: {
+      if (state.console == nullptr) break;
+      const application::NetView view = state.console->view();
+      const std::size_t index = state.selected_transfer >= 0 &&
+                                        static_cast<std::size_t>(
+                                            state.selected_transfer) <
+                                            view.transfers.size()
+                                    ? static_cast<std::size_t>(
+                                          state.selected_transfer)
+                                    : 0U;
+      if (!view.transfers.empty()) {
+        state.console->cancel_file(view.transfers[index].id);
+      }
+      break;
+    }
     case kHttpButton:
       do_http(state);
       break;
@@ -903,16 +1093,21 @@ void handle_command(ViewState& state, int command, WORD notification) {
 
 // ---- window procedure -----------------------------------------------------
 
-void handle_peer_notify(ViewState& state, NMHDR& header) {
-  if (state.updating_peers || header.idFrom != kPeerList) return;
+void handle_list_notify(ViewState& state, NMHDR& header) {
+  if (state.updating_peers ||
+      (header.idFrom != kPeerList && header.idFrom != kTransferList)) {
+    return;
+  }
+  int* selected = header.idFrom == kPeerList ? &state.selected_peer
+                                             : &state.selected_transfer;
   if (header.code == NM_CLICK || header.code == LVN_ITEMCHANGED) {
     if (header.code == NM_CLICK) {
       const auto& click = reinterpret_cast<NMITEMACTIVATE&>(header);
-      if (click.iItem >= 0) state.selected_peer = click.iItem;
+      if (click.iItem >= 0) *selected = click.iItem;
     } else {
       const auto& changed = reinterpret_cast<NMLISTVIEW&>(header);
       if ((changed.uNewState & LVIS_SELECTED) != 0 && changed.iItem >= 0) {
-        state.selected_peer = changed.iItem;
+        *selected = changed.iItem;
       }
     }
   }
@@ -980,7 +1175,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
     case WM_NOTIFY:
       if (state != nullptr) {
         auto& header = *reinterpret_cast<NMHDR*>(lparam);
-        handle_peer_notify(*state, header);
+        handle_list_notify(*state, header);
         LRESULT result = 0;
         handle_notify(header, &result);
         return result;

@@ -1,6 +1,8 @@
 #include "foundation/text/checksum.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <string>
 
 namespace apparch::foundation {
@@ -8,6 +10,10 @@ namespace {
 
 // First 32 bits of the fractional parts of the cube roots of the first 64
 // primes (FIPS 180-4).
+constexpr std::array<std::uint32_t, 8> kInitialState = {
+    0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+    0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+
 constexpr std::array<std::uint32_t, 64> kRoundConstants = {
     0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU,
     0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U, 0xd807aa98U, 0x12835b01U,
@@ -99,43 +105,60 @@ std::string Sha256Digest::hex() const {
   return result;
 }
 
-Sha256Digest sha256(std::string_view data) {
-  // Initial hash: first 32 bits of the fractional parts of the square roots of
-  // the first 8 primes (FIPS 180-4).
-  std::array<std::uint32_t, 8> state = {
-      0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
-      0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+Sha256Stream::Sha256Stream() : state_(kInitialState) {}
 
-  // Padding: 0x80, zeros, then the message length in bits as a big-endian
-  // 64-bit value, so the total is a multiple of 64 bytes.
-  std::string message(data);
-  const std::uint64_t bit_length =
-      static_cast<std::uint64_t>(data.size()) * 8U;
-  message.push_back(static_cast<char>(0x80));
-  while (message.size() % 64U != 56U) {
-    message.push_back('\0');
+void Sha256Stream::update(std::string_view data) {
+  total_bytes_ += data.size();
+  std::size_t offset = 0;
+  while (offset < data.size()) {
+    const std::size_t take =
+        std::min<std::size_t>(64U - block_used_, data.size() - offset);
+    std::memcpy(block_.data() + block_used_, data.data() + offset, take);
+    block_used_ += take;
+    offset += take;
+    if (block_used_ == 64U) {
+      compress(state_, block_.data());
+      block_used_ = 0;
+    }
   }
+}
+
+Sha256Digest Sha256Stream::finish() {
+  const std::uint64_t bit_length = total_bytes_ * 8U;
+  block_[block_used_++] = 0x80U;
+  if (block_used_ > 56U) {
+    while (block_used_ < 64U) block_[block_used_++] = 0U;
+    compress(state_, block_.data());
+    block_used_ = 0;
+  }
+  while (block_used_ < 56U) block_[block_used_++] = 0U;
   for (int shift = 56; shift >= 0; shift -= 8) {
-    message.push_back(static_cast<char>((bit_length >> shift) & 0xFFU));
+    block_[block_used_++] =
+        static_cast<std::uint8_t>((bit_length >> shift) & 0xFFU);
   }
-
-  const auto* bytes = reinterpret_cast<const std::uint8_t*>(message.data());
-  for (std::size_t offset = 0; offset < message.size(); offset += 64U) {
-    compress(state, bytes + offset);
-  }
+  compress(state_, block_.data());
 
   Sha256Digest digest;
   for (std::size_t index = 0; index < 8U; ++index) {
     digest.bytes[index * 4U] =
-        static_cast<std::uint8_t>((state[index] >> 24U) & 0xFFU);
+        static_cast<std::uint8_t>((state_[index] >> 24U) & 0xFFU);
     digest.bytes[index * 4U + 1U] =
-        static_cast<std::uint8_t>((state[index] >> 16U) & 0xFFU);
+        static_cast<std::uint8_t>((state_[index] >> 16U) & 0xFFU);
     digest.bytes[index * 4U + 2U] =
-        static_cast<std::uint8_t>((state[index] >> 8U) & 0xFFU);
+        static_cast<std::uint8_t>((state_[index] >> 8U) & 0xFFU);
     digest.bytes[index * 4U + 3U] =
-        static_cast<std::uint8_t>(state[index] & 0xFFU);
+        static_cast<std::uint8_t>(state_[index] & 0xFFU);
   }
+  state_ = kInitialState;
+  block_used_ = 0;
+  total_bytes_ = 0;
   return digest;
+}
+
+Sha256Digest sha256(std::string_view data) {
+  Sha256Stream stream;
+  stream.update(data);
+  return stream.finish();
 }
 
 std::string sha256_hex(std::string_view data) { return sha256(data).hex(); }

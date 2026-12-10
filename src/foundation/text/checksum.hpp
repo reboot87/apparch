@@ -72,6 +72,22 @@ struct Sha256Digest {
 // third-party library so foundation keeps its zero-dependency guarantee.
 Sha256Digest sha256(std::string_view data);
 
+// Incremental SHA-256 for streaming data. Call update() any number of times,
+// then finish() once; the object can be reused after finish().
+class Sha256Stream {
+ public:
+  Sha256Stream();
+
+  void update(std::string_view data);
+  Sha256Digest finish();
+
+ private:
+  std::array<std::uint32_t, 8> state_{};
+  std::array<std::uint8_t, 64> block_{};
+  std::size_t block_used_ = 0;
+  std::uint64_t total_bytes_ = 0;
+};
+
 // Convenience wrapper: lower-case hex of sha256(data).
 std::string sha256_hex(std::string_view data);
 

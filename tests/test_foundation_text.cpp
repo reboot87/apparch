@@ -248,6 +248,12 @@ APPARCH_TEST_CASE("checksums and hashes") {
       foundation::hmac_sha256_hex(std::string(20, '\x0b'), "Hi There"),
       std::string("b0344c61d8db38535ca8afceaf0bf12b"
                   "881dc200c9833da726e9376c2e32cff7"));
+  foundation::Sha256Stream stream;
+  stream.update("abc");
+  stream.update("def");
+  APPARCH_CHECK_EQ(stream.finish().hex(), foundation::sha256_hex("abcdef"));
+  APPARCH_CHECK_EQ(stream.finish().hex(), foundation::sha256_hex(""));
+
   APPARCH_CHECK(foundation::constant_time_equal("secret", "secret"));
   APPARCH_CHECK(!foundation::constant_time_equal("secret", "secrex"));
   APPARCH_CHECK(!foundation::constant_time_equal("secret", "sec"));

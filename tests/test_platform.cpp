@@ -2,6 +2,7 @@
 // cases through APPARCH_TEST_CASE; the binary has a single main().
 #include "support/test_helpers.hpp"
 #include "support/media_fakes.hpp"
+#include "support/tls_fixture.hpp"
 
 #include "application/file_browser.hpp"
 #include "application/media_player.hpp"
@@ -58,6 +59,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <future>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -304,6 +306,67 @@ APPARCH_TEST_CASE("http proxy sends the request in absolute form") {
                   std::string::npos);
   }
   proxy.stop();
+}
+
+APPARCH_TEST_CASE("tls wraps a loopback tcp channel with a real handshake") {
+  if (!platform::tls_available()) return;  // null backend builds stay offline
+
+  auto listener = platform::TcpListener::bind({"127.0.0.1", 0});
+  APPARCH_CHECK(listener.ok());
+  if (!listener.ok()) return;
+  const std::uint16_t port = listener.value()->port();
+
+  auto tcp_listener = std::move(listener).take();
+  std::promise<bool> server_done;
+  auto server_result = server_done.get_future();
+  std::thread server([tcp_listener = std::move(tcp_listener),
+                      &server_done]() mutable {
+    auto accepted = tcp_listener->accept(5000);
+    if (accepted.status != platform::AcceptStatus::kAccepted ||
+        !accepted.connection) {
+      server_done.set_value(false);
+      return;
+    }
+    platform::TlsOptions options;
+    options.certificate_pem = test_support::kTlsTestCertificate;
+    options.private_key_pem = test_support::kTlsTestPrivateKey;
+    auto tls = platform::tls_wrap_server(std::move(accepted.connection), options);
+    if (!tls) {
+      server_done.set_value(false);
+      return;
+    }
+    char buffer[64] = {};
+    const auto read = tls.value()->receive(buffer, sizeof(buffer), 5000);
+    const bool okay = read.status == platform::IoStatus::kOk &&
+                      std::string(buffer, read.bytes) == "ping" &&
+                      tls.value()->send("pong", 4).ok();
+    server_done.set_value(okay);
+  });
+
+  auto connection = platform::tcp_connect({"127.0.0.1", port}, 5000);
+  APPARCH_CHECK(connection.ok());
+  bool client_ok = false;
+  if (connection.ok()) {
+    platform::TlsOptions options;
+    options.verify_peer = false;  // self-signed fixture
+    options.server_name = "localhost";
+    auto tls = platform::tls_wrap_client(std::move(connection).take(), options);
+    APPARCH_CHECK(tls.ok());
+    if (tls.ok()) {
+      client_ok = tls.value()->send("ping", 4).ok();
+      char buffer[64] = {};
+      const auto read = tls.value()->receive(buffer, sizeof(buffer), 5000);
+      client_ok = client_ok && read.status == platform::IoStatus::kOk &&
+                  std::string(buffer, read.bytes) == "pong";
+      tls.value()->close();
+    }
+  }
+  const bool server_ok = server_result.wait_for(std::chrono::seconds(10)) ==
+                             std::future_status::ready &&
+                         server_result.get();
+  server.join();
+  APPARCH_CHECK(client_ok);
+  APPARCH_CHECK(server_ok);
 }
 
 APPARCH_TEST_CASE("tls backend reports availability consistently") {
