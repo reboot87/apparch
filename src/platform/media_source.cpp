@@ -300,7 +300,7 @@ bool MfMediaSource::setup_reader(const std::wstring& native, bool hardware) {
   PROPVARIANT value;
   ::PropVariantInit(&value);
   if (SUCCEEDED(reader_->GetPresentationAttribute(
-          MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &value)) &&
+          static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &value)) &&
       value.vt == VT_UI8) {
     info_.duration_ms =
         static_cast<std::int64_t>(value.uhVal.QuadPart / 10000ULL);
@@ -312,17 +312,17 @@ bool MfMediaSource::setup_reader(const std::wstring& native, bool hardware) {
   discover_stream_indexes();
 
   if (info_.has_video) {
-    reader_->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+    reader_->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
   }
   if (info_.has_audio) {
-    reader_->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+    reader_->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE);
   }
   return true;
 }
 
 bool MfMediaSource::configure_video_format() {
   ComPtr<IMFMediaType> native_type;
-  if (FAILED(reader_->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
+  if (FAILED(reader_->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
                                          &native_type))) {
     return false;
   }
@@ -332,12 +332,12 @@ bool MfMediaSource::configure_video_format() {
   ::MFCreateMediaType(&output_type);
   output_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
   output_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-  if (FAILED(reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+  if (FAILED(reader_->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
                                           nullptr, output_type.Get()))) {
     return false;
   }
   ComPtr<IMFMediaType> current;
-  if (FAILED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+  if (FAILED(reader_->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
                                           &current)) ||
       !read_frame_size(current.Get(), info_.width, info_.height)) {
     return false;
@@ -357,7 +357,7 @@ bool MfMediaSource::configure_video_format() {
 
 bool MfMediaSource::configure_audio_format() {
   ComPtr<IMFMediaType> native_type;
-  if (FAILED(reader_->GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0,
+  if (FAILED(reader_->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0,
                                          &native_type))) {
     return false;
   }
@@ -365,12 +365,12 @@ bool MfMediaSource::configure_audio_format() {
   ::MFCreateMediaType(&output_type);
   output_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
   output_type->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-  if (FAILED(reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+  if (FAILED(reader_->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
                                           nullptr, output_type.Get()))) {
     return false;
   }
   ComPtr<IMFMediaType> current;
-  if (FAILED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+  if (FAILED(reader_->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
                                           &current))) {
     return false;
   }
