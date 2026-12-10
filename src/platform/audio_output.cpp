@@ -22,6 +22,17 @@
 
 using Microsoft::WRL::ComPtr;
 
+// MSVC does not emit the WASAPI IID/CLSID definitions from initguid.h in this
+// translation unit, so use the compiler's UUID operator there. MinGW keeps the
+// link-time symbols it already exports.
+#if defined(_MSC_VER)
+#define APPARCH_IID(name) __uuidof(name)
+#define APPARCH_CLSID(name) __uuidof(name)
+#else
+#define APPARCH_IID(name) IID_##name
+#define APPARCH_CLSID(name) CLSID_##name
+#endif
+
 namespace apparch::platform {
 namespace {
 
@@ -109,7 +120,8 @@ foundation::Result<void> WasapiOutput::open(int sample_rate, int channels) {
 
   ComPtr<IMMDeviceEnumerator> enumerator;
   HRESULT status = ::CoCreateInstance(
-      CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator,
+      APPARCH_CLSID(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+      APPARCH_IID(IMMDeviceEnumerator),
       reinterpret_cast<void**>(enumerator.GetAddressOf()));
   if (FAILED(status)) {
     return foundation::Result<void>(
@@ -123,7 +135,7 @@ foundation::Result<void> WasapiOutput::open(int sample_rate, int channels) {
         hresult_error(__func__, status, "no default render device"));
   }
 
-  status = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr,
+  status = device->Activate(APPARCH_IID(IAudioClient), CLSCTX_ALL, nullptr,
                             reinterpret_cast<void**>(client_.GetAddressOf()));
   if (FAILED(status)) {
     return foundation::Result<void>(
@@ -168,7 +180,7 @@ foundation::Result<void> WasapiOutput::open(int sample_rate, int channels) {
         hresult_error(__func__, status, "SetEventHandle failed"));
   }
 
-  status = client_->GetService(IID_IAudioRenderClient,
+  status = client_->GetService(APPARCH_IID(IAudioRenderClient),
                                reinterpret_cast<void**>(
                                    render_.GetAddressOf()));
   if (FAILED(status)) {
@@ -176,7 +188,7 @@ foundation::Result<void> WasapiOutput::open(int sample_rate, int channels) {
         hresult_error(__func__, status, "GetService(IAudioRenderClient)"));
   }
   volume_.Reset();
-  client_->GetService(IID_ISimpleAudioVolume,
+  client_->GetService(APPARCH_IID(ISimpleAudioVolume),
                       reinterpret_cast<void**>(volume_.GetAddressOf()));
   apply_volume();
 
