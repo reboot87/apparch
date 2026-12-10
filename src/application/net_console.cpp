@@ -155,6 +155,7 @@ struct NetConsole::Impl {
     domain::HeartbeatMonitor heartbeat;
     std::string address;  // "127.0.0.1:5000" or "pipe:demo"
     std::string name;     // from kHello, empty until handshaked
+    std::string room;     // channel this peer joined, set by kHello/kWelcome
     // Outbound frames wait here when the peer is not writable. The I/O thread
     // never blocks on a slow consumer: it only flushes on a writability event.
     std::deque<std::vector<std::uint8_t>> outbound;
@@ -309,6 +310,8 @@ struct NetConsole::Impl {
       NetPeerInfo info;
       info.peer = peer->name.empty() ? peer->address
                                      : peer->name + "@" + peer->address;
+      info.name = peer->name;
+      info.channel = peer->room;
       info.frames_in = peer->frames_in;
       info.frames_out = peer->frames_out;
       info.handshaked = peer->handshaked;
@@ -357,6 +360,23 @@ struct NetConsole::Impl {
       case TransportKind::kUdp:
         view.status_text = udp_socket ? "UDP 绑定 " + local_text : "已停止";
         break;
+    }
+
+    if ((view.transport == TransportKind::kTcpServer ||
+         view.transport == TransportKind::kPipeServer) &&
+        !peers.empty()) {
+      std::string members;
+      int shown = 0;
+      for (const auto& peer : peers) {
+        if (!peer->handshaked) continue;
+        if (!members.empty()) members += ", ";
+        members += peer->name;
+        if (++shown == 5) {
+          if (peers.size() > 5) members += ", ...";
+          break;
+        }
+      }
+      if (!members.empty()) view.status_text += "  成员 " + members;
     }
 
     view.log.assign(log_lines.begin(), log_lines.end());
@@ -506,8 +526,12 @@ struct NetConsole::Impl {
 
     Peer& reference = *peer;
     peers.push_back(std::move(peer));
-    // Greet immediately so both sides log a name instead of a bare address.
-    send_message(reference, make_message(domain::MessageKind::kHello));
+    // Only the dialling side starts the handshake. A server waits for the
+    // client's hello and answers with welcome; otherwise both sides greet and
+    // each welcome overwrites the name the other just accepted.
+    if (client_mode || pipe_client_mode) {
+      send_message(reference, make_message(domain::MessageKind::kHello));
+    }
   }
 
   void schedule_reconnect(std::int64_t now) {
@@ -627,6 +651,56 @@ struct NetConsole::Impl {
 
   // ---- message handling --------------------------------------------------
 
+  bool name_taken(const std::string& name, const std::string& channel,
+                  const Peer* self) const {
+    for (const auto& peer : peers) {
+      if (peer.get() == self) continue;
+      if (peer->room == channel && peer->name == name) return true;
+    }
+    return false;
+  }
+
+  // Two clients may both call themselves "alice". Keep the first name and give
+  // later arrivals a stable suffix instead of silently merging them.
+  std::string unique_name(const std::string& desired,
+                          const std::string& channel, const Peer* self) const {
+    const std::string base = desired.empty() ? "peer" : desired;
+    std::string candidate = base;
+    int suffix = 1;
+    while (name_taken(candidate, channel, self)) {
+      candidate = base + "-" + std::to_string(++suffix);
+    }
+    return candidate;
+  }
+
+  void broadcast_to_channel(const Peer& sender,
+                            const domain::Message& message) {
+    for (auto& peer : peers) {
+      if (peer.get() == &sender) continue;
+      if (!peer->handshaked || peer->room != sender.room) continue;
+      send_message(*peer, message);
+    }
+  }
+
+  void broadcast_notice(const Peer& sender, const std::string& text) {
+    domain::Message notice = make_message(domain::MessageKind::kNotice);
+    notice.name = display_name;
+    notice.channel = sender.room;
+    notice.system = true;
+    notice.text = text;
+    broadcast_to_channel(sender, notice);
+  }
+
+  void relay_chat(Peer& sender, const domain::Message& incoming) {
+    domain::Message outgoing = incoming;
+    // Never trust the name a peer puts in a chat header: the handshake is the
+    // only place a name is accepted.
+    outgoing.name = sender.name.empty() ? sender.address : sender.name;
+    outgoing.channel = sender.room;
+    outgoing.system = false;
+    broadcast_to_channel(sender, outgoing);
+  }
+
   void handle_message(Peer& peer, const std::string& payload) {
     auto decoded = domain::decode_message(payload);
     if (!decoded) {
@@ -635,6 +709,16 @@ struct NetConsole::Impl {
     }
     const domain::Message& message = decoded.value();
     const std::string who = peer.name.empty() ? peer.address : peer.name;
+
+    // Nothing except the handshake and keepalive is accepted before hello;
+    // otherwise a peer could inject chat into a channel it never joined.
+    if (!peer.handshaked && message.kind != domain::MessageKind::kHello &&
+        message.kind != domain::MessageKind::kWelcome &&
+        message.kind != domain::MessageKind::kPing &&
+        message.kind != domain::MessageKind::kPong) {
+      log_line(LogKind::kError, one_line(who) + " 未握手，消息已丢弃");
+      return;
+    }
 
     switch (message.kind) {
       case domain::MessageKind::kHello: {
@@ -646,18 +730,29 @@ struct NetConsole::Impl {
           break;
         }
         peer.handshaked = true;
-        if (!message.name.empty()) peer.name = message.name;
+        peer.room =
+            message.channel.empty() ? display_channel : message.channel;
+        peer.name = unique_name(message.name.empty() ? peer.address
+                                                     : message.name,
+                                peer.room, &peer);
         log_line(LogKind::kInbound,
-                 one_line(peer.name.empty() ? peer.address : peer.name) +
-                     " 加入 #" +
-                     (message.channel.empty() ? display_channel
-                                              : message.channel));
+                 one_line(peer.name) + " 加入 #" + peer.room);
         domain::Message welcome = make_message(domain::MessageKind::kWelcome);
-        welcome.text = "欢迎，" + who;
+        // The welcome carries the name and channel the server actually
+        // accepted, which may differ from what the client asked for.
+        welcome.name = peer.name;
+        welcome.channel = peer.room;
+        welcome.text = "欢迎，" + peer.name;
         send_message(peer, welcome);
+        broadcast_notice(peer, peer.name + " 加入 #" + peer.room);
         break;
       }
       case domain::MessageKind::kWelcome: {
+        if (!client_mode) {
+          log_line(LogKind::kError, one_line(who) + " 不是服务端，忽略 welcome");
+          peer.dead = true;
+          break;
+        }
         const std::string expected = configured_token();
         if (!expected.empty() && message.token != expected) {
           log_line(LogKind::kError, "服务器令牌不匹配，断开连接");
@@ -665,8 +760,13 @@ struct NetConsole::Impl {
           break;
         }
         peer.handshaked = true;
-        log_line(LogKind::kInbound, "服务器接受 name=" + message.name +
-                                        " channel=" + message.channel);
+        if (!message.name.empty()) {
+          peer.name = message.name;
+          display_name = message.name;
+        }
+        if (!message.channel.empty()) peer.room = message.channel;
+        log_line(LogKind::kInbound, "服务器接受 name=" + peer.name +
+                                        " channel=" + peer.room);
         break;
       }
       case domain::MessageKind::kPing: {
@@ -682,14 +782,27 @@ struct NetConsole::Impl {
                                             peer.heartbeat.last_rtt_ms()) +
                                         " ms");
         break;
-      case domain::MessageKind::kChat:
+      case domain::MessageKind::kChat: {
+        // On a server link the header name is untrusted and `who` is the
+        // handshake name. On a client link the message comes from the server,
+        // which relays the original sender's name in the header.
+        const std::string sender =
+            client_mode && !message.name.empty() ? message.name : who;
         log_line(LogKind::kInbound,
-                 one_line((message.name.empty() ? who : message.name) + ": " +
-                          message.text));
+                 one_line(sender) + ": " + one_line(message.text));
+        relay_chat(peer, message);
         break;
-      case domain::MessageKind::kNotice:
-        log_line(LogKind::kInbound, one_line(message.text));
+      }
+      case domain::MessageKind::kNotice: {
+        // A system flag is only trustworthy when it comes from the server we
+        // dialled. On a server link a client could set sys=1 itself, so the
+        // line is downgraded to an ordinary message from that peer.
+        const bool trusted = message.system && client_mode;
+        log_line(LogKind::kInbound,
+                 trusted ? "[系统] " + one_line(message.text)
+                         : one_line(who) + ": " + one_line(message.text));
         break;
+      }
       case domain::MessageKind::kBye:
         log_line(LogKind::kInfo, who + " 已离开");
         peer.dead = true;
@@ -838,6 +951,11 @@ struct NetConsole::Impl {
       }
 
       if (dead) {
+        // Covers both a clean bye and a dropped connection, so the rest of the
+        // channel sees one departure notice either way.
+        if (peer.handshaked && !peer.room.empty()) {
+          broadcast_notice(peer, peer.name + " 离开 #" + peer.room);
+        }
         if (reactor && peer.token != 0) {
           reactor->unwatch(peer.token);
           peer.token = 0;
@@ -1280,12 +1398,22 @@ foundation::Result<void> NetConsole::send_text(std::string text) {
   impl.post([&impl, text = std::move(text)]() mutable {
     domain::Message message = impl.make_message(domain::MessageKind::kChat);
     message.text = text;
+    message.channel = impl.display_channel;
 
     bool any = false;
     for (auto& peer : impl.peers) {
+      if (!peer->handshaked) continue;
+      if (!peer->room.empty() && peer->room != impl.display_channel) continue;
       if (impl.send_message(*peer, message)) any = true;
     }
     if (impl.udp_socket && impl.has_udp_peer) {
+      if (impl.config.udp_require_token) {
+        message.token = impl.configured_token();
+        if (message.token.empty()) {
+          impl.log_line(LogKind::kError, "UDP 需要令牌，请先设置令牌");
+          return;
+        }
+      }
       const std::string wire = domain::encode_message(message);
       auto sent =
           impl.udp_socket->send_to(impl.udp_peer, wire.data(), wire.size());
@@ -1309,6 +1437,9 @@ void NetConsole::drop_peer(std::size_t index) {
   impl.post([&impl, index] {
     if (index >= impl.peers.size()) return;
     auto it = impl.peers.begin() + static_cast<std::ptrdiff_t>(index);
+    if ((*it)->handshaked && !(*it)->room.empty()) {
+      impl.broadcast_notice(**it, (*it)->name + " 离开 #" + (*it)->room);
+    }
     if (impl.reactor && (*it)->token != 0) {
       impl.reactor->unwatch((*it)->token);
     }

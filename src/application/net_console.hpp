@@ -60,6 +60,8 @@ struct NetLogLine {
 // One connected peer. A server can have several; a client has at most one.
 struct NetPeerInfo {
   std::string peer;
+  std::string name;
+  std::string channel;
   std::uint64_t frames_in = 0;
   std::uint64_t frames_out = 0;
   bool handshaked = false;

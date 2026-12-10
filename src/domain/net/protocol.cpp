@@ -165,6 +165,7 @@ std::string encode_message(const Message& message) {
     out += " ts=";
     out += std::to_string(message.stamp_ms);
   }
+  if (message.system) out += " sys=1";
 
   out.push_back('\n');
   out += message.text;
@@ -217,6 +218,8 @@ foundation::Result<Message> decode_message(std::string_view wire) {
       message.channel = decoded;
     } else if (key == "token") {
       message.token = decoded;
+    } else if (key == "sys") {
+      message.system = decoded == "1" || decoded == "true";
     } else if (key == "ts") {
       if (!parse_int64(decoded, &message.stamp_ms)) {
         return foundation::Error(foundation::ErrorCode::kFormat,

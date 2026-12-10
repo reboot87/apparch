@@ -60,6 +60,14 @@ std::uint16_t parse_bound_port(const std::string& local_text) {
   return static_cast<std::uint16_t>(value);
 }
 
+bool handshaked(const NetView& view) {
+  if (view.peers.empty()) return false;
+  for (const auto& peer : view.peers) {
+    if (!peer.handshaked) return false;
+  }
+  return true;
+}
+
 bool log_contains(const NetView& view, const std::string& needle) {
   for (const auto& line : view.log) {
     if (line.text.find(needle) != std::string::npos) return true;
@@ -95,6 +103,9 @@ void print_protocol() {
       "  头值中的 %%、空格、=、CR、LF、TAB 使用 %%XX 转义；body 原样传递，\n"
       "  可包含换行。\n"
       "  类型：hello welcome ping pong chat notice bye；未知类型忽略。\n"
+      "  chat 由服务端按 channel 转发给同频道其他成员，不回显给发送者；\n"
+      "  不同 channel 互不可见，重名成员自动追加 -2/-3 后缀。\n"
+      "  notice 的 sys=1 表示系统消息；客户端只信任服务端发来的 sys 标记。\n"
       "  令牌只出现在 hello / welcome；两端一致才接受连接，空令牌关闭校验。\n"
       "  HTTP：明文 HTTP/1.1，https 需要 TLS 后端，当前明确拒绝而不是降级。\n"
       "  命名管道仅允许 SYSTEM、Administrators 与当前用户。\n");
@@ -129,11 +140,11 @@ int selftest_tcp(apparch::foundation::LoggerPtr logger) {
     std::fprintf(stderr, "TCP 连接参数无效\n");
     return 1;
   }
-  if (!wait_until(client, [](const NetView& view) { return view.connected; },
+  if (!wait_until(client, [](const NetView& view) { return handshaked(view); },
                   3000)) {
     return fail("TCP 客户端连接", client.view());
   }
-  if (!wait_until(server, [](const NetView& view) { return view.connected; },
+  if (!wait_until(server, [](const NetView& view) { return handshaked(view); },
                   3000)) {
     return fail("TCP 服务端接受连接", server.view());
   }
@@ -235,11 +246,11 @@ int selftest_pipe(apparch::foundation::LoggerPtr logger) {
     std::fprintf(stderr, "命名管道连接参数无效\n");
     return 1;
   }
-  if (!wait_until(client, [](const NetView& view) { return view.connected; },
+  if (!wait_until(client, [](const NetView& view) { return handshaked(view); },
                   4000)) {
     return fail("命名管道连接", client.view());
   }
-  if (!wait_until(server, [](const NetView& view) { return view.connected; },
+  if (!wait_until(server, [](const NetView& view) { return handshaked(view); },
                   4000)) {
     return fail("命名管道接受连接", server.view());
   }

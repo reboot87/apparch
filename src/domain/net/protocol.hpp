@@ -60,6 +60,9 @@ struct Message {
   // Shared secret presented in kHello. Empty means the peer did not send one;
   // the server decides whether that is acceptable.
   std::string token;
+  // True for server-originated notices (join/part/errors). A peer must not be
+  // able to make a client treat its own text as a system line.
+  bool system = false;
   std::int64_t stamp_ms = 0;
   std::string text;     // body: chat line, notice, ping note, ...
 };

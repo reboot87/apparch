@@ -59,6 +59,14 @@ bool wait_for(Predicate predicate, int timeout_ms) {
   return predicate();
 }
 
+bool all_handshaked(const application::NetView& view, std::size_t count) {
+  if (view.peers.size() != count) return false;
+  for (const auto& peer : view.peers) {
+    if (!peer.handshaked) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 // --- domain/net/frame.hpp ---------------------------------------------------
@@ -692,4 +700,113 @@ APPARCH_TEST_CASE("reactor reports descriptor overflow before touching fd_set") 
   APPARCH_CHECK(reactor.wait(events, 0) == -1);
   APPARCH_CHECK(reactor.error_text().find("FD_SETSIZE") != std::string::npos);
   for (auto& socket : sockets) socket->close();
+}
+
+APPARCH_TEST_CASE("server relays chat only to the same channel") {
+  application::NetConsole server;
+  application::NetConsole alice;
+  application::NetConsole bob;
+  server.listen_tcp(0);
+  APPARCH_CHECK(wait_for([&server] { return bound_port(server.view().local_text) != 0; },
+                         2000));
+  const std::uint16_t port = bound_port(server.view().local_text);
+
+  alice.set_name("alice");
+  alice.set_channel("lobby");
+  bob.set_name("bob");
+  bob.set_channel("lobby");
+  alice.connect_tcp("127.0.0.1", port);
+  APPARCH_CHECK(wait_for([&alice] { return all_handshaked(alice.view(), 1); },
+                         3000));
+  bob.connect_tcp("127.0.0.1", port);
+  APPARCH_CHECK(wait_for([&bob] { return all_handshaked(bob.view(), 1); },
+                         3000));
+  APPARCH_CHECK(wait_for([&server] { return all_handshaked(server.view(), 2); },
+                         3000));
+
+  alice.send_text("hi-lobby");
+  APPARCH_CHECK(wait_for(
+      [&bob] { return log_contains(bob.view(), "alice: hi-lobby"); }, 3000));
+  APPARCH_CHECK(log_contains(server.view(), "alice: hi-lobby"));
+  // The sender must not receive its own message back.
+  APPARCH_CHECK(!log_contains(alice.view(), "alice: hi-lobby"));
+
+  server.stop();
+  alice.stop();
+  bob.stop();
+}
+
+APPARCH_TEST_CASE("channels do not leak messages across rooms") {
+  application::NetConsole server;
+  application::NetConsole alice;
+  application::NetConsole bob;
+  server.listen_tcp(0);
+  APPARCH_CHECK(wait_for([&server] { return bound_port(server.view().local_text) != 0; },
+                         2000));
+  const std::uint16_t port = bound_port(server.view().local_text);
+
+  alice.set_name("alice");
+  alice.set_channel("room-a");
+  bob.set_name("bob");
+  bob.set_channel("room-b");
+  alice.connect_tcp("127.0.0.1", port);
+  APPARCH_CHECK(wait_for([&alice] { return all_handshaked(alice.view(), 1); },
+                         3000));
+  bob.connect_tcp("127.0.0.1", port);
+  APPARCH_CHECK(wait_for([&bob] { return all_handshaked(bob.view(), 1); },
+                         3000));
+  APPARCH_CHECK(wait_for([&server] { return all_handshaked(server.view(), 2); },
+                         3000));
+
+  alice.send_text("secret-a");
+  APPARCH_CHECK(wait_for(
+      [&server] { return log_contains(server.view(), "alice: secret-a"); }, 3000));
+  std::this_thread::sleep_for(100ms);
+  APPARCH_CHECK(!log_contains(bob.view(), "secret-a"));
+
+  server.stop();
+  alice.stop();
+  bob.stop();
+}
+
+APPARCH_TEST_CASE("join, part and duplicate names are visible to the channel") {
+  application::NetConsole server;
+  application::NetConsole alice;
+  application::NetConsole bob;
+  application::NetConsole twin;
+  server.listen_tcp(0);
+  APPARCH_CHECK(wait_for([&server] { return bound_port(server.view().local_text) != 0; },
+                         2000));
+  const std::uint16_t port = bound_port(server.view().local_text);
+
+  alice.set_name("alice");
+  alice.set_channel("lobby");
+  alice.connect_tcp("127.0.0.1", port);
+  APPARCH_CHECK(wait_for([&alice] { return all_handshaked(alice.view(), 1); },
+                         3000));
+
+  bob.set_name("bob");
+  bob.set_channel("lobby");
+  bob.connect_tcp("127.0.0.1", port);
+  APPARCH_CHECK(wait_for([&bob] { return all_handshaked(bob.view(), 1); },
+                         3000));
+  APPARCH_CHECK(wait_for(
+      [&alice] { return log_contains(alice.view(), "bob 加入 #lobby"); }, 3000));
+
+  twin.set_name("bob");
+  twin.set_channel("lobby");
+  twin.connect_tcp("127.0.0.1", port);
+  APPARCH_CHECK(wait_for([&twin] { return all_handshaked(twin.view(), 1); },
+                         3000));
+  APPARCH_CHECK(wait_for([&twin] {
+    return log_contains(twin.view(), "name=bob-2");
+  }, 3000));
+
+  bob.stop();
+  APPARCH_CHECK(wait_for(
+      [&alice] { return log_contains(alice.view(), "bob 离开 #lobby"); }, 3000));
+
+  server.stop();
+  alice.stop();
+  twin.stop();
 }
