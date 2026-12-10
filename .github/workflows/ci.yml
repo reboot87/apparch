@@ -46,12 +46,18 @@ jobs:
           - arch: x64
             vcvars: amd64
             test: true
+            tls: auto
+          # The runner only ships x64 OpenSSL libraries. Cross targets are
+          # compile checks, so use the explicit no-TLS adapter instead of
+          # linking libraries for the wrong architecture.
           - arch: x86
             vcvars: amd64_x86
             test: true
+            tls: none
           - arch: arm64
             vcvars: amd64_arm64
             test: false
+            tls: none
     steps:
       - uses: actions/checkout@v4
 
@@ -64,7 +70,10 @@ jobs:
         run: cmake --version
 
       - name: Configure
-        run: cmake -S . -B build/msvc-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+        run: >
+          cmake -S . -B build/msvc-${{ matrix.arch }} -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DAPPARCH_TLS_BACKEND=${{ matrix.tls }}
 
       - name: Build
         run: cmake --build build/msvc-${{ matrix.arch }}
