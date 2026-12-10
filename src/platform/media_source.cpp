@@ -552,7 +552,8 @@ void MfMediaSource::refresh_video_format() {
 foundation::Result<MediaSample> MfMediaSource::read_next() {
   if (!read_requested_) {
     const HRESULT status = reader_->ReadSample(
-        MF_SOURCE_READER_ANY_STREAM, 0, nullptr, nullptr, nullptr, nullptr);
+        static_cast<DWORD>(MF_SOURCE_READER_ANY_STREAM), 0, nullptr, nullptr,
+        nullptr, nullptr);
     if (status == kMfInvalidRequest) {
       // A flush from the previous seek cancelled this request; retry later.
       MediaSample timeout;
@@ -644,7 +645,7 @@ foundation::Result<MediaSample> MfMediaSource::read_next() {
 
 void MfMediaSource::cancel() noexcept {
   if (reader_ != nullptr) {
-    reader_->Flush(MF_SOURCE_READER_ALL_STREAMS);
+    reader_->Flush(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS));
   }
   callback_->clear();
   read_requested_ = false;
