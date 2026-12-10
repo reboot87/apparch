@@ -88,8 +88,9 @@ APPARCH_TEST_CASE("media source options select a decoder backend") {
 APPARCH_TEST_CASE("hardware and software decoding produce the same frame shape") {
   // Optional integration test: set APPARCH_TEST_MEDIA_FILE to a short video.
   // CI runners without a GPU or media sample simply skip it.
-  const char* configured = std::getenv("APPARCH_TEST_MEDIA_FILE");
-  if (configured == nullptr || *configured == '\0') return;
+  const std::string configured =
+      foundation::get_env("APPARCH_TEST_MEDIA_FILE");
+  if (configured.empty()) return;
   const std::filesystem::path media(configured);
   std::error_code probe;
   if (!std::filesystem::exists(media, probe)) return;
