@@ -7,6 +7,7 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
 
 #include <algorithm>
 #include <chrono>
@@ -356,7 +357,11 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
       // Host text from peer_text() can be "host:port"; OpenSSL wants a bare
       // host name. The caller should set TlsOptions::server_name for TLS.
       const std::string name = host.substr(0, host.find(':'));
-      if (options.verify_peer && SSL_set1_host(ssl, name.c_str()) != 1) {
+      // SSL_set1_host() is deprecated from OpenSSL 4.0. The verify-param API
+      // is the supported spelling and works on the older OpenSSL 1.1 line too.
+      if (options.verify_peer &&
+          X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), name.c_str(), 0) !=
+              1) {
         return Error(ErrorCode::kExternal,
                      "TLS host check setup failed: " + ssl_error_text());
       }

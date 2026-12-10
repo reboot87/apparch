@@ -45,19 +45,24 @@ bool Regex::valid() const noexcept {
 
 bool Regex::matches(std::string_view text) const {
   if (!valid()) return false;
-  return std::regex_match(text.begin(), text.end(), impl_->expression);
+  // MSVC's std::regex does not accept string_view iterators. A copy keeps one
+  // portable call shape for every standard library.
+  const std::string value(text);
+  return std::regex_match(value, impl_->expression);
 }
 
 bool Regex::search(std::string_view text) const {
   if (!valid()) return false;
-  return std::regex_search(text.begin(), text.end(), impl_->expression);
+  const std::string value(text);
+  return std::regex_search(value, impl_->expression);
 }
 
 std::optional<std::string> Regex::capture(std::string_view text,
                                           std::size_t index) const {
   if (!valid()) return std::nullopt;
-  std::cmatch match;
-  if (!std::regex_search(text.begin(), text.end(), match, impl_->expression)) {
+  const std::string value(text);
+  std::smatch match;
+  if (!std::regex_search(value, match, impl_->expression)) {
     return std::nullopt;
   }
   if (index >= match.size() || !match[index].matched) {

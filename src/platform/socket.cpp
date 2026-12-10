@@ -67,9 +67,12 @@ bool error_interrupted(int code) noexcept { return code == EINTR; }
 
 // Winsock needs a process-wide start-up. std::call_once keeps it to one call;
 // the stack then stays loaded until exit, as it does in every other Windows
-// library.
+// library. The flag is Windows-only so Clang does not warn about an unused
+// global on POSIX.
+#if defined(_WIN32)
 std::once_flag g_stack_once;
-[[maybe_unused]] bool g_stack_ok = false;
+bool g_stack_ok = false;
+#endif
 
 bool ensure_stack() noexcept {
 #if defined(_WIN32)

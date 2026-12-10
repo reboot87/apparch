@@ -407,10 +407,11 @@ struct ViewState {
   // re-request one via invalidation. Thumbnails still use invalidation.
   std::chrono::steady_clock::time_point last_live_preview_push{};
   std::chrono::steady_clock::time_point last_thumbnail_invalidate{};
-  // Set when DWM asks for a live preview bitmap. A window that is not minimized
-  // can be peeked too, and that request is the only signal that Peek is open,
-  // so pushes continue for a while after it.
-  std::chrono::steady_clock::time_point live_preview_active_until{};
+  // Mature players only take over DWM's preview while they must: mpv leaves
+  // DWM alone, Telegram toggles iconic bitmaps only while its privacy lock is
+  // active. We do the same: default DWM compositing while restored, custom
+  // bitmaps only while minimized.
+  bool iconic_representation = false;
   // GetClientRect returns 0x0 for a minimized window, but DWM still needs the
   // restored geometry to build the Peek bitmap.
   int restored_client_width = 0;
@@ -805,6 +806,30 @@ void sync_cache_size(ViewState& view, HWND window) {
   view.frame_cache.configure(window, frame_geometry(view));
 }
 
+// Taking over DWM's iconic representation changes the entire preview pipeline:
+// from then on the OS stops compositing the real window and only draws the
+// bitmaps we supply. Keep that mode strictly scoped to the minimized window so
+// normal thumbnails/Peek keep the native look and the GDI composition is only
+// used where the DirectX swap chain cannot be seen by DWM.
+void set_iconic_representation(ViewState& view, HWND window, bool enabled) {
+  if (view.iconic_representation == enabled) return;
+  const BOOL value = enabled ? TRUE : FALSE;
+  const HRESULT force_result = DwmSetWindowAttribute(
+      window, DWMWA_FORCE_ICONIC_REPRESENTATION, &value, sizeof(value));
+  const HRESULT icon_result = DwmSetWindowAttribute(
+      window, DWMWA_HAS_ICONIC_BITMAP, &value, sizeof(value));
+  view.iconic_representation = enabled;
+  if (!enabled) {
+    view.last_live_preview_push = {};
+  }
+  dwm_trace(L"iconic enable=%d force=0x%08lX has=0x%08lX", enabled ? 1 : 0,
+            static_cast<unsigned long>(force_result),
+            static_cast<unsigned long>(icon_result));
+  if (enabled) {
+    DwmInvalidateIconicBitmaps(window);
+  }
+}
+
 // DWM keeps only a copy of the live preview bitmap while Peek is visible.
 // Pushing a fresh bitmap ourselves (rather than waiting for DWM to re-request
 // one) is what makes the preview follow the video at a usable frame rate.
@@ -956,20 +981,9 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
         GetModuleHandleW(nullptr), view);
     view->renderer = std::make_unique<VideoRenderer>(view->video);
 
-    // Take over the taskbar thumbnail: a minimized DirectX window otherwise
-    // shows a stale snapshot because DWM does not re-composite its swap chain.
-    // We supply a fresh frame bitmap on WM_DWMSENDICONICTHUMBNAIL instead.
-    BOOL force_icon = TRUE;
-    BOOL has_icon = TRUE;
-    const HRESULT force_result = DwmSetWindowAttribute(
-        window, DWMWA_FORCE_ICONIC_REPRESENTATION, &force_icon,
-        sizeof(force_icon));
-    const HRESULT icon_result = DwmSetWindowAttribute(
-        window, DWMWA_HAS_ICONIC_BITMAP, &has_icon, sizeof(has_icon));
-    dwm_trace(L"attrs force=0x%08lX has=0x%08lX",
-              static_cast<unsigned long>(force_result),
-              static_cast<unsigned long>(icon_result));
-
+    // Do not force iconic representation here. While the window is restored
+    // DWM must keep compositing the real window; we only take over the preview
+    // in WM_SIZE/SIZE_MINIMIZED where the DirectX swap chain is invisible.
     view->open_button = CreateWindowExW(
         0, L"BUTTON", L"打开", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 80,
         80, 28, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kOpenButton)),
@@ -1045,12 +1059,10 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
       view->last_thumbnail_invalidate = now;
       DwmInvalidateIconicBitmaps(view->window);
     }
-    // Push the live preview bitmap directly: DWM only stores a copy while Peek
-    // is visible, so this is what makes the preview follow the video smoothly.
-    // A visible window can be peeked as well, and DWM signals that by asking
-    // for a live preview bitmap; keep pushing for a while after such a request.
-    const bool peeking = IsIconic(view->window) != FALSE ||
-                         now < view->live_preview_active_until;
+    // Push the live preview bitmap directly only while we own the iconic
+    // representation. A restored window keeps DWM's native compositing and
+    // needs none of these GDI bitmaps.
+    const bool peeking = view->iconic_representation;
     if (peeking) {
       if (now - view->last_live_preview_push >= std::chrono::milliseconds(33)) {
         view->last_live_preview_push = now;
@@ -1125,10 +1137,6 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
     return 0;
   }
   if (message == WM_DWMSENDICONICLIVEPREVIEWBITMAP && view != nullptr) {
-    // Peek is open. Keep the preview following the video for a while; a
-    // minimized window keeps pushing regardless (see kFrameMessage).
-    view->live_preview_active_until =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
     submit_live_preview_bitmap(*view, window, /*trace=*/true);
     return 0;
   }
@@ -1139,8 +1147,13 @@ LRESULT CALLBACK PlayerWndProc(HWND window, UINT message, WPARAM wparam,
     // invalid and the thumbnail frozen. Leave the last good size in place; the
     // restore message below re-syncs it.
     if (wparam == SIZE_MINIMIZED) {
+      set_iconic_representation(*view, window, true);
       return 0;
     }
+    // Restored/maximized: give the preview back to DWM. The composed GDI
+    // bitmap exists only for the minimized state and must not replace the
+    // native thumbnail of a live window.
+    set_iconic_representation(*view, window, false);
     view->restored_client_width = static_cast<int>(LOWORD(lparam));
     view->restored_client_height = static_cast<int>(HIWORD(lparam));
     RECT window_rect{};

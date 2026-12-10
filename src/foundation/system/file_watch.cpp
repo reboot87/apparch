@@ -128,6 +128,8 @@ Result<FileWatcher> FileWatcher::create(const std::filesystem::path& directory,
                                      std::string(__func__) +
                                          ": path is empty"});
   }
+  // Keeps the parameter referenced on platforms whose backend is a stub.
+  (void)recursive;
 
   // Same error semantics on every platform, before the backend is touched.
   std::error_code probe;
