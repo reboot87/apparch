@@ -18,9 +18,13 @@ struct HttpHeader {
 
 struct HttpRequest {
   std::string method = "GET";
-  // http://host[:port]/path?query — https is rejected until a TLS backend is
-  // linked. IPv6 literals use brackets, e.g. http://[::1]:8080/.
+  // http://host[:port]/path?query or https://... IPv6 literals use brackets,
+  // e.g. http://[::1]:8080/. https requires a TLS backend.
   std::string url;
+  // TLS settings for https:// targets. Host-name verification defaults on;
+  // ca_file empty means the system trust store.
+  bool tls_verify_peer = true;
+  std::string tls_ca_file;
   std::vector<HttpHeader> headers;
   std::string body;
   std::size_t timeout_millis = 10000;
@@ -100,7 +104,7 @@ foundation::Result<HttpCookie> parse_http_cookie(std::string_view header,
 // Convenience one-shot request with a fresh session. No cookies or pooled
 // connections survive it; use HttpSession when that matters.
 //
-// https:// is kUnsupported unless a TLS backend is linked, and silently
+// https:// is kNotConfigured when no TLS backend is linked, and silently
 // downgrading to plaintext is never attempted.
 foundation::Result<HttpResponse> http_request(const HttpRequest& request);
 

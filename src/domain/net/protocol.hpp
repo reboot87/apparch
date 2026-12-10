@@ -33,8 +33,13 @@ enum class MessageKind {
   kUnknown = 0,
   // Session opening: "I am <name>, put me in <channel>".
   kHello,
-  // Server answer to kHello, carrying the accepted name and channel.
+  // Server answer to kHello, carrying the accepted name and channel. When a
+  // token is configured it also carries the server's random challenge and the
+  // MAC that proves the server knows the shared secret.
   kWelcome,
+  // Client proof during token authentication, and the server's final proof.
+  kAuth,
+  kAuthOk,
   // Keepalive pair driven by HeartbeatMonitor.
   kPing,
   kPong,
@@ -64,9 +69,13 @@ struct Message {
   MessageKind kind = MessageKind::kUnknown;
   std::string name;     // sender name, set by kHello and copied into kChat
   std::string channel;  // room or topic
-  // Shared secret presented in kHello. Empty means the peer did not send one;
-  // the server decides whether that is acceptable.
+  // Legacy/shared secret marker. Kept for decoding older peers; current
+  // handshakes never put the secret itself on the wire.
   std::string token;
+  // Random challenge (lower-case hex) and HMAC-SHA-256 response of the
+  // challenge-response handshake. Also used for replay-resistant UDP messages.
+  std::string challenge;
+  std::string response;
   // True for server-originated notices (join/part/errors). A peer must not be
   // able to make a client treat its own text as a system line.
   bool system = false;

@@ -26,6 +26,7 @@
 #include "foundation/text/humanize.hpp"
 #include "foundation/system/id.hpp"
 #include "foundation/system/path.hpp"
+#include "foundation/system/random.hpp"
 #include "foundation/system/plugin.hpp"
 #include "foundation/system/shared_library.hpp"
 #include "foundation/text/json.hpp"
@@ -711,4 +712,20 @@ APPARCH_TEST_CASE("file watcher") {
     }
   }
   APPARCH_CHECK(saw_removed);
+}
+
+APPARCH_TEST_CASE("secure random bytes are fresh and correctly encoded") {
+  const auto first = foundation::secure_random_bytes(32U);
+  const auto second = foundation::secure_random_bytes(32U);
+  APPARCH_CHECK(first.ok());
+  APPARCH_CHECK(second.ok());
+  APPARCH_CHECK_EQ(first.value().size(), std::size_t(32));
+  APPARCH_CHECK(first.value() != second.value());
+
+  const auto hex = foundation::secure_random_hex(16U);
+  APPARCH_CHECK(hex.ok());
+  APPARCH_CHECK_EQ(hex.value().size(), std::size_t(32));
+  for (const char c : hex.value()) {
+    APPARCH_CHECK((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+  }
 }

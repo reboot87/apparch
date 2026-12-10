@@ -97,22 +97,26 @@ void print_protocol() {
       "  流传输（TCP / 命名管道）：4 字节大端长度 + payload，单帧上限由\n"
       "    NetConsoleConfig::max_frame_bytes 决定，默认 1 MiB。\n"
       "  UDP：一个报文一条消息，默认上限 1200 B；不分片、不重组、不重传。\n"
-      "       报文携带与握手相同的令牌，接收端默认拒绝不匹配的来源。\n"
+      "       报文携带带时间戳的 HMAC 证明；过期、改包与重放都会被丢弃。\n"
       "  消息头：v1 kind=<类型> [name=<名字>] [channel=<频道>]\n"
-      "          [token=<令牌>] [ts=<Unix 毫秒>]\\n<body>\n"
+      "          [token=<旧版令牌>] [challenge=<随机挑战>] [response=<HMAC>]\n"
+      "          [ts=<Unix 毫秒>]\\n<body>\n"
       "  头值中的 %%、空格、=、CR、LF、TAB 使用 %%XX 转义；body 原样传递，\n"
       "  可包含换行。\n"
-      "  类型：hello welcome ping pong chat notice bye\n"
+      "  类型：hello welcome auth auth_ok ping pong chat notice bye\n"
       "        file_offer file_chunk file_ack file_cancel；未知类型忽略。\n"
       "  chat 由服务端按 channel 转发给同频道其他成员，不回显给发送者；\n"
       "  不同 channel 互不可见，重名成员自动追加 -2/-3 后缀。\n"
       "  notice 的 sys=1 表示系统消息；客户端只信任服务端发来的 sys 标记。\n"
       "  文件传输：file_offer 携带 fid/fname/fsize/sha，接收端逐块回 file_ack；\n"
       "  file_chunk 的 body 是原始字节，完成后校验 SHA-256 再原子落盘。\n"
-      "  令牌只出现在 hello / welcome；两端一致才接受连接，空令牌关闭校验。\n"
-      "  HTTP：明文 HTTP/1.1，支持重定向、Set-Cookie、gzip/deflate、keep-alive、\n"
-      "  IPv6 字面量与可选 HTTP 代理；https 需要 TLS 后端，明确拒绝而不降级。\n"
-      "  命名管道仅允许 SYSTEM、Administrators 与当前用户。\n");
+      "  令牌认证：服务端 welcome 带随机 challenge 与证明，客户端 auth 回传\n"
+      "  绑定双方挑战的 HMAC-SHA-256，服务端 auth_ok 再证明一次；令牌本身\n"
+      "  从不上线。连续失败达到上限会临时拉黑该连接，防止在线爆破。\n"
+      "  HTTP/1.1：支持重定向、Set-Cookie、gzip/deflate、keep-alive、IPv6\n"
+      "  字面量与可选 HTTP 代理；链接 TLS 后端时支持 https，证书校验默认开启，\n"
+      "  没有后端时返回 kNotConfigured，绝不降级成明文。\n"
+      "  命名管道仅允许 SYSTEM、Administrators 与当前用户；POSIX socket 0600。\n");
 }
 
 // --- self test -------------------------------------------------------------

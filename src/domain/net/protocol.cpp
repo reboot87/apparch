@@ -96,6 +96,8 @@ const char* to_string(MessageKind kind) noexcept {
     case MessageKind::kUnknown: return "unknown";
     case MessageKind::kHello:   return "hello";
     case MessageKind::kWelcome: return "welcome";
+    case MessageKind::kAuth:    return "auth";
+    case MessageKind::kAuthOk:  return "auth_ok";
     case MessageKind::kPing:    return "ping";
     case MessageKind::kPong:    return "pong";
     case MessageKind::kChat:    return "chat";
@@ -112,6 +114,8 @@ const char* to_string(MessageKind kind) noexcept {
 MessageKind parse_message_kind(std::string_view token) noexcept {
   if (token == "hello")   return MessageKind::kHello;
   if (token == "welcome") return MessageKind::kWelcome;
+  if (token == "auth")    return MessageKind::kAuth;
+  if (token == "auth_ok") return MessageKind::kAuthOk;
   if (token == "ping")    return MessageKind::kPing;
   if (token == "pong")    return MessageKind::kPong;
   if (token == "chat")    return MessageKind::kChat;
@@ -184,6 +188,14 @@ std::string encode_message(const Message& message) {
   if (!message.token.empty()) {
     out += " token=";
     out += escape_header_value(message.token);
+  }
+  if (!message.challenge.empty()) {
+    out += " challenge=";
+    out += escape_header_value(message.challenge);
+  }
+  if (!message.response.empty()) {
+    out += " response=";
+    out += escape_header_value(message.response);
   }
   if (message.stamp_ms != 0) {
     out += " ts=";
@@ -262,6 +274,10 @@ foundation::Result<Message> decode_message(std::string_view wire) {
       message.channel = decoded;
     } else if (key == "token") {
       message.token = decoded;
+    } else if (key == "challenge") {
+      message.challenge = decoded;
+    } else if (key == "response") {
+      message.response = decoded;
     } else if (key == "sys") {
       message.system = decoded == "1" || decoded == "true";
     } else if (key == "ts") {

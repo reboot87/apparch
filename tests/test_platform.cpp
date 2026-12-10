@@ -45,6 +45,7 @@
 #include "platform/http.hpp"
 #include "platform/media_source.hpp"
 #include "platform/store_factory.hpp"
+#include "platform/tls.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -171,11 +172,13 @@ APPARCH_TEST_CASE("http client") {
   }
 
   // https must fail loudly instead of silently falling back to plaintext.
+  // A closed local port keeps the assertion offline in every backend build.
   platform::HttpRequest secure;
-  secure.url = "https://example.com/";
-  const auto unsupported = platform::http_request(secure);
-  APPARCH_CHECK(!unsupported.ok());
-  APPARCH_CHECK(unsupported.error().is(foundation::ErrorCode::kUnsupported));
+  secure.url = "https://127.0.0.1:1/";
+  secure.timeout_millis = 200;
+  const auto rejected = platform::http_request(secure);
+  APPARCH_CHECK(!rejected.ok());
+  APPARCH_CHECK(!rejected.error().is(foundation::ErrorCode::kUnsupported));
 }
 
 APPARCH_TEST_CASE("http session follows redirects and carries cookies") {
@@ -301,4 +304,21 @@ APPARCH_TEST_CASE("http proxy sends the request in absolute form") {
                   std::string::npos);
   }
   proxy.stop();
+}
+
+APPARCH_TEST_CASE("tls backend reports availability consistently") {
+  const bool available = platform::tls_available();
+  const std::string backend = platform::tls_backend_name();
+  if (available) {
+    APPARCH_CHECK(backend != "none");
+    auto invalid = platform::tls_wrap_client(nullptr, platform::TlsOptions{});
+    APPARCH_CHECK(!invalid.ok());
+    APPARCH_CHECK(invalid.error().is(foundation::ErrorCode::kInvalidArgument));
+  } else {
+    APPARCH_CHECK_EQ(backend, std::string("none"));
+    auto disabled = platform::tls_wrap_client(nullptr, platform::TlsOptions{});
+    APPARCH_CHECK(!disabled.ok());
+    APPARCH_CHECK(
+        disabled.error().is(foundation::ErrorCode::kNotConfigured));
+  }
 }

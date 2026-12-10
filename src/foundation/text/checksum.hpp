@@ -75,4 +75,22 @@ Sha256Digest sha256(std::string_view data);
 // Convenience wrapper: lower-case hex of sha256(data).
 std::string sha256_hex(std::string_view data);
 
+// HMAC-SHA-256 (RFC 2104) with the same raw/hex views as SHA-256. Used by the
+// network handshake so a shared secret never has to appear on the wire.
+Sha256Digest hmac_sha256(std::string_view key, std::string_view data);
+std::string hmac_sha256_hex(std::string_view key, std::string_view data);
+
+// Equality that does not short-circuit on the first differing byte. For MACs,
+// tokens and other unguessable values; not for general-purpose string compare.
+inline bool constant_time_equal(std::string_view left,
+                                std::string_view right) noexcept {
+  if (left.size() != right.size()) return false;
+  volatile unsigned char diff = 0;
+  for (std::size_t index = 0; index < left.size(); ++index) {
+    diff |= static_cast<unsigned char>(left[index]) ^
+            static_cast<unsigned char>(right[index]);
+  }
+  return diff == 0;
+}
+
 }  // namespace apparch::foundation

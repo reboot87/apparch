@@ -12,6 +12,7 @@
 #include "foundation/text/compress.hpp"
 #include "foundation/text/string.hpp"
 #include "platform/socket.hpp"
+#include "platform/tls.hpp"
 
 namespace apparch::platform {
 
@@ -68,12 +69,6 @@ Error invalid_error(const char* function, std::string text) {
 
 Error io_error(const char* function, std::string text) {
   return Error{ErrorCode::kIo, std::string(function) + ": " + std::move(text)};
-}
-
-Error unsupported_scheme(std::string_view scheme) {
-  return Error{ErrorCode::kUnsupported,
-               std::string(__func__) + ": scheme '" + std::string(scheme) +
-                   "' needs a TLS backend, which this build does not ship"};
 }
 
 const HttpHeader* find_header(const std::vector<HttpHeader>& headers,
@@ -607,31 +602,48 @@ struct HttpSession::Impl {
   std::map<std::string, Pooled> connections;
   std::vector<HttpCookie> cookies;
 
-  static std::string pool_key(const Endpoint& endpoint) {
-    return endpoint.host + ":" + std::to_string(endpoint.port);
+  static std::string pool_key(const Endpoint& endpoint, bool tls,
+                              bool verify_peer, const std::string& ca_file) {
+    // TLS settings are part of the key: a session must never reuse a
+    // connection that was established with different trust settings.
+    return std::string(tls ? "https:" : "http:") + endpoint.host + ":" +
+           std::to_string(endpoint.port) + (verify_peer ? ":v" : ":i") +
+           (ca_file.empty() ? "" : ":" + ca_file);
   }
 
-  std::unique_ptr<ByteChannel> acquire(const Endpoint& endpoint,
-                                       std::string* prefix,
-                                       int timeout_ms) {
-    const std::string key = pool_key(endpoint);
+  Result<std::unique_ptr<ByteChannel>> acquire(
+      const Endpoint& endpoint, std::string* prefix, int timeout_ms, bool tls,
+      bool verify_peer, const std::string& ca_file,
+      const std::string& server_name) {
+    const std::string key =
+        pool_key(endpoint, tls, verify_peer, ca_file);
     auto found = connections.find(key);
     if (found != connections.end()) {
       if (!found->second.channel->closed()) {
         *prefix = std::move(found->second.pending);
         auto channel = std::move(found->second.channel);
         connections.erase(found);
-        return channel;
+        return std::unique_ptr<ByteChannel>(std::move(channel));
       }
       connections.erase(found);
     }
     auto connected = tcp_connect(endpoint, timeout_ms);
-    if (!connected) return nullptr;
+    if (!connected) return connected.error();
     prefix->clear();
-    return std::move(connected).take();
+    if (!tls) {
+      return std::unique_ptr<ByteChannel>(std::move(connected).take());
+    }
+    TlsOptions options;
+    options.verify_peer = verify_peer;
+    options.server_name = server_name.empty() ? endpoint.host : server_name;
+    options.ca_file = ca_file;
+    options.handshake_timeout_ms = timeout_ms;
+    auto wrapped = tls_wrap_client(std::move(connected).take(), options);
+    if (!wrapped) return wrapped.error();
+    return std::unique_ptr<ByteChannel>(std::move(wrapped).take());
   }
 
-  void release(const Endpoint& endpoint, std::unique_ptr<ByteChannel> channel,
+  void release(const std::string& key, std::unique_ptr<ByteChannel> channel,
                const std::string& leftover) {
     if (!channel || channel->closed()) return;
     while (connections.size() >= kMaxPooledConnections) {
@@ -640,7 +652,7 @@ struct HttpSession::Impl {
     Pooled pooled;
     pooled.channel = std::move(channel);
     pooled.pending = leftover;
-    connections[pool_key(endpoint)] = std::move(pooled);
+    connections[key] = std::move(pooled);
   }
 
   void store_cookie(HttpCookie cookie) {
@@ -662,7 +674,7 @@ struct HttpSession::Impl {
     std::string header;
     for (const HttpCookie& cookie : cookies) {
       if (cookie.expires_at_ms != 0 && cookie.expires_at_ms <= now) continue;
-      if (cookie.secure) continue;  // this session only speaks plaintext HTTP
+      if (cookie.secure && url.scheme != "https") continue;
       if (!domain_matches(url.host, cookie.domain)) continue;
       if (cookie.host_only && !iequals(url.host, cookie.domain)) continue;
       if (cookie.path != "/" &&
@@ -701,7 +713,7 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
     auto parsed = parse_http_url(url);
     if (!parsed) return parsed.error();
     const HttpUrl& target = parsed.value();
-    if (target.scheme == "https") return unsupported_scheme("https");
+    const bool use_tls = target.scheme == "https";
 
     Endpoint endpoint;
     endpoint.host = target.host;
@@ -715,6 +727,9 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
       if (proxy.value().scheme != "http") {
         return invalid_error(__func__, "only http:// proxies are supported");
       }
+      if (use_tls) {
+        return invalid_error(__func__, "https through a proxy is not supported");
+      }
       endpoint.host = proxy.value().host;
       if (!parse_port_text(proxy.value().port, &endpoint.port)) {
         return invalid_error(__func__, "invalid proxy port");
@@ -725,12 +740,20 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
     const int timeout = static_cast<int>(std::min<std::size_t>(
         request.timeout_millis, 60000U));
     std::string prefix;
-    auto channel = impl_->acquire(endpoint, &prefix, timeout);
-    if (!channel) {
-      return io_error(__func__, "connect to " + endpoint.host + ":" +
-                                    std::to_string(endpoint.port) +
-                                    " failed");
+    const std::string pool_key =
+        HttpSession::Impl::pool_key(endpoint, use_tls, request.tls_verify_peer,
+                                    request.tls_ca_file);
+    auto acquired =
+        impl_->acquire(endpoint, &prefix, timeout, use_tls,
+                       request.tls_verify_peer, request.tls_ca_file,
+                       target.host);
+    if (!acquired) {
+      return Error(ErrorCode::kIo,
+                   __func__ + std::string(": connect to ") + endpoint.host +
+                       ":" + std::to_string(endpoint.port) + " failed: " +
+                       acquired.error().message);
     }
+    auto channel = std::move(acquired).take();
 
     std::string head;
     head += method;
@@ -781,7 +804,7 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
 
     bool reused = false;
     if (result.reusable) {
-      impl_->release(endpoint, std::move(channel), result.leftover);
+      impl_->release(pool_key, std::move(channel), result.leftover);
       reused = true;
     }
 

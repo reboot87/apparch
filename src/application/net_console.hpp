@@ -44,6 +44,20 @@ struct NetConsoleConfig {
   // UDP datagrams carry the same handshake token. Receivers drop unmatched
   // datagrams unless this is disabled for an open test channel.
   bool udp_require_token = true;
+  // A configured token is never sent verbatim: TCP/pipe peers run a mutual
+  // HMAC challenge-response, UDP messages carry a time-limited HMAC proof.
+  // Too many failed proofs lock that peer out for auth_lock_ms.
+  int auth_failures_limit = 5;
+  std::int64_t auth_lock_ms = 30000;
+  std::int64_t udp_replay_window_ms = 30000;
+  // Optional TLS wrapper for TCP and pipe transports. Server mode needs
+  // cert_file/key_file; client mode verifies the peer certificate by default.
+  bool require_tls = false;
+  bool tls_verify_peer = true;
+  std::string tls_ca_file;
+  std::string tls_cert_file;
+  std::string tls_key_file;
+  std::string tls_server_name;
   std::int64_t heartbeat_interval_ms = 1000;
   int heartbeat_missed_limit = 5;
   domain::BackoffPolicy backoff{};

@@ -242,6 +242,15 @@ APPARCH_TEST_CASE("checksums and hashes") {
           "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
       std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419"
                   "db06c1"));
+
+  // RFC 4231 test case 1.
+  APPARCH_CHECK_EQ(
+      foundation::hmac_sha256_hex(std::string(20, '\x0b'), "Hi There"),
+      std::string("b0344c61d8db38535ca8afceaf0bf12b"
+                  "881dc200c9833da726e9376c2e32cff7"));
+  APPARCH_CHECK(foundation::constant_time_equal("secret", "secret"));
+  APPARCH_CHECK(!foundation::constant_time_equal("secret", "secrex"));
+  APPARCH_CHECK(!foundation::constant_time_equal("secret", "sec"));
 }
 
 APPARCH_TEST_CASE("unicode conversion") {

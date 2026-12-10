@@ -69,6 +69,7 @@ add_library(apparch_foundation STATIC
   system/file.cpp
   system/file_watch.cpp
   system/mmap.cpp
+  system/random.cpp
   system/error_text.cpp
   system/shared_library.cpp
   system/plugin.cpp
@@ -90,6 +91,12 @@ target_link_libraries(apparch_foundation PUBLIC Threads::Threads)
 # on Windows, where the loader is part of kernel32.
 if(CMAKE_DL_LIBS)
   target_link_libraries(apparch_foundation PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+# RtlGenRandom in system/random.cpp lives in advapi32. PUBLIC because plugins
+# link this static library into their own module and need the same symbols.
+if(WIN32)
+  target_link_libraries(apparch_foundation PUBLIC advapi32)
 endif()
 
 if(APPARCH_LOG_BACKEND_VALUE)

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -24,9 +25,11 @@
 #include "foundation/diagnostics/log_format.hpp"
 #include "foundation/system/file.hpp"
 #include "foundation/system/path.hpp"
+#include "foundation/system/random.hpp"
 #include "foundation/text/checksum.hpp"
 #include "platform/http.hpp"
 #include "platform/socket.hpp"
+#include "platform/tls.hpp"
 
 namespace apparch::application {
 namespace {
@@ -197,6 +200,11 @@ struct NetConsole::Impl {
     std::uint64_t frames_out = 0;
     bool handshaked = false;
     bool dead = false;
+    // Token authentication state, all owned by the I/O thread.
+    std::string server_challenge;
+    std::string client_challenge;
+    int auth_failures = 0;
+    std::int64_t auth_lock_until_ms = 0;
   };
 
   struct HttpJob {
@@ -280,6 +288,9 @@ struct NetConsole::Impl {
   std::uint64_t frames_in = 0;
   std::uint64_t frames_out = 0;
   bool has_udp_peer = false;
+  // Replay cache for the current UDP proof window. Bounded by the number of
+  // datagrams observed in `udp_replay_window_ms`.
+  std::deque<std::pair<std::int64_t, std::string>> udp_seen_proofs;
   platform::Endpoint udp_peer{};
   std::deque<NetLogLine> log_lines;
   std::uint64_t next_log_seq = 1;
@@ -501,13 +512,43 @@ struct NetConsole::Impl {
     message.name = display_name;
     message.channel = display_channel;
     message.stamp_ms = wall_ms();
-    // Only the handshake carries the secret; chat traffic keeps it off the
-    // wire after the peer has been accepted.
-    if (message_kind == domain::MessageKind::kHello ||
-        message_kind == domain::MessageKind::kWelcome) {
-      message.token = configured_token();
-    }
+    // The shared secret is never sent verbatim. Handshake messages carry
+    // random challenges plus HMAC responses instead; see handle_message().
     return message;
+  }
+
+  std::string auth_mac(std::string_view context, std::string_view first,
+                       std::string_view second = {}) const {
+    const std::string token = configured_token();
+    std::string material(context);
+    material += first;
+    material += '|';
+    material += second;
+    return foundation::hmac_sha256_hex(token, material);
+  }
+
+  std::string udp_proof(std::int64_t stamp_ms,
+                        const std::string& text) const {
+    return auth_mac("udp|", std::to_string(stamp_ms), text);
+  }
+
+  bool auth_locked(Peer& peer, std::int64_t now) const {
+    return peer.auth_lock_until_ms > now;
+  }
+
+  bool record_auth_failure(Peer& peer, const std::string& reason,
+                           std::int64_t now) {
+    log_line(LogKind::kError, one_line(peer.address) + " " + reason);
+    ++peer.auth_failures;
+    if (peer.auth_failures >= std::max(1, config.auth_failures_limit)) {
+      peer.auth_lock_until_ms = now + config.auth_lock_ms;
+      peer.auth_failures = 0;
+      peer.dead = true;
+      log_line(LogKind::kError, one_line(peer.address) +
+                                    " 认证失败次数过多，暂时拒绝");
+      return false;
+    }
+    return true;
   }
 
   // Sends as much as the socket accepts right now. When the peer is slow the
@@ -572,6 +613,26 @@ struct NetConsole::Impl {
 
   void add_peer(std::unique_ptr<platform::ByteChannel> channel) {
     if (!channel) return;
+    if (config.require_tls) {
+      platform::TlsOptions options;
+      options.verify_peer = config.tls_verify_peer;
+      options.server_name = config.tls_server_name.empty()
+                                ? target_host
+                                : config.tls_server_name;
+      options.ca_file = config.tls_ca_file;
+      options.cert_file = config.tls_cert_file;
+      options.key_file = config.tls_key_file;
+      auto wrapped =
+          (client_mode || pipe_client_mode)
+              ? platform::tls_wrap_client(std::move(channel), options)
+              : platform::tls_wrap_server(std::move(channel), options);
+      if (!wrapped) {
+        log_line(LogKind::kError, "TLS 握手失败：" + wrapped.error().message);
+        set_error(wrapped.error().message);
+        return;
+      }
+      channel = std::move(wrapped).take();
+    }
     if (peers.size() >= config.max_peers) {
       log_line(LogKind::kError,
                "拒绝连接：已达 " + std::to_string(config.max_peers) + " 个上限");
@@ -764,6 +825,13 @@ struct NetConsole::Impl {
     notice.system = true;
     notice.text = text;
     broadcast_to_channel(sender, notice);
+  }
+
+  void complete_server_handshake(Peer& peer) {
+    peer.handshaked = true;
+    log_line(LogKind::kInbound,
+             one_line(peer.name) + " 加入 #" + peer.room);
+    broadcast_notice(peer, peer.name + " 加入 #" + peer.room);
   }
 
   void relay_chat(Peer& sender, const domain::Message& incoming) {
@@ -1009,6 +1077,8 @@ struct NetConsole::Impl {
     // otherwise a peer could inject chat into a channel it never joined.
     if (!peer.handshaked && message.kind != domain::MessageKind::kHello &&
         message.kind != domain::MessageKind::kWelcome &&
+        message.kind != domain::MessageKind::kAuth &&
+        message.kind != domain::MessageKind::kAuthOk &&
         message.kind != domain::MessageKind::kPing &&
         message.kind != domain::MessageKind::kPong) {
       log_line(LogKind::kError, one_line(who) + " 未握手，消息已丢弃");
@@ -1017,29 +1087,43 @@ struct NetConsole::Impl {
 
     switch (message.kind) {
       case domain::MessageKind::kHello: {
-        const std::string expected = configured_token();
-        if (!expected.empty() && message.token != expected) {
-          log_line(LogKind::kError,
-                   one_line(peer.address) + " 令牌不匹配，拒绝连接");
+        if (client_mode || auth_locked(peer, now_ms())) {
           peer.dead = true;
           break;
         }
-        peer.handshaked = true;
         peer.room =
             message.channel.empty() ? display_channel : message.channel;
         peer.name = unique_name(message.name.empty() ? peer.address
                                                      : message.name,
                                 peer.room, &peer);
-        log_line(LogKind::kInbound,
-                 one_line(peer.name) + " 加入 #" + peer.room);
+
         domain::Message welcome = make_message(domain::MessageKind::kWelcome);
         // The welcome carries the name and channel the server actually
         // accepted, which may differ from what the client asked for.
         welcome.name = peer.name;
         welcome.channel = peer.room;
         welcome.text = "欢迎，" + peer.name;
+
+        const std::string token = configured_token();
+        if (!token.empty()) {
+          auto nonce = foundation::secure_random_hex(16U);
+          if (!nonce) {
+            log_line(LogKind::kError,
+                     "无法生成认证挑战：" + nonce.error().message);
+            peer.dead = true;
+            break;
+          }
+          peer.server_challenge = std::move(nonce).take();
+          welcome.challenge = peer.server_challenge;
+          welcome.response = auth_mac("server|", peer.server_challenge);
+        }
         send_message(peer, welcome);
-        broadcast_notice(peer, peer.name + " 加入 #" + peer.room);
+        if (token.empty()) {
+          complete_server_handshake(peer);
+        } else {
+          log_line(LogKind::kInfo,
+                   one_line(peer.address) + " 等待 HMAC 认证响应");
+        }
         break;
       }
       case domain::MessageKind::kWelcome: {
@@ -1048,18 +1132,73 @@ struct NetConsole::Impl {
           peer.dead = true;
           break;
         }
-        const std::string expected = configured_token();
-        if (!expected.empty() && message.token != expected) {
-          log_line(LogKind::kError, "服务器令牌不匹配，断开连接");
+        if (!message.name.empty()) peer.name = message.name;
+        if (!message.channel.empty()) peer.room = message.channel;
+        const std::string token = configured_token();
+        if (token.empty()) {
+          peer.handshaked = true;
+          display_name = peer.name.empty() ? display_name : peer.name;
+          log_line(LogKind::kInbound, "服务器接受 name=" + peer.name +
+                                          " channel=" + peer.room);
+          break;
+        }
+        if (auth_locked(peer, now_ms()) ||
+            !foundation::constant_time_equal(
+                message.response, auth_mac("server|", message.challenge))) {
+          record_auth_failure(peer, "服务器认证响应无效，断开连接", now_ms());
+          break;
+        }
+        auto nonce = foundation::secure_random_hex(16U);
+        if (!nonce) {
+          log_line(LogKind::kError,
+                   "无法生成客户端挑战：" + nonce.error().message);
           peer.dead = true;
           break;
         }
-        peer.handshaked = true;
-        if (!message.name.empty()) {
-          peer.name = message.name;
-          display_name = message.name;
+        peer.server_challenge = message.challenge;
+        peer.client_challenge = std::move(nonce).take();
+        domain::Message auth = make_message(domain::MessageKind::kAuth);
+        auth.challenge = peer.client_challenge;
+        auth.response = auth_mac("client|", peer.server_challenge,
+                                 peer.client_challenge);
+        send_message(peer, auth);
+        break;
+      }
+      case domain::MessageKind::kAuth: {
+        const std::string token = configured_token();
+        if (client_mode || token.empty() || auth_locked(peer, now_ms())) {
+          peer.dead = true;
+          break;
         }
-        if (!message.channel.empty()) peer.room = message.channel;
+        if (!foundation::constant_time_equal(
+                message.response,
+                auth_mac("client|", peer.server_challenge,
+                         message.challenge))) {
+          record_auth_failure(peer, "客户端认证响应无效", now_ms());
+          break;
+        }
+        peer.client_challenge = message.challenge;
+        domain::Message auth_ok = make_message(domain::MessageKind::kAuthOk);
+        auth_ok.response = auth_mac("server-final|", peer.client_challenge);
+        send_message(peer, auth_ok);
+        complete_server_handshake(peer);
+        break;
+      }
+      case domain::MessageKind::kAuthOk: {
+        const std::string token = configured_token();
+        if (!client_mode || token.empty() || auth_locked(peer, now_ms())) {
+          peer.dead = true;
+          break;
+        }
+        if (!foundation::constant_time_equal(
+                message.response,
+                auth_mac("server-final|", peer.client_challenge))) {
+          record_auth_failure(peer, "服务器最终认证响应无效，断开连接",
+                              now_ms());
+          break;
+        }
+        peer.handshaked = true;
+        display_name = peer.name.empty() ? display_name : peer.name;
         log_line(LogKind::kInbound, "服务器接受 name=" + peer.name +
                                         " channel=" + peer.room);
         break;
@@ -1219,11 +1358,35 @@ struct NetConsole::Impl {
       const std::string payload(reinterpret_cast<const char*>(buffer.data()),
                                 result.bytes);
       auto decoded = domain::decode_message(payload);
-      if (decoded && config.udp_require_token &&
-          decoded.value().token != configured_token()) {
-        log_line(LogKind::kError, platform::describe_endpoint(from) +
-                                      " UDP 令牌不匹配，忽略");
-        continue;
+      if (decoded && config.udp_require_token) {
+        const std::string token = configured_token();
+        const domain::Message& message = decoded.value();
+        const std::int64_t now = wall_ms();
+        const std::int64_t window = config.udp_replay_window_ms;
+        const bool stale =
+            message.stamp_ms == 0 ||
+            (message.stamp_ms > now ? message.stamp_ms - now
+                                    : now - message.stamp_ms) > window;
+        const bool bad_mac =
+            token.empty() ||
+            !foundation::constant_time_equal(
+                message.response, udp_proof(message.stamp_ms, message.text));
+        const bool replay =
+            std::any_of(udp_seen_proofs.begin(), udp_seen_proofs.end(),
+                        [&message](const auto& seen) {
+                          return seen.second == message.response;
+                        });
+        while (!udp_seen_proofs.empty() &&
+               udp_seen_proofs.front().first < now - window) {
+          udp_seen_proofs.pop_front();
+        }
+        if (stale || bad_mac || replay) {
+          log_line(LogKind::kError, platform::describe_endpoint(from) +
+                                        " UDP 令牌不匹配，忽略");
+          continue;
+        }
+        udp_seen_proofs.emplace_back(now, message.response);
+        if (udp_seen_proofs.size() > 1024U) udp_seen_proofs.pop_front();
       }
       if (decoded && decoded.value().kind != domain::MessageKind::kUnknown) {
         const domain::Message& message = decoded.value();
@@ -1723,11 +1886,12 @@ foundation::Result<void> NetConsole::send_datagram(std::string host,
     domain::Message message = impl.make_message(domain::MessageKind::kChat);
     message.text = text;
     if (impl.config.udp_require_token) {
-      message.token = impl.configured_token();
-      if (message.token.empty()) {
+      if (impl.configured_token().empty()) {
         impl.log_line(LogKind::kError, "UDP 需要令牌，请先设置令牌");
         return;
       }
+      message.stamp_ms = wall_ms();
+      message.response = impl.udp_proof(message.stamp_ms, message.text);
     }
     const std::string wire = domain::encode_message(message);
     if (wire.empty()) {
@@ -1774,11 +1938,12 @@ foundation::Result<void> NetConsole::send_text(std::string text) {
     }
     if (impl.udp_socket && impl.has_udp_peer) {
       if (impl.config.udp_require_token) {
-        message.token = impl.configured_token();
-        if (message.token.empty()) {
+        if (impl.configured_token().empty()) {
           impl.log_line(LogKind::kError, "UDP 需要令牌，请先设置令牌");
           return;
         }
+        message.stamp_ms = wall_ms();
+        message.response = impl.udp_proof(message.stamp_ms, message.text);
       }
       const std::string wire = domain::encode_message(message);
       auto sent =

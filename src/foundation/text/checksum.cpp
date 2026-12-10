@@ -140,4 +140,35 @@ Sha256Digest sha256(std::string_view data) {
 
 std::string sha256_hex(std::string_view data) { return sha256(data).hex(); }
 
+Sha256Digest hmac_sha256(std::string_view key, std::string_view data) {
+  // RFC 2104: H(K XOR opad, H(K XOR ipad, data)). Keys longer than one block
+  // are hashed first; shorter keys are zero-padded to the 64-byte block size.
+  std::string effective_key(key);
+  if (effective_key.size() > 64U) {
+    const Sha256Digest shortened = sha256(effective_key);
+    effective_key.assign(reinterpret_cast<const char*>(shortened.bytes.data()),
+                         shortened.bytes.size());
+  }
+  effective_key.resize(64U, '\0');
+
+  std::string inner_pad = effective_key;
+  std::string outer_pad = effective_key;
+  for (std::size_t index = 0; index < inner_pad.size(); ++index) {
+    inner_pad[index] = static_cast<char>(
+        static_cast<unsigned char>(inner_pad[index]) ^ 0x36U);
+    outer_pad[index] = static_cast<char>(
+        static_cast<unsigned char>(outer_pad[index]) ^ 0x5CU);
+  }
+
+  inner_pad.append(data);
+  const Sha256Digest inner = sha256(inner_pad);
+  outer_pad.append(reinterpret_cast<const char*>(inner.bytes.data()),
+                   inner.bytes.size());
+  return sha256(outer_pad);
+}
+
+std::string hmac_sha256_hex(std::string_view key, std::string_view data) {
+  return hmac_sha256(key, data).hex();
+}
+
 }  // namespace apparch::foundation

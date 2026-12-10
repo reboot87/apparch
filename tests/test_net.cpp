@@ -310,6 +310,25 @@ APPARCH_TEST_CASE("protocol carries binary file chunks and metadata") {
   APPARCH_CHECK(!domain::decode_message("v1 kind=file_ack off=1x\n").ok());
 }
 
+APPARCH_TEST_CASE("protocol carries challenge and response fields") {
+  domain::Message auth;
+  auth.kind = domain::MessageKind::kAuth;
+  auth.challenge = std::string(32, 'a');
+  auth.response = std::string(64, 'b');
+  auth.token = "plain-text-secret";
+
+  const std::string wire = domain::encode_message(auth);
+  APPARCH_CHECK(wire.find("challenge=aaaa") != std::string::npos);
+  APPARCH_CHECK(wire.find("response=bbbb") != std::string::npos);
+  APPARCH_CHECK(wire.find("token=plain-text-secret") != std::string::npos);
+
+  auto decoded = domain::decode_message(wire);
+  APPARCH_CHECK(decoded.ok());
+  APPARCH_CHECK_EQ(decoded.value().kind, domain::MessageKind::kAuth);
+  APPARCH_CHECK_EQ(decoded.value().challenge, auth.challenge);
+  APPARCH_CHECK_EQ(decoded.value().response, auth.response);
+}
+
 // --- platform/socket.hpp ----------------------------------------------------
 
 APPARCH_TEST_CASE("endpoint parsing describes hosts and ports") {
@@ -560,9 +579,59 @@ APPARCH_TEST_CASE("console rejects a peer with the wrong token") {
   APPARCH_CHECK(port != 0);
   APPARCH_CHECK(client.connect_tcp("127.0.0.1", port).ok());
   APPARCH_CHECK(wait_for(
-      [&server] { return log_contains(server.view(), "令牌不匹配"); }, 3000));
+      [&client] {
+        return log_contains(client.view(), "服务器认证响应无效");
+      },
+      3000));
   server.stop();
   client.stop();
+}
+
+APPARCH_TEST_CASE("token handshake keeps the secret off the wire") {
+  const std::string secret = "never-on-wire-123";
+  application::NetConsole server;
+  server.set_token(secret);
+  APPARCH_CHECK(server.listen_tcp(0).ok());
+  APPARCH_CHECK(wait_for(
+      [&server] { return bound_port(server.view().local_text) != 0; }, 2000));
+  const std::uint16_t port = bound_port(server.view().local_text);
+  APPARCH_CHECK(port != 0);
+
+  auto link = platform::tcp_connect({"127.0.0.1", port}, 2000);
+  APPARCH_CHECK(link.ok());
+  if (!link.ok()) {
+    server.stop();
+    return;
+  }
+
+  domain::Message hello;
+  hello.kind = domain::MessageKind::kHello;
+  hello.name = "probe";
+  hello.channel = "lobby";
+  const std::vector<std::uint8_t> frame = domain::encode_frame(
+      domain::encode_message(hello));
+  auto written = link.value()->send(frame.data(), frame.size());
+  APPARCH_CHECK(written.ok());
+
+  std::vector<std::uint8_t> buffer(4096);
+  const auto read = link.value()->receive(buffer.data(), buffer.size(), 2000);
+  APPARCH_CHECK_EQ(read.status, platform::IoStatus::kOk);
+  domain::FrameDecoder decoder;
+  decoder.feed(buffer.data(), read.bytes);
+  std::vector<std::uint8_t> payload;
+  APPARCH_CHECK_EQ(decoder.next(&payload), domain::DecodeStatus::kFrame);
+  const std::string wire(payload.begin(), payload.end());
+  APPARCH_CHECK(wire.find(secret) == std::string::npos);
+  auto welcome = domain::decode_message(wire);
+  APPARCH_CHECK(welcome.ok());
+  if (welcome.ok()) {
+    APPARCH_CHECK_EQ(welcome.value().kind, domain::MessageKind::kWelcome);
+    APPARCH_CHECK(welcome.value().token.empty());
+    APPARCH_CHECK_EQ(welcome.value().challenge.size(), std::size_t(32));
+    APPARCH_CHECK_EQ(welcome.value().response.size(), std::size_t(64));
+  }
+  link.value()->close();
+  server.stop();
 }
 
 APPARCH_TEST_CASE("console refuses UDP messages larger than one MTU") {
@@ -757,7 +826,9 @@ APPARCH_TEST_CASE("server relays chat only to the same channel") {
   alice.send_text("hi-lobby");
   APPARCH_CHECK(wait_for(
       [&bob] { return log_contains(bob.view(), "alice: hi-lobby"); }, 3000));
-  APPARCH_CHECK(log_contains(server.view(), "alice: hi-lobby"));
+  APPARCH_CHECK(wait_for(
+      [&server] { return log_contains(server.view(), "alice: hi-lobby"); },
+      3000));
   // The sender must not receive its own message back.
   APPARCH_CHECK(!log_contains(alice.view(), "alice: hi-lobby"));
 
