@@ -155,10 +155,10 @@ std::string numeric_host(const sockaddr_storage& storage, SockLen length) {
 
 std::uint16_t port_of(const sockaddr_storage& storage) {
   if (storage.ss_family == AF_INET) {
-    return ::ntohs(reinterpret_cast<const sockaddr_in*>(&storage)->sin_port);
+    return ntohs(reinterpret_cast<const sockaddr_in*>(&storage)->sin_port);
   }
   if (storage.ss_family == AF_INET6) {
-    return ::ntohs(reinterpret_cast<const sockaddr_in6*>(&storage)->sin6_port);
+    return ntohs(reinterpret_cast<const sockaddr_in6*>(&storage)->sin6_port);
   }
   return 0;
 }
