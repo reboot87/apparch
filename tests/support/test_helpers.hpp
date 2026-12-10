@@ -74,7 +74,7 @@ class LoopbackServer {
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = 0;
     if (::bind(listener_, reinterpret_cast<sockaddr*>(&address),
                static_cast<int>(sizeof(address))) != 0) {
@@ -90,7 +90,7 @@ class LoopbackServer {
                       &length) != 0) {
       return false;
     }
-    port_ = ::ntohs(address.sin_port);
+    port_ = ntohs(address.sin_port);
     response_ = std::move(response);
     thread_ = std::thread([this]() {
       const TestSocket client = ::accept(listener_, nullptr, nullptr);
@@ -145,7 +145,7 @@ class ScriptedHttpServer {
     if (listener_ == kBadSocket) return false;
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = 0;
     if (::bind(listener_, reinterpret_cast<sockaddr*>(&address),
                static_cast<int>(sizeof(address))) != 0) {
@@ -161,7 +161,7 @@ class ScriptedHttpServer {
                       &length) != 0) {
       return false;
     }
-    port_ = ::ntohs(address.sin_port);
+    port_ = ntohs(address.sin_port);
     responses_ = std::move(responses);
     keep_alive_ = keep_alive;
     thread_ = std::thread([this] { serve(); });

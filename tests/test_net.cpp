@@ -148,9 +148,9 @@ APPARCH_TEST_CASE("frame encoder refuses payloads above the limit") {
   out.clear();
   APPARCH_CHECK(!domain::append_frame(out, ""));
   APPARCH_CHECK(out.empty());
-  domain::FrameLimits small;
-  small.max_frame_size = 2;
-  APPARCH_CHECK(!domain::append_frame(out, "abc", small));
+  domain::FrameLimits tight_limits;
+  tight_limits.max_frame_size = 2;
+  APPARCH_CHECK(!domain::append_frame(out, "abc", tight_limits));
   APPARCH_CHECK(out.empty());
 }
 
