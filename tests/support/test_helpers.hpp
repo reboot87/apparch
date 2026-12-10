@@ -22,9 +22,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "foundation/core/result.hpp"
 #include "foundation/system/file.hpp"
@@ -121,6 +123,107 @@ class LoopbackServer {
   TestSocket listener_ = kBadSocket;
   int port_ = 0;
   std::string response_;
+  std::thread thread_;
+};
+
+// Scripted loopback server used for redirect, cookie and keep-alive tests.
+// Each response is written after one complete request head has been read.
+// With keep_alive it serves every response on the same connection.
+class ScriptedHttpServer {
+ public:
+  ScriptedHttpServer() = default;
+  ~ScriptedHttpServer() { stop(); }
+  ScriptedHttpServer(const ScriptedHttpServer&) = delete;
+  ScriptedHttpServer& operator=(const ScriptedHttpServer&) = delete;
+
+  bool start(std::vector<std::string> responses, bool keep_alive = false) {
+#if defined(_WIN32)
+    WSADATA data{};
+    if (::WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+#endif
+    listener_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener_ == kBadSocket) return false;
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (::bind(listener_, reinterpret_cast<sockaddr*>(&address),
+               static_cast<int>(sizeof(address))) != 0) {
+      return false;
+    }
+    if (::listen(listener_, 4) != 0) return false;
+#if defined(_WIN32)
+    int length = static_cast<int>(sizeof(address));
+#else
+    socklen_t length = sizeof(address);
+#endif
+    if (::getsockname(listener_, reinterpret_cast<sockaddr*>(&address),
+                      &length) != 0) {
+      return false;
+    }
+    port_ = ::ntohs(address.sin_port);
+    responses_ = std::move(responses);
+    keep_alive_ = keep_alive;
+    thread_ = std::thread([this] { serve(); });
+    return true;
+  }
+
+  int port() const noexcept { return port_; }
+
+  std::vector<std::string> requests() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return requests_;
+  }
+
+  void stop() {
+    if (listener_ != kBadSocket) {
+#if defined(_WIN32)
+      ::shutdown(listener_, SD_BOTH);
+#else
+      ::shutdown(listener_, SHUT_RDWR);
+#endif
+      close_socket(listener_);
+      listener_ = kBadSocket;
+    }
+    if (thread_.joinable()) thread_.join();
+  }
+
+ private:
+  void serve() {
+    std::size_t served = 0;
+    while (served < responses_.size()) {
+      const TestSocket client = ::accept(listener_, nullptr, nullptr);
+      if (client == kBadSocket) return;
+      do {
+        std::string request;
+        char buffer[2048];
+        while (request.find("\r\n\r\n") == std::string::npos) {
+          const int got = ::recv(client, buffer, sizeof(buffer), 0);
+          if (got <= 0) break;
+          request.append(buffer, static_cast<std::size_t>(got));
+        }
+        if (request.empty()) break;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          requests_.push_back(request);
+        }
+        const std::string& response = responses_[served++];
+        ::send(client, response.data(), static_cast<int>(response.size()), 0);
+        if (!keep_alive_ || served >= responses_.size()) break;
+        // A keep-alive response says how long the body is, so the next read
+        // starts on a fresh request head.
+      } while (keep_alive_);
+      close_socket(client);
+      if (!keep_alive_) continue;
+    }
+  }
+
+  TestSocket listener_ = kBadSocket;
+  int port_ = 0;
+  bool keep_alive_ = false;
+  std::vector<std::string> responses_;
+  mutable std::mutex mutex_;
+  std::vector<std::string> requests_;
   std::thread thread_;
 };
 

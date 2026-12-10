@@ -144,7 +144,15 @@ APPARCH_TEST_CASE("http client") {
   APPARCH_CHECK_EQ(default_port_text, std::string("80"));
 
   APPARCH_CHECK(!platform::parse_http_url("example.com").ok());
-  APPARCH_CHECK(!platform::parse_http_url("http://[::1]/").ok());
+  const auto v6 = platform::parse_http_url("http://[::1]:8080/a");
+  APPARCH_CHECK(v6.ok());
+  if (v6.ok()) {
+    APPARCH_CHECK_EQ(v6.value().host, std::string("::1"));
+    APPARCH_CHECK_EQ(v6.value().port, std::string("8080"));
+    APPARCH_CHECK_EQ(v6.value().target, std::string("/a"));
+  }
+  APPARCH_CHECK(!platform::parse_http_url("http://[::1").ok());
+  APPARCH_CHECK(!platform::parse_http_url("http://[::1]x/").ok());
 
   LoopbackServer server;
   const bool started = server.start(
@@ -168,4 +176,129 @@ APPARCH_TEST_CASE("http client") {
   const auto unsupported = platform::http_request(secure);
   APPARCH_CHECK(!unsupported.ok());
   APPARCH_CHECK(unsupported.error().is(foundation::ErrorCode::kUnsupported));
+}
+
+APPARCH_TEST_CASE("http session follows redirects and carries cookies") {
+  ScriptedHttpServer server;
+  const bool started = server.start({
+      "HTTP/1.1 302 Found\r\nLocation: /final\r\n"
+      "Set-Cookie: sid=abc123; Path=/; HttpOnly\r\n"
+      "Content-Length: 0\r\nConnection: close\r\n\r\n",
+      "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n"
+      "Connection: close\r\n\r\ncookie=ok",
+  });
+  APPARCH_CHECK(started);
+  if (!started) return;
+
+  platform::HttpSession session;
+  platform::HttpRequest request;
+  request.url =
+      "http://127.0.0.1:" + std::to_string(server.port()) + "/start";
+  auto response = session.request(request);
+  APPARCH_CHECK(response.ok());
+  if (response.ok()) {
+    APPARCH_CHECK_EQ(response.value().status, 200);
+    APPARCH_CHECK_EQ(response.value().body, std::string("cookie=ok"));
+    APPARCH_CHECK_EQ(response.value().final_url,
+                     "http://127.0.0.1:" + std::to_string(server.port()) +
+                         "/final");
+    APPARCH_CHECK_EQ(response.value().redirect_chain.size(), std::size_t(1));
+  }
+  APPARCH_CHECK_EQ(session.cookies().size(), std::size_t(1));
+  const auto captured = server.requests();
+  APPARCH_CHECK_EQ(captured.size(), std::size_t(2));
+  if (captured.size() == 2U) {
+    APPARCH_CHECK(captured[0].find("GET /start ") != std::string::npos);
+    APPARCH_CHECK(captured[1].find("GET /final ") != std::string::npos);
+    APPARCH_CHECK(captured[1].find("Cookie: sid=abc123") != std::string::npos);
+  }
+  server.stop();
+}
+
+APPARCH_TEST_CASE("http client decodes gzip and deflate responses") {
+  if (!foundation::compression_available()) return;  // optional backend
+  const std::string original(4096, 'x');
+  const foundation::CompressionFormat formats[] = {
+      foundation::CompressionFormat::kGzip,
+      foundation::CompressionFormat::kZlib,
+  };
+  const char* const encodings[] = {"gzip", "deflate"};
+  for (int index = 0; index < 2; ++index) {
+    auto compressed = foundation::compress(original, formats[index]);
+    APPARCH_CHECK(compressed.ok());
+    if (!compressed.ok()) continue;
+    const std::string body = std::move(compressed).take();
+
+    LoopbackServer server;
+    const bool started = server.start(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: " +
+        std::string(encodings[index]) + "\r\nContent-Length: " +
+        std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+    APPARCH_CHECK(started);
+    if (!started) continue;
+    platform::HttpRequest request;
+    request.url =
+        "http://127.0.0.1:" + std::to_string(server.port()) + "/compressed";
+    const auto response = platform::http_request(request);
+    APPARCH_CHECK(response.ok());
+    if (response.ok()) APPARCH_CHECK_EQ(response.value().body, original);
+    server.stop();
+  }
+}
+
+APPARCH_TEST_CASE("http session reuses a keep-alive connection") {
+  ScriptedHttpServer server;
+  const bool started = server.start(
+      {"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none",
+       "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo"},
+      true);
+  APPARCH_CHECK(started);
+  if (!started) return;
+
+  platform::HttpSession session;
+  platform::HttpRequest request;
+  request.url = "http://127.0.0.1:" + std::to_string(server.port()) + "/one";
+  const auto first = session.request(request);
+  APPARCH_CHECK(first.ok());
+  request.url = "http://127.0.0.1:" + std::to_string(server.port()) + "/two";
+  const auto second = session.request(request);
+  APPARCH_CHECK(second.ok());
+  if (first.ok()) APPARCH_CHECK_EQ(first.value().body, std::string("one"));
+  if (second.ok()) APPARCH_CHECK_EQ(second.value().body, std::string("two"));
+
+  const auto captured = server.requests();
+  APPARCH_CHECK_EQ(captured.size(), std::size_t(2));
+  if (captured.size() == 2U) {
+    APPARCH_CHECK(captured[0].find("GET /one ") != std::string::npos);
+    APPARCH_CHECK(captured[1].find("GET /two ") != std::string::npos);
+    APPARCH_CHECK(captured[1].find("Connection: keep-alive") !=
+                  std::string::npos);
+  }
+  server.stop();
+}
+
+APPARCH_TEST_CASE("http proxy sends the request in absolute form") {
+  ScriptedHttpServer proxy;
+  const bool started = proxy.start(
+      {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"});
+  APPARCH_CHECK(started);
+  if (!started) return;
+
+  platform::HttpRequest request;
+  request.url = "http://example.invalid/path?q=1";
+  request.proxy_url =
+      "http://127.0.0.1:" + std::to_string(proxy.port()) + "/";
+  const auto response = platform::http_request(request);
+  APPARCH_CHECK(response.ok());
+  if (response.ok()) APPARCH_CHECK_EQ(response.value().body, std::string("ok"));
+  const auto captured = proxy.requests();
+  APPARCH_CHECK_EQ(captured.size(), std::size_t(1));
+  if (!captured.empty()) {
+    APPARCH_CHECK(captured[0].find(
+                      "GET http://example.invalid/path?q=1 HTTP/1.1") !=
+                  std::string::npos);
+    APPARCH_CHECK(captured[0].find("Host: example.invalid") !=
+                  std::string::npos);
+  }
+  proxy.stop();
 }

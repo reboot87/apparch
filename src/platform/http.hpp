@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,13 +18,21 @@ struct HttpHeader {
 
 struct HttpRequest {
   std::string method = "GET";
-  // http://host[:port]/path?query — https is rejected, see http_request().
+  // http://host[:port]/path?query — https is rejected until a TLS backend is
+  // linked. IPv6 literals use brackets, e.g. http://[::1]:8080/.
   std::string url;
   std::vector<HttpHeader> headers;
   std::string body;
   std::size_t timeout_millis = 10000;
   // Response body cap; a larger body is an error rather than an allocation.
   std::size_t max_body_bytes = 16U * 1024U * 1024U;
+  // Optional HTTP forward proxy. Only http:// proxies are supported; the
+  // request target is sent in absolute form, as HTTP/1.1 requires.
+  std::string proxy_url;
+  // Redirect handling is on by default. A loop or an excessive chain is an
+  // error rather than an infinite request stream.
+  bool follow_redirects = true;
+  int max_redirects = 5;
 };
 
 struct HttpResponse {
@@ -30,9 +40,13 @@ struct HttpResponse {
   std::string reason;
   std::vector<HttpHeader> headers;
   std::string body;
+  // Set after following redirects. `body` always belongs to final_url.
+  std::string final_url;
+  std::vector<std::string> redirect_chain;
 };
 
-// Parts of an http:// URL.
+// Parts of an http:// URL. `host` is the bare address without brackets so it
+// can be passed straight to tcp_connect().
 struct HttpUrl {
   std::string scheme;  // lower-case, "http" or "https"
   std::string host;
@@ -40,16 +54,54 @@ struct HttpUrl {
   std::string target;  // path plus query, always starts with '/'
 };
 
-// Parses an absolute http(s) URL. IPv6 literals in brackets are not supported
-// yet and are reported as kUnsupported.
+// A session cookie parsed from Set-Cookie. Max-Age is kept as a monotonic
+// deadline in milliseconds; 0 means a session cookie.
+struct HttpCookie {
+  std::string name;
+  std::string value;
+  std::string domain;
+  std::string path = "/";
+  bool host_only = true;
+  bool secure = false;
+  bool http_only = false;
+  std::int64_t expires_at_ms = 0;
+};
+
+// Reusable HTTP/1.1 client. One session keeps a small keep-alive connection
+// pool and a cookie jar, so a redirect chain and successive requests behave
+// like a normal browser session. A session is not thread-safe: give each
+// worker its own instance.
+class HttpSession final {
+ public:
+  HttpSession();
+  ~HttpSession();
+
+  HttpSession(const HttpSession&) = delete;
+  HttpSession& operator=(const HttpSession&) = delete;
+
+  foundation::Result<HttpResponse> request(HttpRequest request);
+
+  // Preloads a cookie (useful when the caller already has one from a config).
+  void set_cookie(HttpCookie cookie);
+  const std::vector<HttpCookie>& cookies() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Parses an absolute http(s) URL, including bracketed IPv6 literals.
 foundation::Result<HttpUrl> parse_http_url(std::string_view url);
 
-// Plain HTTP/1.1 client: one request, one response, no connection reuse.
-// Redirects are not followed and cookies are not stored — callers that need
-// those get the status and headers and decide themselves.
+// Parses one Set-Cookie header against the domain that served it.
+foundation::Result<HttpCookie> parse_http_cookie(std::string_view header,
+                                                 std::string_view host);
+
+// Convenience one-shot request with a fresh session. No cookies or pooled
+// connections survive it; use HttpSession when that matters.
 //
-// https:// is kUnsupported: TLS needs a backend this layer does not ship, and
-// silently downgrading to plaintext would be worse than failing.
+// https:// is kUnsupported unless a TLS backend is linked, and silently
+// downgrading to plaintext is never attempted.
 foundation::Result<HttpResponse> http_request(const HttpRequest& request);
 
 }  // namespace apparch::platform

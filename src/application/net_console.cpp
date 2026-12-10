@@ -1450,6 +1450,9 @@ struct NetConsole::Impl {
   // ---- HTTP thread -------------------------------------------------------
 
   void run_http() {
+    // Cookies and keep-alive connections belong to this worker, not to one
+    // request; consecutive UI requests therefore behave like a session.
+    platform::HttpSession http_session;
     for (;;) {
       HttpJob job;
       {
@@ -1480,7 +1483,7 @@ struct NetConsole::Impl {
       request.url = job.url;
       request.body = job.body;
       request.timeout_millis = 10000;
-      auto response = platform::http_request(request);
+      auto response = http_session.request(request);
 
       std::string outcome;
       if (!response) {

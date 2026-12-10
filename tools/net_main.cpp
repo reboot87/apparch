@@ -110,7 +110,8 @@ void print_protocol() {
       "  文件传输：file_offer 携带 fid/fname/fsize/sha，接收端逐块回 file_ack；\n"
       "  file_chunk 的 body 是原始字节，完成后校验 SHA-256 再原子落盘。\n"
       "  令牌只出现在 hello / welcome；两端一致才接受连接，空令牌关闭校验。\n"
-      "  HTTP：明文 HTTP/1.1，https 需要 TLS 后端，当前明确拒绝而不是降级。\n"
+      "  HTTP：明文 HTTP/1.1，支持重定向、Set-Cookie、gzip/deflate、keep-alive、\n"
+      "  IPv6 字面量与可选 HTTP 代理；https 需要 TLS 后端，明确拒绝而不降级。\n"
       "  命名管道仅允许 SYSTEM、Administrators 与当前用户。\n");
 }
 

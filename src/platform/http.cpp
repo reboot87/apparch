@@ -6,34 +6,40 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <utility>
 
+#include "foundation/text/compress.hpp"
 #include "foundation/text/string.hpp"
 #include "platform/socket.hpp"
 
 namespace apparch::platform {
 
-// The public header spells these out; inside this file the short names keep
-// the error paths readable.
 using foundation::Error;
 using foundation::ErrorCode;
 using foundation::Result;
 
 namespace {
 
-Error unsupported_scheme(std::string_view scheme) {
-  return Error{foundation::ErrorCode::kUnsupported,
-               std::string(__func__) + ": scheme '" + std::string(scheme) +
-                   "' needs a TLS backend, which this build does not ship"};
+constexpr std::size_t kHeadSlack = 256U * 1024U;
+constexpr std::size_t kChunkRead = 16U * 1024U;
+constexpr std::size_t kMaxPooledConnections = 4;
+
+std::int64_t now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
-std::string lower(std::string_view text) {
-  return foundation::to_lower(text);
+std::string lower(std::string_view text) { return foundation::to_lower(text); }
+
+bool iequals(std::string_view left, std::string_view right) {
+  return lower(left) == lower(right);
 }
 
 bool starts_with_ci(std::string_view text, std::string_view prefix) {
-  if (text.size() < prefix.size()) return false;
-  return lower(text.substr(0U, prefix.size())) == lower(prefix);
+  return text.size() >= prefix.size() &&
+         iequals(text.substr(0U, prefix.size()), prefix);
 }
 
 std::string_view trim_view(std::string_view text) {
@@ -50,54 +56,180 @@ std::string_view trim_view(std::string_view text) {
   return text.substr(begin, end - begin);
 }
 
-// Case-insensitive header lookup: field names are case-insensitive per RFC.
+Error format_error(const char* function, std::string text) {
+  return Error{ErrorCode::kFormat,
+               std::string(function) + ": " + std::move(text)};
+}
+
+Error invalid_error(const char* function, std::string text) {
+  return Error{ErrorCode::kInvalidArgument,
+               std::string(function) + ": " + std::move(text)};
+}
+
+Error io_error(const char* function, std::string text) {
+  return Error{ErrorCode::kIo, std::string(function) + ": " + std::move(text)};
+}
+
+Error unsupported_scheme(std::string_view scheme) {
+  return Error{ErrorCode::kUnsupported,
+               std::string(__func__) + ": scheme '" + std::string(scheme) +
+                   "' needs a TLS backend, which this build does not ship"};
+}
+
 const HttpHeader* find_header(const std::vector<HttpHeader>& headers,
                               std::string_view name) {
   for (const HttpHeader& header : headers) {
-    if (lower(header.name) == lower(name)) return &header;
+    if (iequals(header.name, name)) return &header;
   }
   return nullptr;
 }
 
-// Decodes "chunked" transfer coding. Returns kFormat on a malformed stream.
-Result<std::string> decode_chunked(std::string_view input) {
-  std::string output;
+bool has_token(std::string_view value, std::string_view token) {
+  std::size_t start = 0;
+  while (start <= value.size()) {
+    const std::size_t comma = value.find(',', start);
+    const std::string_view part =
+        trim_view(value.substr(start, comma == std::string_view::npos
+                                           ? std::string_view::npos
+                                           : comma - start));
+    if (iequals(part, token)) return true;
+    if (comma == std::string_view::npos) break;
+    start = comma + 1U;
+  }
+  return false;
+}
+
+bool parse_port_text(std::string_view text, std::uint16_t* out) {
+  if (out == nullptr || text.empty()) return false;
+  unsigned long value = 0;
+  for (const char c : text) {
+    if (c < '0' || c > '9') return false;
+    value = value * 10UL + static_cast<unsigned long>(c - '0');
+    if (value > 65535UL) return false;
+  }
+  if (value == 0UL) return false;
+  *out = static_cast<std::uint16_t>(value);
+  return true;
+}
+
+std::string authority_text(const HttpUrl& url) {
+  std::string authority;
+  if (url.host.find(':') != std::string::npos) {
+    authority += '[';
+    authority += url.host;
+    authority += ']';
+  } else {
+    authority += url.host;
+  }
+  const bool default_port =
+      (url.scheme == "https" && url.port == "443") ||
+      (url.scheme == "http" && url.port == "80");
+  if (!default_port && !url.port.empty()) {
+    authority += ':';
+    authority += url.port;
+  }
+  return authority;
+}
+
+std::string normalize_path(std::string path) {
+  const std::size_t query = path.find('?');
+  const std::string suffix =
+      query == std::string::npos ? std::string{} : path.substr(query);
+  if (query != std::string::npos) path.erase(query);
+
+  std::vector<std::string> parts;
+  std::size_t start = 0;
+  while (start < path.size()) {
+    const std::size_t slash = path.find('/', start);
+    const std::string part =
+        path.substr(start, slash == std::string::npos ? std::string::npos
+                                                      : slash - start);
+    if (part == "..") {
+      if (!parts.empty()) parts.pop_back();
+    } else if (!part.empty() && part != ".") {
+      parts.push_back(part);
+    }
+    if (slash == std::string::npos) break;
+    start = slash + 1U;
+  }
+  std::string out = "/";
+  for (std::size_t index = 0; index < parts.size(); ++index) {
+    if (index != 0U) out += '/';
+    out += parts[index];
+  }
+  return out + suffix;
+}
+
+std::string resolve_url(const HttpUrl& base, std::string_view location) {
+  if (location.find("://") != std::string_view::npos) {
+    return std::string(location);
+  }
+  const std::string prefix = base.scheme + "://" + authority_text(base);
+  if (location.size() >= 2U && location[0] == '/' && location[1] == '/') {
+    return base.scheme + ":" + std::string(location);
+  }
+  if (!location.empty() && location.front() == '/') {
+    return prefix + normalize_path(std::string(location));
+  }
+  std::string base_path = base.target;
+  const std::size_t query = base_path.find('?');
+  if (query != std::string::npos) base_path.erase(query);
+  const std::size_t slash = base_path.rfind('/');
+  const std::string directory =
+      slash == std::string::npos ? "/" : base_path.substr(0U, slash + 1U);
+  return prefix + normalize_path(directory + std::string(location));
+}
+
+struct ChunkResult {
+  bool need_more = false;
+  std::size_t consumed = 0;
+  std::string body;
+};
+
+// Decodes chunked transfer coding. `need_more` means the stream is valid so
+// far but the terminal chunk has not arrived yet.
+Result<ChunkResult> decode_chunked(std::string_view input) {
+  ChunkResult result;
   std::size_t offset = 0;
   for (;;) {
     const std::size_t line_end = input.find("\r\n", offset);
     if (line_end == std::string_view::npos) {
-      return Result<std::string>(Error{foundation::ErrorCode::kFormat,
-                                       "decode_chunked: missing chunk size"});
+      result.need_more = true;
+      return result;
     }
-    const std::string_view size_text =
+    std::string_view size_text =
         trim_view(input.substr(offset, line_end - offset));
-    // A chunk size may carry extensions after ';'; the number comes first.
     const std::size_t semicolon = size_text.find(';');
-    const std::string digits(
-        size_text.substr(0U, semicolon == std::string_view::npos
-                                 ? size_text.size()
-                                 : semicolon));
-    if (digits.empty()) {
-      return Result<std::string>(Error{foundation::ErrorCode::kFormat,
-                                       "decode_chunked: empty chunk size"});
+    if (semicolon != std::string_view::npos) size_text = size_text.substr(0U, semicolon);
+    if (size_text.empty()) {
+      return format_error(__func__, "empty chunk size");
     }
     char* end = nullptr;
+    const std::string digits(size_text);
     const unsigned long long size = std::strtoull(digits.c_str(), &end, 16);
     if (end == digits.c_str() || *end != '\0') {
-      return Result<std::string>(Error{foundation::ErrorCode::kFormat,
-                                       "decode_chunked: bad chunk size '" +
-                                           digits + "'"});
+      return format_error(__func__, "bad chunk size '" + digits + "'");
+    }
+    if (size == 0ULL) {
+      const std::size_t trailers = input.find("\r\n\r\n", line_end);
+      if (trailers == std::string_view::npos) {
+        result.need_more = true;
+        return result;
+      }
+      result.consumed = trailers + 4U;
+      return result;
     }
     offset = line_end + 2U;
-    if (size == 0U) {
-      return output;  // terminal chunk; trailers are ignored
+    if (size > input.size() - offset || offset + 2U > input.size()) {
+      result.need_more = true;
+      return result;
     }
-    if (offset + size + 2U > input.size()) {
-      return Result<std::string>(Error{foundation::ErrorCode::kFormat,
-                                       "decode_chunked: truncated chunk"});
+    result.body.append(input.substr(offset, static_cast<std::size_t>(size)));
+    offset += static_cast<std::size_t>(size);
+    if (input.substr(offset, 2U) != "\r\n") {
+      return format_error(__func__, "chunk is not followed by CRLF");
     }
-    output.append(input.substr(offset, static_cast<std::size_t>(size)));
-    offset += static_cast<std::size_t>(size) + 2U;  // skip trailing CRLF
+    offset += 2U;
   }
 }
 
@@ -106,16 +238,15 @@ struct ParsedHead {
   std::string reason;
   std::vector<HttpHeader> headers;
   std::size_t body_offset = 0;
+  bool http10 = false;
 };
 
 Result<ParsedHead> parse_head(std::string_view raw) {
   const std::size_t head_end = raw.find("\r\n\r\n");
   if (head_end == std::string_view::npos) {
-    return Result<ParsedHead>(Error{foundation::ErrorCode::kFormat,
-                                    "parse_head: incomplete response head"});
+    return format_error(__func__, "incomplete response head");
   }
   const std::string_view head = raw.substr(0U, head_end);
-
   ParsedHead parsed;
   parsed.body_offset = head_end + 4U;
 
@@ -129,15 +260,13 @@ Result<ParsedHead> parse_head(std::string_view raw) {
             : head.substr(line_start, line_end - line_start);
     if (first) {
       first = false;
-      // "HTTP/1.1 200 OK"
       const std::size_t first_space = line.find(' ');
       if (!starts_with_ci(line, "HTTP/")) {
-        return Result<ParsedHead>(Error{foundation::ErrorCode::kFormat,
-                                        "parse_head: not an HTTP response"});
+        return format_error(__func__, "not an HTTP response");
       }
+      parsed.http10 = starts_with_ci(line, "HTTP/1.0");
       if (first_space == std::string_view::npos) {
-        return Result<ParsedHead>(Error{foundation::ErrorCode::kFormat,
-                                        "parse_head: missing status code"});
+        return format_error(__func__, "missing status code");
       }
       const std::size_t code_start = first_space + 1U;
       const std::size_t code_end = line.find(' ', code_start);
@@ -148,9 +277,7 @@ Result<ParsedHead> parse_head(std::string_view raw) {
       char* end = nullptr;
       const long status = std::strtol(code.c_str(), &end, 10);
       if (end == code.c_str() || *end != '\0' || status < 100 || status > 599) {
-        return Result<ParsedHead>(Error{foundation::ErrorCode::kFormat,
-                                        "parse_head: bad status code '" + code +
-                                            "'"});
+        return format_error(__func__, "bad status code '" + code + "'");
       }
       parsed.status = static_cast<int>(status);
       if (code_end != std::string_view::npos) {
@@ -162,9 +289,7 @@ Result<ParsedHead> parse_head(std::string_view raw) {
         HttpHeader header;
         header.name = std::string(trim_view(line.substr(0U, colon)));
         header.value = std::string(trim_view(line.substr(colon + 1U)));
-        if (!header.name.empty()) {
-          parsed.headers.push_back(std::move(header));
-        }
+        if (!header.name.empty()) parsed.headers.push_back(std::move(header));
       }
     }
     if (line_end == std::string_view::npos) break;
@@ -173,184 +298,544 @@ Result<ParsedHead> parse_head(std::string_view raw) {
   return parsed;
 }
 
+enum class BodyKind { kNone, kLength, kChunked, kUntilClose };
+
+struct BodyPlan {
+  BodyKind kind = BodyKind::kNone;
+  std::size_t length = 0;
+};
+
+BodyPlan plan_body(const ParsedHead& head, const std::string& method) {
+  BodyPlan plan;
+  if (method == "HEAD" || (head.status >= 100 && head.status < 200) ||
+      head.status == 204 || head.status == 304) {
+    return plan;
+  }
+  const HttpHeader* transfer = find_header(head.headers, "Transfer-Encoding");
+  if (transfer != nullptr && has_token(lower(transfer->value), "chunked")) {
+    plan.kind = BodyKind::kChunked;
+    return plan;
+  }
+  const HttpHeader* length = find_header(head.headers, "Content-Length");
+  if (length != nullptr) {
+    char* end = nullptr;
+    const unsigned long long value =
+        std::strtoull(length->value.c_str(), &end, 10);
+    if (end != length->value.c_str() && *end == '\0') {
+      plan.kind = BodyKind::kLength;
+      plan.length = static_cast<std::size_t>(value);
+      return plan;
+    }
+  }
+  plan.kind = BodyKind::kUntilClose;
+  return plan;
+}
+
+struct ReadResult {
+  HttpResponse response;
+  std::size_t consumed = 0;
+  bool reusable = false;
+  std::string leftover;
+};
+
+Result<ReadResult> read_response(ByteChannel& channel, std::string initial,
+                                 std::int64_t deadline_ms,
+                                 std::size_t max_body_bytes,
+                                 const std::string& method) {
+  std::string raw = std::move(initial);
+  ParsedHead head;
+  bool have_head = false;
+  BodyPlan plan;
+  std::string body;
+  bool complete = false;
+
+  for (;;) {
+    if (!have_head) {
+      auto parsed = parse_head(raw);
+      if (parsed) {
+        head = parsed.value();
+        have_head = true;
+        plan = plan_body(head, method);
+      } else if (!parsed.error().is(ErrorCode::kFormat)) {
+        return parsed.error();
+      }
+    }
+    if (!complete && have_head) {
+      if (plan.kind == BodyKind::kNone) {
+        complete = true;
+      } else if (plan.kind == BodyKind::kLength) {
+        const std::size_t needed = head.body_offset + plan.length;
+        if (raw.size() >= needed) {
+          body = raw.substr(head.body_offset, plan.length);
+          ReadResult done;
+          done.response.status = head.status;
+          done.response.reason = head.reason;
+          done.response.headers = head.headers;
+          done.response.body = body;
+          done.consumed = needed;
+          const HttpHeader* connection =
+              find_header(head.headers, "Connection");
+          const bool close = head.http10 ||
+                             (connection != nullptr &&
+                              has_token(lower(connection->value), "close"));
+          done.reusable = !close && !channel.closed();
+          done.leftover = raw.substr(needed);
+          return done;
+        }
+      } else if (plan.kind == BodyKind::kChunked) {
+        auto decoded = decode_chunked(
+            std::string_view(raw).substr(head.body_offset));
+        if (!decoded) return decoded.error();
+        if (!decoded.value().need_more) {
+          body = decoded.value().body;
+          ReadResult done;
+          done.response.status = head.status;
+          done.response.reason = head.reason;
+          done.response.headers = head.headers;
+          done.response.body = body;
+          done.consumed = head.body_offset + decoded.value().consumed;
+          const HttpHeader* connection =
+              find_header(head.headers, "Connection");
+          const bool close = head.http10 ||
+                             (connection != nullptr &&
+                              has_token(lower(connection->value), "close"));
+          done.reusable = !close && !channel.closed();
+          done.leftover = raw.substr(done.consumed);
+          return done;
+        }
+      }
+    }
+    if (complete) {
+      ReadResult done;
+      done.response.status = head.status;
+      done.response.reason = head.reason;
+      done.response.headers = head.headers;
+      done.consumed = raw.size();
+      return done;
+    }
+
+    const std::int64_t remaining = deadline_ms - now_ms();
+    if (remaining <= 0) return io_error(__func__, "receive timed out");
+    std::array<char, kChunkRead> buffer{};
+    const IoResult result =
+        channel.receive(buffer.data(), buffer.size(), static_cast<int>(
+                                                         std::min<std::int64_t>(remaining, 60000)));
+    if (result.status == IoStatus::kTimeout) {
+      return io_error(__func__, "receive timed out");
+    }
+    if (result.status == IoStatus::kClosed || result.bytes == 0) {
+      if (!have_head) return format_error(__func__, "connection closed before head");
+      if (plan.kind == BodyKind::kUntilClose) {
+        ReadResult done;
+        done.response.status = head.status;
+        done.response.reason = head.reason;
+        done.response.headers = head.headers;
+        done.response.body = raw.substr(head.body_offset);
+        done.consumed = raw.size();
+        return done;
+      }
+      return format_error(__func__, "connection closed before body completed");
+    }
+    raw.append(buffer.data(), result.bytes);
+    if (raw.size() > max_body_bytes + kHeadSlack) {
+      return format_error(__func__, "response exceeds " +
+                                       std::to_string(max_body_bytes) +
+                                       " bytes");
+    }
+  }
+}
+
+Result<std::string> decompress_body(const HttpResponse& response,
+                                    std::size_t max_body_bytes) {
+  const HttpHeader* encoding =
+      find_header(response.headers, "Content-Encoding");
+  if (encoding == nullptr) return response.body;
+  const std::string value = lower(encoding->value);
+  if (value.empty() || value == "identity") return response.body;
+  if (value.find("gzip") != std::string::npos) {
+    return foundation::decompress(response.body,
+                                  foundation::CompressionFormat::kGzip,
+                                  max_body_bytes);
+  }
+  if (value.find("deflate") != std::string::npos) {
+    // HTTP/1.1 means zlib-wrapped deflate, but a few servers still send raw.
+    auto decoded = foundation::decompress(
+        response.body, foundation::CompressionFormat::kZlib, max_body_bytes);
+    if (decoded) return std::move(decoded).take();
+    return foundation::decompress(response.body,
+                                  foundation::CompressionFormat::kDeflate,
+                                  max_body_bytes);
+  }
+  return format_error(__func__, "unsupported Content-Encoding '" +
+                                   encoding->value + "'");
+}
+
+bool domain_matches(std::string_view host, std::string_view domain) {
+  if (iequals(host, domain)) return true;
+  return host.size() > domain.size() && host.substr(host.size() - domain.size()) == domain &&
+         host[host.size() - domain.size() - 1U] == '.';
+}
+
 }  // namespace
 
 Result<HttpUrl> parse_http_url(std::string_view url) {
   const std::size_t scheme_end = url.find("://");
   if (scheme_end == std::string_view::npos) {
-    return Result<HttpUrl>(Error{foundation::ErrorCode::kInvalidArgument,
-                                 std::string(__func__) + ": '" +
-                                     std::string(url) +
-                                     "' has no scheme"});
+    return invalid_error(__func__, "'" + std::string(url) + "' has no scheme");
   }
-
   HttpUrl parsed;
   parsed.scheme = lower(url.substr(0U, scheme_end));
-  const std::string_view rest = url.substr(scheme_end + 3U);
-  if (rest.empty()) {
-    return Result<HttpUrl>(Error{foundation::ErrorCode::kInvalidArgument,
-                                 std::string(__func__) + ": '" +
-                                     std::string(url) + "' has no host"});
+  if (parsed.scheme != "http" && parsed.scheme != "https") {
+    return invalid_error(__func__, "unsupported scheme '" + parsed.scheme + "'");
   }
+  const std::string_view rest = url.substr(scheme_end + 3U);
+  if (rest.empty()) return invalid_error(__func__, "no host");
 
   const std::size_t path_start = rest.find('/');
   const std::string_view authority =
       path_start == std::string_view::npos ? rest : rest.substr(0U, path_start);
   parsed.target =
       path_start == std::string_view::npos ? "/" : std::string(rest.substr(path_start));
+  if (!parsed.target.empty() && parsed.target.front() != '/') {
+    parsed.target.insert(parsed.target.begin(), '/');
+  }
 
   if (!authority.empty() && authority.front() == '[') {
-    return Result<HttpUrl>(Error{foundation::ErrorCode::kUnsupported,
-                                 std::string(__func__) +
-                                     ": IPv6 literals are not supported yet"});
-  }
-
-  const std::size_t colon = authority.rfind(':');
-  if (colon == std::string_view::npos) {
-    parsed.host = std::string(authority);
-    parsed.port = parsed.scheme == "https" ? "443" : "80";
+    const std::size_t close = authority.find(']');
+    if (close == std::string_view::npos || close <= 1U) {
+      return invalid_error(__func__, "malformed IPv6 literal");
+    }
+    parsed.host = std::string(authority.substr(1U, close - 1U));
+    if (close + 1U < authority.size()) {
+      if (authority[close + 1U] != ':') {
+        return invalid_error(__func__, "malformed IPv6 authority");
+      }
+      parsed.port = std::string(authority.substr(close + 2U));
+    }
   } else {
-    parsed.host = std::string(authority.substr(0U, colon));
-    parsed.port = std::string(authority.substr(colon + 1U));
+    const std::size_t colon = authority.rfind(':');
+    if (authority.find(':') != std::string_view::npos && colon == std::string_view::npos) {
+      return invalid_error(__func__, "malformed authority");
+    }
+    if (colon == std::string_view::npos) {
+      parsed.host = std::string(authority);
+    } else {
+      parsed.host = std::string(authority.substr(0U, colon));
+      parsed.port = std::string(authority.substr(colon + 1U));
+    }
   }
-
-  if (parsed.host.empty()) {
-    return Result<HttpUrl>(Error{foundation::ErrorCode::kInvalidArgument,
-                                 std::string(__func__) + ": '" +
-                                     std::string(url) + "' has no host"});
-  }
+  if (parsed.host.empty()) return invalid_error(__func__, "no host");
   if (parsed.port.empty()) {
     parsed.port = parsed.scheme == "https" ? "443" : "80";
+  }
+  std::uint16_t checked = 0;
+  if (!parse_port_text(parsed.port, &checked)) {
+    return invalid_error(__func__, "invalid port '" + parsed.port + "'");
   }
   return parsed;
 }
 
-Result<HttpResponse> http_request(const HttpRequest& request) {
-  const Result<HttpUrl> parsed = parse_http_url(request.url);
-  if (!parsed) {
-    return Result<HttpResponse>(parsed.error());
+Result<HttpCookie> parse_http_cookie(std::string_view header,
+                                     std::string_view host) {
+  const std::size_t first_semicolon = header.find(';');
+  const std::string_view pair =
+      trim_view(header.substr(0U, first_semicolon));
+  const std::size_t equals = pair.find('=');
+  if (equals == std::string_view::npos || equals == 0U) {
+    return invalid_error(__func__, "cookie has no name=value pair");
   }
-  if (parsed.value().scheme == "https") {
-    return Result<HttpResponse>(unsupported_scheme("https"));
+  HttpCookie cookie;
+  cookie.name = std::string(trim_view(pair.substr(0U, equals)));
+  cookie.value = std::string(trim_view(pair.substr(equals + 1U)));
+  if (cookie.name.empty()) return invalid_error(__func__, "empty cookie name");
+  cookie.domain = std::string(host);
+  cookie.host_only = true;
+
+  std::size_t cursor = first_semicolon;
+  while (cursor != std::string_view::npos && cursor < header.size()) {
+    ++cursor;
+    const std::size_t semicolon = header.find(';', cursor);
+    const std::string_view attribute = trim_view(
+        header.substr(cursor, semicolon == std::string_view::npos
+                                  ? std::string_view::npos
+                                  : semicolon - cursor));
+    const std::size_t split = attribute.find('=');
+    const std::string_view key =
+        trim_view(split == std::string_view::npos ? attribute
+                                                  : attribute.substr(0U, split));
+    const std::string_view value =
+        split == std::string_view::npos ? std::string_view{}
+                                        : trim_view(attribute.substr(split + 1U));
+    if (iequals(key, "Domain") && !value.empty()) {
+      std::string domain = lower(value);
+      while (!domain.empty() && domain.front() == '.') domain.erase(domain.begin());
+      if (domain.empty() || !domain_matches(host, domain)) {
+        return invalid_error(__func__, "cookie domain does not match host");
+      }
+      cookie.domain = domain;
+      cookie.host_only = false;
+    } else if (iequals(key, "Path") && !value.empty()) {
+      cookie.path = std::string(value);
+      if (cookie.path.front() != '/') cookie.path.insert(cookie.path.begin(), '/');
+    } else if (iequals(key, "Secure")) {
+      cookie.secure = true;
+    } else if (iequals(key, "HttpOnly")) {
+      cookie.http_only = true;
+    } else if (iequals(key, "Max-Age") && !value.empty()) {
+      char* end = nullptr;
+      const long long seconds = std::strtoll(std::string(value).c_str(), &end, 10);
+      if (end != std::string(value).c_str() && *end == '\0') {
+        cookie.expires_at_ms =
+            seconds <= 0 ? 1 : now_ms() + seconds * 1000LL;
+      }
+    }
+    cursor = semicolon;
   }
-  if (parsed.value().scheme != "http") {
-    return Result<HttpResponse>(Error{
-        foundation::ErrorCode::kInvalidArgument,
-        std::string(__func__) + ": unsupported scheme '" +
-            parsed.value().scheme + "'"});
+  return cookie;
+}
+
+// ---------------------------------------------------------------------------
+// HttpSession
+// ---------------------------------------------------------------------------
+
+struct HttpSession::Impl {
+  struct Pooled {
+    std::unique_ptr<ByteChannel> channel;
+    std::string pending;
+  };
+
+  std::map<std::string, Pooled> connections;
+  std::vector<HttpCookie> cookies;
+
+  static std::string pool_key(const Endpoint& endpoint) {
+    return endpoint.host + ":" + std::to_string(endpoint.port);
   }
 
-  Endpoint endpoint;
-  endpoint.host = parsed.value().host;
-  endpoint.port = static_cast<std::uint16_t>(std::stoul(parsed.value().port));
-  auto connection = tcp_connect(endpoint,
-                                static_cast<int>(std::min<std::size_t>(
-                                    request.timeout_millis, 60000U)));
-  if (!connection) return connection.error();
-  platform::ByteChannel& channel = *connection.value();
+  std::unique_ptr<ByteChannel> acquire(const Endpoint& endpoint,
+                                       std::string* prefix,
+                                       int timeout_ms) {
+    const std::string key = pool_key(endpoint);
+    auto found = connections.find(key);
+    if (found != connections.end()) {
+      if (!found->second.channel->closed()) {
+        *prefix = std::move(found->second.pending);
+        auto channel = std::move(found->second.channel);
+        connections.erase(found);
+        return channel;
+      }
+      connections.erase(found);
+    }
+    auto connected = tcp_connect(endpoint, timeout_ms);
+    if (!connected) return nullptr;
+    prefix->clear();
+    return std::move(connected).take();
+  }
 
-  // Build the request head. Connection: close keeps the read loop simple and
-  // is allowed by HTTP/1.1.
-  std::string head;
-  head += request.method.empty() ? "GET" : request.method;
-  head += ' ';
-  head += parsed.value().target;
-  head += " HTTP/1.1\r\nHost: ";
-  head += parsed.value().host;
-  const bool default_port =
-      (parsed.value().scheme == "http" && parsed.value().port == "80");
-  if (!default_port) {
-    head += ':';
-    head += parsed.value().port;
+  void release(const Endpoint& endpoint, std::unique_ptr<ByteChannel> channel,
+               const std::string& leftover) {
+    if (!channel || channel->closed()) return;
+    while (connections.size() >= kMaxPooledConnections) {
+      connections.erase(connections.begin());
+    }
+    Pooled pooled;
+    pooled.channel = std::move(channel);
+    pooled.pending = leftover;
+    connections[pool_key(endpoint)] = std::move(pooled);
   }
-  head += "\r\nConnection: close\r\n";
-  bool has_content_length = false;
-  for (const HttpHeader& header : request.headers) {
-    if (lower(header.name) == "connection") continue;  // we own this one
-    if (lower(header.name) == "content-length") has_content_length = true;
-    head += header.name;
-    head += ": ";
-    head += header.value;
-    head += "\r\n";
+
+  void store_cookie(HttpCookie cookie) {
+    const std::int64_t now = now_ms();
+    if (cookie.expires_at_ms != 0 && cookie.expires_at_ms <= now) return;
+    for (auto it = cookies.begin(); it != cookies.end();) {
+      if (it->name == cookie.name && it->domain == cookie.domain &&
+          it->path == cookie.path) {
+        it = cookies.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    cookies.push_back(std::move(cookie));
   }
-  if (!request.body.empty() && !has_content_length) {
+
+  std::string cookie_header(const HttpUrl& url) const {
+    const std::int64_t now = now_ms();
+    std::string header;
+    for (const HttpCookie& cookie : cookies) {
+      if (cookie.expires_at_ms != 0 && cookie.expires_at_ms <= now) continue;
+      if (cookie.secure) continue;  // this session only speaks plaintext HTTP
+      if (!domain_matches(url.host, cookie.domain)) continue;
+      if (cookie.host_only && !iequals(url.host, cookie.domain)) continue;
+      if (cookie.path != "/" &&
+          url.target.rfind(cookie.path, 0U) != 0U) {
+        continue;
+      }
+      if (!header.empty()) header += "; ";
+      header += cookie.name;
+      header += '=';
+      header += cookie.value;
+    }
+    return header;
+  }
+};
+
+HttpSession::HttpSession() : impl_(std::make_unique<Impl>()) {}
+HttpSession::~HttpSession() = default;
+
+void HttpSession::set_cookie(HttpCookie cookie) {
+  impl_->store_cookie(std::move(cookie));
+}
+
+const std::vector<HttpCookie>& HttpSession::cookies() const {
+  return impl_->cookies;
+}
+
+Result<HttpResponse> HttpSession::request(HttpRequest request) {
+  const std::string method =
+      request.method.empty() ? std::string("GET") : request.method;
+  const int max_redirects = std::max(0, request.max_redirects);
+  std::string url = request.url;
+  std::vector<std::string> chain;
+  std::string body = request.body;
+
+  for (int hop = 0; hop <= max_redirects; ++hop) {
+    auto parsed = parse_http_url(url);
+    if (!parsed) return parsed.error();
+    const HttpUrl& target = parsed.value();
+    if (target.scheme == "https") return unsupported_scheme("https");
+
+    Endpoint endpoint;
+    endpoint.host = target.host;
+    if (!parse_port_text(target.port, &endpoint.port)) {
+      return invalid_error(__func__, "invalid port '" + target.port + "'");
+    }
+    std::string request_target = target.target;
+    if (!request.proxy_url.empty()) {
+      auto proxy = parse_http_url(request.proxy_url);
+      if (!proxy) return proxy.error();
+      if (proxy.value().scheme != "http") {
+        return invalid_error(__func__, "only http:// proxies are supported");
+      }
+      endpoint.host = proxy.value().host;
+      if (!parse_port_text(proxy.value().port, &endpoint.port)) {
+        return invalid_error(__func__, "invalid proxy port");
+      }
+      request_target = "http://" + authority_text(target) + target.target;
+    }
+
+    const int timeout = static_cast<int>(std::min<std::size_t>(
+        request.timeout_millis, 60000U));
+    std::string prefix;
+    auto channel = impl_->acquire(endpoint, &prefix, timeout);
+    if (!channel) {
+      return io_error(__func__, "connect to " + endpoint.host + ":" +
+                                    std::to_string(endpoint.port) +
+                                    " failed");
+    }
+
+    std::string head;
+    head += method;
+    head += ' ';
+    head += request_target;
+    head += " HTTP/1.1\r\nHost: ";
+    head += authority_text(target);
+    head += "\r\nConnection: keep-alive\r\n";
+    bool has_cookie = false;
+    bool has_accept_encoding = false;
+    for (const HttpHeader& header : request.headers) {
+      const std::string name = lower(header.name);
+      if (name == "host" || name == "connection" || name == "content-length" ||
+          name == "cookie" || name == "accept-encoding" ||
+          name == "transfer-encoding" || name == "proxy-connection") {
+        if (name == "cookie") has_cookie = true;
+        if (name == "accept-encoding") has_accept_encoding = true;
+        continue;
+      }
+      head += header.name;
+      head += ": ";
+      head += header.value;
+      head += "\r\n";
+    }
+    if (!has_cookie) {
+      const std::string cookies = impl_->cookie_header(target);
+      if (!cookies.empty()) {
+        head += "Cookie: ";
+        head += cookies;
+        head += "\r\n";
+      }
+    }
+    if (!has_accept_encoding) head += "Accept-Encoding: gzip, deflate\r\n";
     head += "Content-Length: ";
-    head += std::to_string(request.body.size());
-    head += "\r\n";
-  }
-  head += "\r\n";
-  head += request.body;
+    head += std::to_string(body.size());
+    head += "\r\n\r\n";
+    head += body;
 
-  const auto written = channel.send(head.data(), head.size());
-  if (!written) {
-    return Result<HttpResponse>(Error{
-        foundation::ErrorCode::kIo,
-        std::string(__func__) + ": send failed: " + written.error().message});
-  }
-
-  std::string raw;
-  std::array<char, 16U * 1024U> buffer{};
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(request.timeout_millis);
-  for (;;) {
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               deadline - std::chrono::steady_clock::now())
-                               .count();
-    if (remaining <= 0) {
-      return Result<HttpResponse>(Error{
-          foundation::ErrorCode::kIo,
-          std::string(__func__) + ": receive timed out"});
+    auto written = channel->send(head.data(), head.size());
+    if (!written) {
+      return io_error(__func__, "send failed: " + written.error().message);
     }
-    const IoResult result =
-        channel.receive(buffer.data(), buffer.size(), static_cast<int>(remaining));
-    if (result.status == IoStatus::kTimeout) {
-      return Result<HttpResponse>(Error{
-          foundation::ErrorCode::kIo,
-          std::string(__func__) + ": receive timed out"});
+    const std::int64_t deadline = now_ms() + timeout;
+    auto read = read_response(*channel, std::move(prefix), deadline,
+                              request.max_body_bytes, method);
+    if (!read) return read.error();
+    ReadResult& result = read.value();
+
+    bool reused = false;
+    if (result.reusable) {
+      impl_->release(endpoint, std::move(channel), result.leftover);
+      reused = true;
     }
-    if (result.status == IoStatus::kClosed || result.bytes == 0) break;
-    raw.append(buffer.data(), result.bytes);
-    if (raw.size() > request.max_body_bytes + (256U * 1024U)) {
-      return Result<HttpResponse>(Error{
-          foundation::ErrorCode::kFormat,
-          std::string(__func__) + ": response exceeds " +
-              std::to_string(request.max_body_bytes) + " bytes"});
+
+    for (const HttpHeader& header : result.response.headers) {
+      if (!iequals(header.name, "Set-Cookie")) continue;
+      auto cookie = parse_http_cookie(header.value, target.host);
+      if (cookie) impl_->store_cookie(std::move(cookie).take());
     }
-  }
-  channel.close();
 
-  const Result<ParsedHead> head_parsed = parse_head(raw);
-  if (!head_parsed) {
-    return Result<HttpResponse>(head_parsed.error());
-  }
-
-  HttpResponse response;
-  response.status = head_parsed.value().status;
-  response.reason = head_parsed.value().reason;
-  response.headers = head_parsed.value().headers;
-
-  const std::string_view body = std::string_view(raw).substr(
-      head_parsed.value().body_offset);
-  const HttpHeader* transfer_encoding =
-      find_header(response.headers, "Transfer-Encoding");
-  if (transfer_encoding != nullptr &&
-      lower(transfer_encoding->value) == "chunked") {
-    const Result<std::string> decoded = decode_chunked(body);
-    if (!decoded) {
-      return Result<HttpResponse>(decoded.error());
+    auto decoded = decompress_body(result.response, request.max_body_bytes);
+    if (!decoded) return decoded.error();
+    std::vector<HttpHeader> cleaned;
+    for (const HttpHeader& header : result.response.headers) {
+      if (iequals(header.name, "Content-Encoding") ||
+          iequals(header.name, "Content-Length")) {
+        continue;
+      }
+      cleaned.push_back(header);
     }
-    response.body = decoded.value();
-  } else {
-    response.body = std::string(body);
-  }
+    result.response.headers = std::move(cleaned);
+    result.response.body = std::move(decoded).take();
+    result.response.final_url = url;
+    result.response.redirect_chain = chain;
 
-  if (response.body.size() > request.max_body_bytes) {
-    return Result<HttpResponse>(Error{
-        foundation::ErrorCode::kFormat,
-        std::string(__func__) + ": response body exceeds " +
-            std::to_string(request.max_body_bytes) + " bytes"});
+    const bool redirect = result.response.status == 301 ||
+                          result.response.status == 302 ||
+                          result.response.status == 303 ||
+                          result.response.status == 307 ||
+                          result.response.status == 308;
+    const HttpHeader* location =
+        find_header(result.response.headers, "Location");
+    if (!request.follow_redirects || !redirect || location == nullptr ||
+        location->value.empty()) {
+      return result.response;
+    }
+    if (hop == max_redirects) {
+      return format_error(__func__, "too many redirects");
+    }
+    chain.push_back(url);
+    url = resolve_url(target, location->value);
+    if (result.response.status == 303 ||
+        ((result.response.status == 301 || result.response.status == 302) &&
+         method == "POST")) {
+      request.method = "GET";
+      body.clear();
+    }
+    (void)reused;
   }
-  return response;
+  return format_error(__func__, "redirect loop");
+}
+
+Result<HttpResponse> http_request(const HttpRequest& request) {
+  HttpSession session;
+  return session.request(request);
 }
 
 }  // namespace apparch::platform
