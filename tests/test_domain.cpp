@@ -65,6 +65,7 @@ APPARCH_TEST_CASE("playback state vocabulary is domain-owned") {
   static_assert(std::is_same<application::PlaybackState,
                              domain::PlaybackState>::value,
                 "PlaybackState must be the domain type");
-  APPARCH_CHECK(application::PlaybackState::kPlaying ==
-                domain::PlaybackState::kPlaying);
+  static_assert(application::PlaybackState::kPlaying ==
+                    domain::PlaybackState::kPlaying,
+                "PlaybackState values must stay identical");
 }
