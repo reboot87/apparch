@@ -25,6 +25,12 @@ if(NOT APPARCH_BUILD_ID)
 endif()
 add_compile_definitions(APPARCH_BUILD_ID="${APPARCH_BUILD_ID}")
 
+# windows.h defines min/max as macros unless NOMINMAX is set, which breaks
+# every std::min/std::max in the Win32 UI and platform adapters under MSVC.
+if(WIN32)
+  add_compile_definitions(NOMINMAX)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
