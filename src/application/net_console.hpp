@@ -116,10 +116,13 @@ class NetConsole final {
   NetConsole& operator=(const NetConsole&) = delete;
 
   // --- transports ----------------------------------------------------------
-  // Binds immediately and starts accepting on the I/O thread.
+  // Binds immediately and starts accepting on the I/O thread. An empty host
+  // means IPv4 any; "::" asks for a dual-stack IPv6 listener.
   foundation::Result<void> listen_tcp(std::uint16_t port);
+  foundation::Result<void> listen_tcp(std::string host, std::uint16_t port);
   foundation::Result<void> listen_pipe(std::string name);
   foundation::Result<void> bind_udp(std::uint16_t port);
+  foundation::Result<void> bind_udp(std::string host, std::uint16_t port);
 
   // Validates and queues the attempt. The outcome arrives as a log line and in
   // the view, because DNS and the connect itself can take seconds.

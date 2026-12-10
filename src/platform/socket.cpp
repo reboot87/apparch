@@ -20,6 +20,7 @@
 #include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #endif
@@ -27,7 +28,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -116,6 +119,13 @@ void set_no_delay(SocketHandle handle) noexcept {
   int on = 1;
   ::setsockopt(handle, IPPROTO_TCP, TCP_NODELAY,
                reinterpret_cast<const char*>(&on), sizeof(on));
+}
+
+void set_dual_stack(SocketHandle handle, int family) noexcept {
+  if (family != AF_INET6) return;
+  int off = 0;
+  ::setsockopt(handle, IPPROTO_IPV6, IPV6_V6ONLY,
+               reinterpret_cast<const char*>(&off), sizeof(off));
 }
 
 void set_bind_reuse(SocketHandle handle) noexcept {
@@ -674,7 +684,9 @@ class PipeServerImpl final : public PipeServer {
  public:
   explicit PipeServerImpl(std::string name) : name_(std::move(name)) {
     path_ = pipe_path(name_);
-    event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    // Create the first instances immediately: a client may call connect right
+    // after listen(), before the owner gets around to accept().
+    ensure_pool();
   }
 
   ~PipeServerImpl() override { close(); }
@@ -686,12 +698,96 @@ class PipeServerImpl final : public PipeServer {
       result.error = "PipeServer::accept: server already closed";
       return result;
     }
-    // Keep one instance alive between accept() calls. Creating and destroying
-    // one on every zero-timeout poll would close the very instance a client is
-    // trying to open, and made "listen then connect" racy.
-    if (pending_ == INVALID_HANDLE_VALUE) {
+    ensure_pool();
+    if (pending_.empty()) {
+      result.status = AcceptStatus::kFailed;
+      result.error = "PipeServer::accept: cannot create pipe " + name_;
+      return result;
+    }
+
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeout_ms < 0 ? 30000 : timeout_ms);
+    for (;;) {
+      for (auto it = pending_.begin(); it != pending_.end(); ++it) {
+        if (::WaitForSingleObject(it->event, 0) != WAIT_OBJECT_0) continue;
+        if (!it->ready) {
+          DWORD drained = 0;
+          if (::GetOverlappedResult(it->pipe, &it->overlapped, &drained,
+                                    FALSE) == FALSE) {
+            const DWORD code = ::GetLastError();
+            if (code != ERROR_PIPE_CONNECTED) {
+              close_pending(*it);
+              pending_.erase(it);
+              ensure_pool();
+              break;  // restart the scan on the new vector
+            }
+          }
+        }
+        const HANDLE accepted = it->pipe;
+        ::CloseHandle(it->event);
+        pending_.erase(it);
+        ensure_pool();
+        result.status = AcceptStatus::kAccepted;
+        result.connection = std::make_unique<PipeChannelImpl>(
+            accepted, "pipe:" + name_);
+        return result;
+      }
+
+      if (timeout_ms == 0) return result;  // kTimeout
+      if (std::chrono::steady_clock::now() >= deadline) return result;
+
+      std::vector<HANDLE> events;
+      events.reserve(pending_.size());
+      for (const auto& entry : pending_) events.push_back(entry.event);
+      if (events.empty()) return result;
+      const auto remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              deadline - std::chrono::steady_clock::now())
+              .count();
+      const DWORD wait = ::WaitForMultipleObjects(
+          static_cast<DWORD>(events.size()), events.data(), FALSE,
+          static_cast<DWORD>(std::max<std::int64_t>(remaining, 1)));
+      if (wait == WAIT_TIMEOUT) return result;
+      if (wait == WAIT_FAILED) {
+        result.status = AcceptStatus::kFailed;
+        result.error = "PipeServer::accept: wait failed for " + name_;
+        return result;
+      }
+    }
+  }
+
+  void close() override {
+    closed_ = true;
+    for (auto& entry : pending_) close_pending(entry);
+    pending_.clear();
+  }
+
+ private:
+  struct Pending {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    OVERLAPPED overlapped{};
+    HANDLE event = nullptr;
+    bool ready = false;  // completed synchronously
+  };
+
+  static constexpr std::size_t kPoolSize = 2;
+
+  void close_pending(Pending& entry) {
+    if (entry.pipe != INVALID_HANDLE_VALUE) {
+      ::CancelIoEx(entry.pipe, &entry.overlapped);
+      ::CloseHandle(entry.pipe);
+      entry.pipe = INVALID_HANDLE_VALUE;
+    }
+    if (entry.event != nullptr) {
+      ::CloseHandle(entry.event);
+      entry.event = nullptr;
+    }
+  }
+
+  void ensure_pool() {
+    while (pending_.size() < kPoolSize) {
       // Restrict the pipe to SYSTEM, Administrators and the current owner.
-      // A NULL DACL here would let any local process join the console.
       PSECURITY_DESCRIPTOR descriptor = nullptr;
       SECURITY_ATTRIBUTES attributes{};
       attributes.nLength = sizeof(attributes);
@@ -700,74 +796,43 @@ class PipeServerImpl final : public PipeServer {
               SDDL_REVISION_1, &descriptor, nullptr) != FALSE) {
         attributes.lpSecurityDescriptor = descriptor;
       }
-      pending_ = ::CreateNamedPipeW(
+      const HANDLE pipe = ::CreateNamedPipeW(
           path_.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
           PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
           PIPE_UNLIMITED_INSTANCES, 64U * 1024U, 64U * 1024U, 0,
           descriptor == nullptr ? nullptr : &attributes);
       if (descriptor != nullptr) ::LocalFree(descriptor);
-    }
-    if (pending_ == INVALID_HANDLE_VALUE) {
-      result.status = AcceptStatus::kFailed;
-      result.error = "PipeServer::accept: cannot create pipe " + name_;
-      return result;
-    }
+      if (pipe == INVALID_HANDLE_VALUE) return;
 
-    OVERLAPPED overlapped{};
-    overlapped.hEvent = event_;
-    ::ResetEvent(event_);
-    BOOL connected = ::ConnectNamedPipe(pending_, &overlapped);
-    if (connected == FALSE) {
-      const DWORD code = ::GetLastError();
-      if (code == ERROR_PIPE_CONNECTED) {
-        connected = TRUE;
-      } else if (code == ERROR_IO_PENDING) {
-        const DWORD wait = ::WaitForSingleObject(
-            event_, timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms));
-        if (wait == WAIT_TIMEOUT) {
-          ::CancelIoEx(pending_, &overlapped);
-          ::WaitForSingleObject(event_, INFINITE);
-          DWORD drained = 0;
-          ::GetOverlappedResult(pending_, &overlapped, &drained, FALSE);
-          return result;  // kTimeout; pending_ stays usable
+      // Construct in place: the OVERLAPPED address is handed to the kernel,
+      // so moving the element afterwards would leave it pointing at freed
+      // stack memory.
+      pending_.emplace_back();
+      Pending& entry = pending_.back();
+      entry.pipe = pipe;
+      entry.event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      entry.overlapped.hEvent = entry.event;
+      const BOOL connected = ::ConnectNamedPipe(pipe, &entry.overlapped);
+      if (connected != FALSE) {
+        entry.ready = true;
+        ::SetEvent(entry.event);
+      } else {
+        const DWORD code = ::GetLastError();
+        if (code == ERROR_PIPE_CONNECTED) {
+          entry.ready = true;
+          ::SetEvent(entry.event);
+        } else if (code != ERROR_IO_PENDING) {
+          close_pending(entry);
+          pending_.pop_back();
+          return;
         }
-        DWORD drained = 0;
-        connected = ::GetOverlappedResult(pending_, &overlapped, &drained,
-                                          FALSE);
       }
     }
-    if (connected == FALSE) {
-      result.status = AcceptStatus::kFailed;
-      result.error = "PipeServer::accept: connect failed for " + name_;
-      return result;
-    }
-
-    const HANDLE accepted = pending_;
-    pending_ = INVALID_HANDLE_VALUE;
-    result.status = AcceptStatus::kAccepted;
-    result.connection = std::make_unique<PipeChannelImpl>(accepted,
-                                                          "pipe:" + name_);
-    return result;
   }
 
-  void close() override {
-    closed_ = true;
-    if (pending_ != INVALID_HANDLE_VALUE) {
-      ::CancelIoEx(pending_, nullptr);
-      ::CloseHandle(pending_);
-      pending_ = INVALID_HANDLE_VALUE;
-    }
-    if (event_ != nullptr) {
-      ::CloseHandle(event_);
-      event_ = nullptr;
-    }
-  }
-
- private:
   std::string name_;
   std::wstring path_;
-  HANDLE pending_ = INVALID_HANDLE_VALUE;
-  HANDLE event_ = nullptr;
+  std::deque<Pending> pending_;
   bool closed_ = false;
 };
 
@@ -911,20 +976,60 @@ class AsyncTcpConnectImpl final : public AsyncTcpConnect {
     close();
     deadline_ = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(std::max(timeout_ms, 1));
-    auto resolved = resolve_addresses(endpoint.host, endpoint.port,
-                                      SOCK_STREAM, false);
-    if (!resolved.ok()) {
-      error_ = resolved.error().message;
-      return resolved.error();
-    }
-    candidates_ = std::move(resolved).take();
-    next_ = 0;
     target_ = endpoint;
-    begin_next();
+
+    // getaddrinfo can block for seconds on a broken resolver. Run it on a
+    // detached thread whose state is shared, so the I/O thread keeps serving
+    // other peers and a late answer is simply discarded after close().
+    auto state = std::make_shared<ResolveState>();
+    resolver_ = state;
+    const std::string host = endpoint.host;
+    const std::uint16_t port = endpoint.port;
+    std::thread([state, host, port] {
+      auto resolved = resolve_addresses(host, port, SOCK_STREAM, false);
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (state->cancelled) return;
+      if (resolved) {
+        state->addresses = std::move(resolved).take();
+      } else {
+        state->error = resolved.error().message;
+      }
+      state->ready = true;
+    }).detach();
     return Result<void>();
   }
 
   ConnectAttempt step() override {
+    if (resolver_) {
+      std::vector<ResolvedAddress> addresses;
+      std::string error;
+      {
+        std::lock_guard<std::mutex> lock(resolver_->mutex);
+        if (!resolver_->ready) {
+          if (std::chrono::steady_clock::now() > deadline_) {
+            error_ = std::string(__func__) + ": resolve " +
+                     describe_endpoint(target_) + " timed out";
+            close();
+            return {ConnectProgress::kFailed, nullptr, error_};
+          }
+          return {ConnectProgress::kPending, nullptr, {}};
+        }
+        addresses = std::move(resolver_->addresses);
+        error = resolver_->error;
+      }
+      resolver_.reset();
+      if (!error.empty()) {
+        error_ = error;
+        return {ConnectProgress::kFailed, nullptr, error_};
+      }
+      candidates_ = std::move(addresses);
+      next_ = 0;
+      begin_next();
+      if (handle_ == kInvalidSocket) {
+        return {ConnectProgress::kFailed, nullptr, error_};
+      }
+    }
+
     if (handle_ == kInvalidSocket) {
       if (finished()) {
         return {ConnectProgress::kFailed, nullptr,
@@ -936,11 +1041,21 @@ class AsyncTcpConnectImpl final : public AsyncTcpConnect {
         return {ConnectProgress::kFailed, nullptr, error_};
       }
     }
-    if (std::chrono::steady_clock::now() > deadline_) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now > deadline_) {
       error_ = std::string(__func__) + ": connect to " +
                describe_endpoint(target_) + " timed out";
       close();
       return {ConnectProgress::kFailed, nullptr, error_};
+    }
+    // Do not spend the whole budget on one candidate: a host that resolves to
+    // both ::1 and 127.0.0.1 must fall through quickly when only one listens.
+    if (now > attempt_deadline_) {
+      close_socket(handle_);
+      handle_ = kInvalidSocket;
+      begin_next();
+      if (finished()) return {ConnectProgress::kFailed, nullptr, error_};
+      return {ConnectProgress::kPending, nullptr, {}};
     }
     const int ready = wait_socket(handle_, true, 0);
     if (ready == 0) return {ConnectProgress::kPending, nullptr, {}};
@@ -978,6 +1093,13 @@ class AsyncTcpConnectImpl final : public AsyncTcpConnect {
   }
 
   void close() override {
+    if (resolver_) {
+      {
+        std::lock_guard<std::mutex> lock(resolver_->mutex);
+        resolver_->cancelled = true;
+      }
+      resolver_.reset();
+    }
     if (handle_ != kInvalidSocket) {
       close_socket(handle_);
       handle_ = kInvalidSocket;
@@ -987,11 +1109,27 @@ class AsyncTcpConnectImpl final : public AsyncTcpConnect {
   }
 
   bool finished() const noexcept override {
+    if (resolver_) return false;
     return handle_ == kInvalidSocket && next_ >= candidates_.size();
   }
 
  private:
+  struct ResolveState {
+    std::mutex mutex;
+    std::vector<ResolvedAddress> addresses;
+    std::string error;
+    bool ready = false;
+    bool cancelled = false;
+  };
+
   void begin_next() {
+    const auto now = std::chrono::steady_clock::now();
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               deadline_ - now)
+                               .count();
+    attempt_deadline_ =
+        now + std::chrono::milliseconds(std::max<std::int64_t>(
+                  std::min<std::int64_t>(remaining, 400), 1));
     while (next_ < candidates_.size()) {
       const ResolvedAddress& address = candidates_[next_++];
       handle_ = ::socket(address.storage.ss_family, SOCK_STREAM, IPPROTO_TCP);
@@ -1011,11 +1149,13 @@ class AsyncTcpConnectImpl final : public AsyncTcpConnect {
   }
 
   SocketHandle handle_ = kInvalidSocket;
+  std::shared_ptr<ResolveState> resolver_;
   std::vector<ResolvedAddress> candidates_;
   std::size_t next_ = 0;
   Endpoint target_;
   std::string error_;
   std::chrono::steady_clock::time_point deadline_{};
+  std::chrono::steady_clock::time_point attempt_deadline_{};
 };
 
 // One reactor serves one I/O thread. Sockets are ready when select() says so;
@@ -1303,6 +1443,8 @@ Result<std::unique_ptr<TcpListener>> TcpListener::bind(const Endpoint& endpoint,
                  std::string(__func__) + ": cannot create socket");
   }
   set_bind_reuse(handle);
+  set_dual_stack(handle,
+                 reinterpret_cast<const sockaddr*>(&address.value())->sa_family);
   if (::bind(handle, reinterpret_cast<const sockaddr*>(&address.value()),
              length) != 0) {
     close_socket(handle);
@@ -1340,6 +1482,8 @@ Result<std::unique_ptr<UdpSocket>> UdpSocket::bind(const Endpoint& endpoint) {
                  std::string(__func__) + ": cannot create socket");
   }
   set_bind_reuse(handle);
+  set_dual_stack(handle,
+                 reinterpret_cast<const sockaddr*>(&address.value())->sa_family);
   if (::bind(handle, reinterpret_cast<const sockaddr*>(&address.value()),
              length) != 0) {
     close_socket(handle);
@@ -1455,6 +1599,9 @@ Result<std::unique_ptr<PipeServer>> PipeServer::listen(std::string_view name) {
     return Error(ErrorCode::kIo,
                  std::string(__func__) + ": cannot listen on " + path);
   }
+  // The socket inherits the process umask; make the intent explicit so other
+  // local users cannot connect to a diagnostic console by default.
+  ::chmod(path.c_str(), 0600);
   set_non_blocking(handle);
   return std::unique_ptr<PipeServer>(new PipeServerImpl(handle, path));
 #endif

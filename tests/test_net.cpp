@@ -611,7 +611,9 @@ APPARCH_TEST_CASE("asynchronous tcp connect completes without blocking") {
   APPARCH_CHECK(bound.ok());
   if (!bound.ok()) return;
 
-  APPARCH_CHECK(connector.start({"127.0.0.1", bound.value()->port()}, 2000).ok());
+  // "localhost" exercises the resolver thread and may return ::1 first; the
+  // connector must fall through to 127.0.0.1 without blocking.
+  APPARCH_CHECK(connector.start({"localhost", bound.value()->port()}, 2000).ok());
   platform::ConnectAttempt attempt;
   for (int i = 0; i < 200; ++i) {
     attempt = connector.step();
@@ -809,4 +811,51 @@ APPARCH_TEST_CASE("join, part and duplicate names are visible to the channel") {
   server.stop();
   alice.stop();
   twin.stop();
+}
+
+APPARCH_TEST_CASE("tcp listener can bind and accept IPv6 loopback") {
+  const auto bound = platform::TcpListener::bind({"::1", 0});
+  if (!bound.ok()) return;  // IPv6 disabled on this host
+  auto client = platform::tcp_connect({"::1", bound.value()->port()}, 3000);
+  APPARCH_CHECK(client.ok());
+  if (!client.ok()) {
+    bound.value()->close();
+    return;
+  }
+  const platform::AcceptResult accepted = bound.value()->accept(1000);
+  APPARCH_CHECK(accepted.status == platform::AcceptStatus::kAccepted);
+  if (accepted.status == platform::AcceptStatus::kAccepted) {
+    const std::vector<std::uint8_t> wire = domain::encode_frame("v6");
+    APPARCH_CHECK(client.value()->send(wire.data(), wire.size()).ok());
+    std::array<std::uint8_t, 32> buffer{};
+    const platform::IoResult got =
+        accepted.connection->receive(buffer.data(), buffer.size(), 2000);
+    APPARCH_CHECK(got.status == platform::IoStatus::kOk);
+    accepted.connection->close();
+  }
+  client.value()->close();
+  bound.value()->close();
+}
+
+APPARCH_TEST_CASE("named pipe server accepts several clients from its pool") {
+  const std::string name = "apparch-pool-" + std::to_string(
+      static_cast<unsigned long long>(std::hash<std::thread::id>{}(
+          std::this_thread::get_id()) & 0xFFFFFFFFu));
+  const auto served = platform::PipeServer::listen(name);
+  APPARCH_CHECK(served.ok());
+  if (!served.ok()) return;
+
+  auto first = platform::pipe_connect(name, 2000);
+  auto second = platform::pipe_connect(name, 2000);
+  APPARCH_CHECK(first.ok());
+  APPARCH_CHECK(second.ok());
+  const platform::AcceptResult a = served.value()->accept(2000);
+  const platform::AcceptResult b = served.value()->accept(2000);
+  APPARCH_CHECK(a.status == platform::AcceptStatus::kAccepted);
+  APPARCH_CHECK(b.status == platform::AcceptStatus::kAccepted);
+  if (first.ok()) first.value()->close();
+  if (second.ok()) second.value()->close();
+  if (a.connection) a.connection->close();
+  if (b.connection) b.connection->close();
+  served.value()->close();
 }

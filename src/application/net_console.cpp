@@ -74,6 +74,11 @@ std::string one_line(std::string text) {
 
 constexpr std::size_t kMaxLogLines = 300;
 constexpr int kConnectTimeoutMs = 3000;
+
+std::string local_endpoint_text(const std::string& host, std::uint16_t port) {
+  if (host.empty()) return ":" + std::to_string(port);
+  return platform::describe_endpoint({host, port});
+}
 // One datagram must fit in a typical Ethernet MTU. The UDP transport does no
 // fragmentation or reassembly, so a larger message is rejected up front with a
 // clear error instead of being dropped silently by the network.
@@ -637,7 +642,9 @@ struct NetConsole::Impl {
       connect_failed(error, now);
       return;
     }
-    if (reactor) {
+    // While DNS is still resolving there is no descriptor to watch; the
+    // periodic tick poll keeps the state machine moving until connect starts.
+    if (reactor && pending_connect->io_descriptor().kind != 0) {
       auto watched = reactor->watch(*pending_connect);
       if (watched) {
         pending_connect_token = watched.value();
@@ -1235,18 +1242,24 @@ NetConsole::~NetConsole() {
 }
 
 foundation::Result<void> NetConsole::listen_tcp(std::uint16_t port) {
-  auto bound = platform::TcpListener::bind({"", port});
+  return listen_tcp(std::string(), port);
+}
+
+foundation::Result<void> NetConsole::listen_tcp(std::string host,
+                                                std::uint16_t port) {
+  auto bound = platform::TcpListener::bind({host, port});
   if (!bound) return bound.error();
 
   std::unique_ptr<platform::TcpListener> listener = std::move(bound).take();
   const std::uint16_t actual = listener->port();
   Impl& impl = *impl_;
-  impl.post([&impl, listener = std::move(listener), actual]() mutable {
+  impl.post([&impl, listener = std::move(listener), actual,
+             host = std::move(host)]() mutable {
     impl.teardown();
     impl.kind.store(TransportKind::kTcpServer);
     impl.tcp_listener = std::move(listener);
     impl.watch_listener();
-    impl.local_text = ":" + std::to_string(actual);
+    impl.local_text = local_endpoint_text(host, actual);
     impl.log_line(LogKind::kInfo, "TCP 监听 " + impl.local_text);
   });
   return {};
@@ -1273,18 +1286,24 @@ foundation::Result<void> NetConsole::listen_pipe(std::string name) {
 }
 
 foundation::Result<void> NetConsole::bind_udp(std::uint16_t port) {
-  auto bound = platform::UdpSocket::bind({"", port});
+  return bind_udp(std::string(), port);
+}
+
+foundation::Result<void> NetConsole::bind_udp(std::string host,
+                                              std::uint16_t port) {
+  auto bound = platform::UdpSocket::bind({host, port});
   if (!bound) return bound.error();
 
   std::unique_ptr<platform::UdpSocket> socket = std::move(bound).take();
   const std::uint16_t actual = socket->port();
   Impl& impl = *impl_;
-  impl.post([&impl, socket = std::move(socket), actual]() mutable {
+  impl.post([&impl, socket = std::move(socket), actual,
+             host = std::move(host)]() mutable {
     impl.teardown();
     impl.kind.store(TransportKind::kUdp);
     impl.udp_socket = std::move(socket);
     impl.watch_udp();
-    impl.local_text = ":" + std::to_string(actual);
+    impl.local_text = local_endpoint_text(host, actual);
     impl.log_line(LogKind::kInfo, "UDP 绑定 " + impl.local_text);
   });
   return {};

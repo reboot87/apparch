@@ -164,9 +164,19 @@ void refresh_field_labels(ViewState& state) {
   if (is_pipe(kind)) {
     set_text(state.host_label, L"管道名");
     set_text(state.port_label, L"（忽略）");
-  } else {
-    set_text(state.host_label, L"主机");
-    set_text(state.port_label, L"端口");
+    return;
+  }
+  const bool listening = kind == application::TransportKind::kTcpServer ||
+                         kind == application::TransportKind::kUdp;
+  set_text(state.host_label, listening ? L"监听" : L"主机");
+  set_text(state.port_label, L"端口");
+  // Keep the default address appropriate for the role; a user-typed address
+  // is left alone.
+  const std::wstring host = get_text(state.host);
+  if (listening && host == L"127.0.0.1") {
+    set_text(state.host, L"0.0.0.0");
+  } else if (!listening && host == L"0.0.0.0") {
+    set_text(state.host, L"127.0.0.1");
   }
 }
 
@@ -472,13 +482,13 @@ void do_start(ViewState& state) {
 
   switch (kind) {
     case application::TransportKind::kTcpServer:
-      started = state.console->listen_tcp(port);
+      started = state.console->listen_tcp(address, port);
       break;
     case application::TransportKind::kTcpClient:
       started = state.console->connect_tcp(address, port);
       break;
     case application::TransportKind::kUdp:
-      started = state.console->bind_udp(port);
+      started = state.console->bind_udp(address, port);
       break;
     case application::TransportKind::kPipeServer:
       started = state.console->listen_pipe(address);
