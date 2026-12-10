@@ -870,6 +870,42 @@ APPARCH_TEST_CASE("channels do not leak messages across rooms") {
   bob.stop();
 }
 
+APPARCH_TEST_CASE("operator can send to one selected peer") {
+  application::NetConsole server;
+  application::NetConsole alice;
+  application::NetConsole bob;
+  server.listen_tcp(0);
+  APPARCH_CHECK(wait_for([&server] { return bound_port(server.view().local_text) != 0; },
+                         2000));
+  const std::uint16_t port = bound_port(server.view().local_text);
+
+  alice.set_name("alice");
+  alice.set_channel("lobby");
+  bob.set_name("bob");
+  bob.set_channel("lobby");
+  alice.connect_tcp("127.0.0.1", port);
+  bob.connect_tcp("127.0.0.1", port);
+  APPARCH_CHECK(wait_for([&server] { return all_handshaked(server.view(), 2); },
+                         3000));
+
+  std::size_t alice_index = application::NetConsole::kAllPeers;
+  const auto peers = server.view().peers;
+  for (std::size_t index = 0; index < peers.size(); ++index) {
+    if (peers[index].name == "alice") alice_index = index;
+  }
+  APPARCH_CHECK(alice_index != application::NetConsole::kAllPeers);
+  APPARCH_CHECK(server.send_text_to(alice_index, "only-alice").ok());
+
+  APPARCH_CHECK(wait_for(
+      [&alice] { return log_contains(alice.view(), "only-alice"); }, 3000));
+  std::this_thread::sleep_for(100ms);
+  APPARCH_CHECK(!log_contains(bob.view(), "only-alice"));
+
+  server.stop();
+  alice.stop();
+  bob.stop();
+}
+
 APPARCH_TEST_CASE("join, part and duplicate names are visible to the channel") {
   application::NetConsole server;
   application::NetConsole alice;

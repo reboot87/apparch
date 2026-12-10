@@ -228,6 +228,7 @@ struct NetConsole::Impl {
   struct FileJob {
     std::string path;
     std::string name;
+    std::size_t peer_index = NetConsole::kAllPeers;
   };
 
   foundation::LoggerPtr logger;
@@ -909,8 +910,9 @@ struct NetConsole::Impl {
     dirty = true;
   }
 
-  void begin_outbound_transfer(std::string id, std::string name,
-                               std::string bytes, std::string sha256) {
+  void begin_outbound_transfer(std::size_t peer_index, std::string id,
+                               std::string name, std::string bytes,
+                               std::string sha256) {
     if (bytes.size() > config.max_file_bytes) {
       log_line(LogKind::kError, "文件 " + name + " 超过 " +
                                     std::to_string(config.max_file_bytes) +
@@ -919,7 +921,9 @@ struct NetConsole::Impl {
     }
     bool any = false;
     const std::string digest = sha256;
-    for (auto& peer : peers) {
+    for (std::size_t index = 0; index < peers.size(); ++index) {
+      if (peer_index != NetConsole::kAllPeers && index != peer_index) continue;
+      auto& peer = peers[index];
       if (!peer->handshaked) continue;
       if (!peer->room.empty() && peer->room != display_channel) continue;
       const std::string key = transfer_key(*peer, id);
@@ -1702,8 +1706,11 @@ struct NetConsole::Impl {
       const std::string id = new_transfer_id();
       // The I/O thread owns all transfer state; the worker only hands it a
       // complete payload and digest.
-      post([this, id, job, bytes = std::move(bytes).take(), digest]() mutable {
-        begin_outbound_transfer(id, job.name, std::move(bytes), digest);
+      const std::size_t peer_index = job.peer_index;
+      const std::string name = job.name;
+      post([this, id, peer_index, name, bytes = std::move(bytes).take(),
+            digest]() mutable {
+        begin_outbound_transfer(peer_index, id, name, std::move(bytes), digest);
       });
     }
   }
@@ -1920,23 +1927,31 @@ foundation::Result<void> NetConsole::send_datagram(std::string host,
 }
 
 foundation::Result<void> NetConsole::send_text(std::string text) {
+  return send_text_to(kAllPeers, std::move(text));
+}
+
+foundation::Result<void> NetConsole::send_text_to(std::size_t index,
+                                                  std::string text) {
   if (text.empty()) {
     return foundation::Error(foundation::ErrorCode::kInvalidArgument,
                              "send_text: 内容为空");
   }
   Impl& impl = *impl_;
-  impl.post([&impl, text = std::move(text)]() mutable {
+  impl.post([&impl, index, text = std::move(text)]() mutable {
     domain::Message message = impl.make_message(domain::MessageKind::kChat);
     message.text = text;
     message.channel = impl.display_channel;
 
     bool any = false;
-    for (auto& peer : impl.peers) {
+    for (std::size_t peer_index = 0; peer_index < impl.peers.size();
+         ++peer_index) {
+      if (index != kAllPeers && index != peer_index) continue;
+      auto& peer = impl.peers[peer_index];
       if (!peer->handshaked) continue;
       if (!peer->room.empty() && peer->room != impl.display_channel) continue;
       if (impl.send_message(*peer, message)) any = true;
     }
-    if (impl.udp_socket && impl.has_udp_peer) {
+    if (index == kAllPeers && impl.udp_socket && impl.has_udp_peer) {
       if (impl.config.udp_require_token) {
         if (impl.configured_token().empty()) {
           impl.log_line(LogKind::kError, "UDP 需要令牌，请先设置令牌");
@@ -1964,6 +1979,11 @@ foundation::Result<void> NetConsole::send_text(std::string text) {
 }
 
 foundation::Result<void> NetConsole::send_file(std::string path) {
+  return send_file_to(kAllPeers, std::move(path));
+}
+
+foundation::Result<void> NetConsole::send_file_to(std::size_t index,
+                                                  std::string path) {
   if (path.empty()) {
     return foundation::Error(foundation::ErrorCode::kInvalidArgument,
                              "send_file: 路径为空");
@@ -1977,7 +1997,8 @@ foundation::Result<void> NetConsole::send_file(std::string path) {
   Impl& impl = *impl_;
   {
     std::lock_guard<std::mutex> lock(impl.file_mutex);
-    impl.file_jobs.push_back(Impl::FileJob{std::move(path), safe_file_name(name)});
+    impl.file_jobs.push_back(
+        Impl::FileJob{std::move(path), safe_file_name(name), index});
   }
   impl.file_cv.notify_one();
   return {};

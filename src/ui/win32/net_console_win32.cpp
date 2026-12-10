@@ -13,12 +13,19 @@
 #include <commdlg.h>
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "foundation/system/config.hpp"
+#include "foundation/system/path.hpp"
 #include "foundation/text/humanize.hpp"
 #include "ui/win32/win32_utf8.hpp"
 
@@ -56,6 +63,10 @@ enum : int {
   kTokenEdit = 1023,
   kTokenLabel = 1024,
   kFileButton = 1025,
+  kPeerList = 1026,
+  kLogSearchEdit = 1027,
+  kLogSearchLabel = 1028,
+  kPeerLabel = 1029,
 };
 
 enum : int {
@@ -65,6 +76,9 @@ enum : int {
   kMenuClearLog = 2004,
   kMenuAbout = 2005,
   kMenuSendFile = 2006,
+  kMenuSaveConfig = 2007,
+  kMenuLoadConfig = 2008,
+  kMenuExportLog = 2009,
 };
 
 constexpr wchar_t kWindowClass[] = L"AppArchNetConsole";
@@ -106,6 +120,10 @@ struct ViewState {
   HWND drop = nullptr;
   HWND file_button = nullptr;
   HWND log = nullptr;
+  HWND peer_list = nullptr;
+  HWND peer_label = nullptr;
+  HWND log_search = nullptr;
+  HWND log_search_label = nullptr;
   HWND send = nullptr;
   HWND send_button = nullptr;
   HWND http_method = nullptr;
@@ -119,8 +137,17 @@ struct ViewState {
   HWND name_label = nullptr;
   HWND channel_label = nullptr;
   HWND send_label = nullptr;
-  // Highest log id already shown, so the list only ever grows.
+  // Highest log id already seen, so the list only ever grows.
   std::uint64_t last_log_seq = 0;
+  std::vector<application::NetLogLine> all_lines;
+  int selected_peer = -1;
+  bool updating_peers = false;
+  // Rolling throughput, computed from successive NetViews.
+  std::uint64_t last_bytes_in = 0;
+  std::uint64_t last_bytes_out = 0;
+  double rate_in = 0.0;
+  double rate_out = 0.0;
+  std::chrono::steady_clock::time_point last_rate_time{};
 };
 
 // ---- small helpers --------------------------------------------------------
@@ -184,6 +211,16 @@ void refresh_field_labels(ViewState& state) {
   }
 }
 
+const char* log_kind_text(application::LogKind kind) {
+  switch (kind) {
+    case application::LogKind::kInbound:  return "in";
+    case application::LogKind::kOutbound: return "out";
+    case application::LogKind::kError:    return "error";
+    case application::LogKind::kInfo:     break;
+  }
+  return "info";
+}
+
 const wchar_t* direction_text(application::LogKind kind) {
   switch (kind) {
     case application::LogKind::kInbound:  return L"收";
@@ -201,12 +238,32 @@ void set_sub_item(HWND list, int item, int column, const std::wstring& text) {
 
 // ---- log list -------------------------------------------------------------
 
-void append_log(ViewState& state, const std::vector<application::NetLogLine>& lines) {
-  if (state.log == nullptr) return;
-  for (const auto& line : lines) {
-    if (line.seq <= state.last_log_seq) continue;
-    state.last_log_seq = line.seq;
+std::string ascii_lower(std::string text) {
+  for (char& c : text) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return text;
+}
 
+bool log_matches(const application::NetLogLine& line,
+                 const std::string& filter) {
+  if (filter.empty()) return true;
+  return ascii_lower(line.text + " " + line.time_text).find(filter) !=
+         std::string::npos;
+}
+
+void rebuild_log(ViewState& state) {
+  if (state.log == nullptr) return;
+  ListView_DeleteAllItems(state.log);
+  const std::string filter = ascii_lower(narrow(get_text(state.log_search)));
+  constexpr int kMaxRows = 600;
+  const std::size_t begin =
+      state.all_lines.size() > static_cast<std::size_t>(kMaxRows)
+          ? state.all_lines.size() - static_cast<std::size_t>(kMaxRows)
+          : 0U;
+  for (std::size_t i = begin; i < state.all_lines.size(); ++i) {
+    const auto& line = state.all_lines[i];
+    if (!log_matches(line, filter)) continue;
     const int index = ListView_GetItemCount(state.log);
     LVITEMW item{};
     item.mask = LVIF_TEXT | LVIF_PARAM;
@@ -217,20 +274,73 @@ void append_log(ViewState& state, const std::vector<application::NetLogLine>& li
     ListView_InsertItem(state.log, &item);
     set_sub_item(state.log, index, 1, direction_text(line.kind));
     set_sub_item(state.log, index, 2, widen(line.text));
-    ListView_EnsureVisible(state.log, index, FALSE);
   }
+  const int count = ListView_GetItemCount(state.log);
+  if (count > 0) ListView_EnsureVisible(state.log, count - 1, FALSE);
+}
 
-  // The console keeps 300 lines; the list keeps a bit more so scrolling back
-  // still shows history after a burst.
-  constexpr int kMaxRows = 600;
-  while (ListView_GetItemCount(state.log) > kMaxRows) {
-    ListView_DeleteItem(state.log, 0);
+void append_log(ViewState& state, const std::vector<application::NetLogLine>& lines) {
+  bool added = false;
+  for (const auto& line : lines) {
+    if (line.seq <= state.last_log_seq) continue;
+    state.last_log_seq = line.seq;
+    state.all_lines.push_back(line);
+    added = true;
   }
+  if (!added) return;
+  if (state.all_lines.size() > 1200U) {
+    state.all_lines.erase(state.all_lines.begin(),
+                          state.all_lines.begin() +
+                              static_cast<std::ptrdiff_t>(state.all_lines.size() -
+                                                         1200U));
+  }
+  rebuild_log(state);
+}
+
+void apply_peers(ViewState& state, const application::NetView& view) {
+  if (state.peer_list == nullptr) return;
+  state.updating_peers = true;
+  const std::wstring previous =
+      state.selected_peer >= 0 &&
+              static_cast<std::size_t>(state.selected_peer) <
+                  view.peers.size()
+          ? widen(view.peers[static_cast<std::size_t>(state.selected_peer)].peer)
+          : std::wstring();
+
+  ListView_DeleteAllItems(state.peer_list);
+  for (std::size_t index = 0; index < view.peers.size(); ++index) {
+    const auto& peer = view.peers[index];
+    LVITEMW item{};
+    item.mask = LVIF_TEXT | LVIF_PARAM;
+    item.iItem = static_cast<int>(index);
+    const std::wstring name =
+        widen(peer.name.empty() ? peer.peer : peer.name + "@" + peer.channel);
+    item.pszText = const_cast<wchar_t*>(name.c_str());
+    item.lParam = static_cast<LPARAM>(index);
+    ListView_InsertItem(state.peer_list, &item);
+    set_sub_item(state.peer_list, static_cast<int>(index), 1,
+                 widen(peer.peer));
+    set_sub_item(state.peer_list, static_cast<int>(index), 2,
+                 peer.handshaked ? L"已认证" : L"握手中");
+  }
+  state.selected_peer = -1;
+  if (!previous.empty()) {
+    for (std::size_t index = 0; index < view.peers.size(); ++index) {
+      if (widen(view.peers[index].peer) != previous) continue;
+      state.selected_peer = static_cast<int>(index);
+      ListView_SetItemState(state.peer_list, state.selected_peer,
+                            LVIS_SELECTED | LVIS_FOCUSED,
+                            LVIS_SELECTED | LVIS_FOCUSED);
+      break;
+    }
+  }
+  state.updating_peers = false;
 }
 
 // ---- applying a view ------------------------------------------------------
 
-std::wstring counter_text(const application::NetView& view) {
+std::wstring counter_text(const application::NetView& view, double rate_in,
+                          double rate_out, int selected_peer) {
   std::wstring text;
   text += L"  对端 ";
   text += std::to_wstring(view.peers.size());
@@ -240,10 +350,19 @@ std::wstring counter_text(const application::NetView& view) {
   text += widen(foundation::format_size(view.bytes_in));
   text += L" ↑";
   text += widen(foundation::format_size(view.bytes_out));
-  text += L"  帧 ";
+  text += L"  速率 ↓";
+  text += widen(foundation::format_size(static_cast<std::uint64_t>(rate_in)));
+  text += L"/s ↑";
+  text += widen(foundation::format_size(static_cast<std::uint64_t>(rate_out)));
+  text += L"/s  帧 ";
   text += std::to_wstring(view.frames_in);
   text += L"/";
   text += std::to_wstring(view.frames_out);
+  if (selected_peer >= 0 &&
+      static_cast<std::size_t>(selected_peer) < view.peers.size()) {
+    text += L"  目标 ";
+    text += widen(view.peers[static_cast<std::size_t>(selected_peer)].peer);
+  }
   if (!view.transfers.empty()) {
     const auto& transfer = view.transfers.front();
     text += L"  文件 ";
@@ -260,8 +379,31 @@ std::wstring counter_text(const application::NetView& view) {
 }
 
 void apply_view(ViewState& state, const application::NetView& view) {
+  const auto now = std::chrono::steady_clock::now();
+  if (state.last_rate_time.time_since_epoch().count() != 0) {
+    const double seconds =
+        std::chrono::duration<double>(now - state.last_rate_time).count();
+    if (seconds > 0.0) {
+      const double in_delta = view.bytes_in >= state.last_bytes_in
+                                  ? static_cast<double>(view.bytes_in -
+                                                        state.last_bytes_in)
+                                  : 0.0;
+      const double out_delta = view.bytes_out >= state.last_bytes_out
+                                   ? static_cast<double>(view.bytes_out -
+                                                         state.last_bytes_out)
+                                   : 0.0;
+      // A little smoothing keeps the label readable without hiding bursts.
+      state.rate_in = state.rate_in * 0.6 + (in_delta / seconds) * 0.4;
+      state.rate_out = state.rate_out * 0.6 + (out_delta / seconds) * 0.4;
+    }
+  }
+  state.last_rate_time = now;
+  state.last_bytes_in = view.bytes_in;
+  state.last_bytes_out = view.bytes_out;
+
   std::wstring status = widen(view.status_text);
-  status += counter_text(view);
+  status += counter_text(view, state.rate_in, state.rate_out,
+                         state.selected_peer);
   if (!view.name.empty()) {
     status += L"  身份 ";
     status += widen(view.name);
@@ -285,6 +427,7 @@ void apply_view(ViewState& state, const application::NetView& view) {
   set_text(state.http_status, http);
 
   append_log(state, view.log);
+  apply_peers(state, view);
 
   // A client that gave up needs a visible cue beyond the log.
   EnableWindow(state.stop, view.transport != application::TransportKind::kNone
@@ -330,13 +473,21 @@ void layout(ViewState& state, int width, int height) {
   MoveWindow(state.channel, kMargin + 238, 38, 150, 22, TRUE);
   MoveWindow(state.token_label, kMargin + 398, 42, 44, 18, TRUE);
   MoveWindow(state.token, kMargin + 442, 38, 200, 22, TRUE);
+  MoveWindow(state.log_search_label, kMargin + 654, 42, 44, 18, TRUE);
+  MoveWindow(state.log_search, kMargin + 698, 38,
+             std::max(content - 698, 80), 22, TRUE);
 
   // Row 2: status line.
   MoveWindow(state.status, kMargin, 68, content, 20, TRUE);
 
-  // Log list fills the middle.
+  // Log list and peer list fill the middle.
   const int log_height = std::max(height - kLogTop - kBottomRows, 60);
-  MoveWindow(state.log, kMargin, kLogTop, content, log_height, TRUE);
+  const int peers_width = std::min(220, std::max(content / 3, 140));
+  const int log_width = std::max(content - peers_width - 8, 200);
+  MoveWindow(state.log, kMargin, kLogTop, log_width, log_height, TRUE);
+  const int peers_x = kMargin + log_width + 8;
+  MoveWindow(state.peer_label, peers_x, kLogTop - 18, peers_width, 18, TRUE);
+  MoveWindow(state.peer_list, peers_x, kLogTop, peers_width, log_height, TRUE);
 
   // Send row.
   const int send_y = kLogTop + log_height + 8;
@@ -411,6 +562,8 @@ void create_children(ViewState& state) {
   state.token = make_edit(state, L"", kTokenEdit);
 
   state.status = make_label(state, L"未连接", kStatusLabel);
+  state.log_search_label = make_label(state, L"过滤", kLogSearchLabel);
+  state.log_search = make_edit(state, L"", kLogSearchEdit);
 
   state.log = CreateWindowExW(
       WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
@@ -433,6 +586,25 @@ void create_children(ViewState& state) {
     column.cx = columns[index].width;
     column.iSubItem = index;
     ListView_InsertColumn(state.log, index, &column);
+  }
+
+  state.peer_label = make_label(state, L"对端（可单选）", kPeerLabel);
+  state.peer_list = CreateWindowExW(
+      WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+      WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+      0, 0, 100, 100, state.window,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPeerList)), instance,
+      nullptr);
+  ListView_SetExtendedListViewStyle(
+      state.peer_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+  const Column peer_columns[] = {{L"名称", 92}, {L"地址", 100}, {L"状态", 54}};
+  for (int index = 0; index < 3; ++index) {
+    LVCOLUMNW column{};
+    column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+    column.pszText = const_cast<wchar_t*>(peer_columns[index].title);
+    column.cx = peer_columns[index].width;
+    column.iSubItem = index;
+    ListView_InsertColumn(state.peer_list, index, &column);
   }
 
   state.send_label = make_label(state, L"发送", kSendLabel);
@@ -458,7 +630,9 @@ void create_children(ViewState& state) {
   const HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
   for (HWND control : {state.transport, state.host, state.port, state.name,
                        state.channel, state.start, state.stop, state.drop,
-                       state.file_button, state.log, state.send,
+                       state.file_button, state.log, state.peer_list,
+                       state.peer_label, state.log_search,
+                       state.log_search_label, state.send,
                        state.send_button, state.token,
                        state.token_label, state.http_method, state.http_url,
                        state.http_button,
@@ -485,6 +659,78 @@ void report(ViewState& state, const foundation::Result<void>& result,
   message += widen(result.error().message);
   MessageBoxW(state.window, message.c_str(), L"网络控制台",
               MB_OK | MB_ICONWARNING);
+}
+
+std::filesystem::path config_path() {
+  const auto directory = foundation::executable_dir();
+  if (directory) return directory.value() / "net_console.ini";
+  return std::filesystem::path("net_console.ini");
+}
+
+void save_config(ViewState& state) {
+  foundation::Config config;
+  config.set("transport",
+             std::to_string(static_cast<int>(SendMessageW(
+                 state.transport, CB_GETCURSEL, 0, 0))));
+  config.set("host", narrow(get_text(state.host)));
+  config.set("port", narrow(get_text(state.port)));
+  config.set("name", narrow(get_text(state.name)));
+  config.set("channel", narrow(get_text(state.channel)));
+  config.set("token", narrow(get_text(state.token)));
+  config.set("http_method",
+             std::to_string(static_cast<int>(SendMessageW(
+                 state.http_method, CB_GETCURSEL, 0, 0))));
+  config.set("http_url", narrow(get_text(state.http_url)));
+  (void)config.save(config_path());
+}
+
+void load_config(ViewState& state) {
+  auto loaded = foundation::Config::load(config_path());
+  if (!loaded) return;
+  const foundation::Config& config = loaded.value();
+  const auto transport = config.get_int("transport");
+  if (transport && transport.value() >= 0 &&
+      transport.value() < kTransportCount) {
+    SendMessageW(state.transport, CB_SETCURSEL,
+                 static_cast<WPARAM>(transport.value()), 0);
+  }
+  set_text(state.host, widen(config.get("host", narrow(get_text(state.host)))));
+  set_text(state.port, widen(config.get("port", narrow(get_text(state.port)))));
+  set_text(state.name, widen(config.get("name", narrow(get_text(state.name)))));
+  set_text(state.channel,
+           widen(config.get("channel", narrow(get_text(state.channel)))));
+  set_text(state.token, widen(config.get("token", narrow(get_text(state.token)))));
+  set_text(state.http_url,
+           widen(config.get("http_url", narrow(get_text(state.http_url)))));
+  const auto method = config.get_int("http_method");
+  if (method && method.value() >= 0 && method.value() < kHttpMethodCount) {
+    SendMessageW(state.http_method, CB_SETCURSEL,
+                 static_cast<WPARAM>(method.value()), 0);
+  }
+  refresh_field_labels(state);
+}
+
+void export_log(ViewState& state) {
+  wchar_t buffer[MAX_PATH] = L"net-console-log.txt";
+  OPENFILENAMEW dialog{};
+  dialog.lStructSize = sizeof(dialog);
+  dialog.hwndOwner = state.window;
+  dialog.lpstrFilter = L"文本文件\0*.txt\0所有文件\0*.*\0";
+  dialog.lpstrFile = buffer;
+  dialog.nMaxFile = MAX_PATH;
+  dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+  if (GetSaveFileNameW(&dialog) == 0) return;
+  std::ofstream output(std::filesystem::path(buffer), std::ios::out |
+                                                          std::ios::trunc);
+  if (!output.is_open()) {
+    MessageBoxW(state.window, L"无法写入日志文件", L"网络控制台",
+                MB_OK | MB_ICONWARNING);
+    return;
+  }
+  for (const auto& line : state.all_lines) {
+    output << line.time_text << " [" << log_kind_text(line.kind) << "] "
+           << line.text << '\n';
+  }
 }
 
 void do_start(ViewState& state) {
@@ -542,6 +788,9 @@ void do_send(ViewState& state) {
     } else {
       sent = state.console->send_text(text);
     }
+  } else if (state.selected_peer >= 0) {
+    sent = state.console->send_text_to(
+        static_cast<std::size_t>(state.selected_peer), text);
   } else {
     sent = state.console->send_text(text);
   }
@@ -579,10 +828,19 @@ void do_send_file(ViewState& state) {
   dialog.nMaxFile = MAX_PATH;
   dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
   if (GetOpenFileNameW(&dialog) == 0) return;
-  report(state, state.console->send_file(narrow(buffer)), L"发送文件");
+  const foundation::Result<void> result =
+      state.selected_peer >= 0
+          ? state.console->send_file_to(
+                static_cast<std::size_t>(state.selected_peer), narrow(buffer))
+          : state.console->send_file(narrow(buffer));
+  report(state, result, L"发送文件");
 }
 
 void handle_command(ViewState& state, int command, WORD notification) {
+  if (command == kLogSearchEdit && notification == EN_CHANGE) {
+    rebuild_log(state);
+    return;
+  }
   if (command == kTransportCombo && notification == CBN_SELCHANGE) {
     refresh_field_labels(state);
     return;
@@ -597,7 +855,11 @@ void handle_command(ViewState& state, int command, WORD notification) {
       if (state.console != nullptr) state.console->stop();
       break;
     case kDropButton:
-      if (state.console != nullptr) state.console->drop_peer(0);
+      if (state.console != nullptr) {
+        state.console->drop_peer(state.selected_peer >= 0
+                                     ? static_cast<std::size_t>(state.selected_peer)
+                                     : 0U);
+      }
       break;
     case kSendButton:
       do_send(state);
@@ -610,7 +872,18 @@ void handle_command(ViewState& state, int command, WORD notification) {
       do_send_file(state);
       break;
     case kMenuClearLog:
+      state.all_lines.clear();
+      state.last_log_seq = 0;
       if (state.log != nullptr) ListView_DeleteAllItems(state.log);
+      break;
+    case kMenuSaveConfig:
+      save_config(state);
+      break;
+    case kMenuLoadConfig:
+      load_config(state);
+      break;
+    case kMenuExportLog:
+      export_log(state);
       break;
     case kMenuExit:
       PostMessageW(state.window, WM_CLOSE, 0, 0);
@@ -629,6 +902,21 @@ void handle_command(ViewState& state, int command, WORD notification) {
 }
 
 // ---- window procedure -----------------------------------------------------
+
+void handle_peer_notify(ViewState& state, NMHDR& header) {
+  if (state.updating_peers || header.idFrom != kPeerList) return;
+  if (header.code == NM_CLICK || header.code == LVN_ITEMCHANGED) {
+    if (header.code == NM_CLICK) {
+      const auto& click = reinterpret_cast<NMITEMACTIVATE&>(header);
+      if (click.iItem >= 0) state.selected_peer = click.iItem;
+    } else {
+      const auto& changed = reinterpret_cast<NMLISTVIEW&>(header);
+      if ((changed.uNewState & LVIS_SELECTED) != 0 && changed.iItem >= 0) {
+        state.selected_peer = changed.iItem;
+      }
+    }
+  }
+}
 
 void handle_notify(NMHDR& header, LRESULT* result) {
   if (header.idFrom != kLogList || header.code != NM_CUSTOMDRAW) return;
@@ -691,8 +979,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
       return 0;
     case WM_NOTIFY:
       if (state != nullptr) {
+        auto& header = *reinterpret_cast<NMHDR*>(lparam);
+        handle_peer_notify(*state, header);
         LRESULT result = 0;
-        handle_notify(*reinterpret_cast<NMHDR*>(lparam), &result);
+        handle_notify(header, &result);
         return result;
       }
       return 0;
@@ -704,6 +994,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam,
       return 0;
     }
     case WM_DESTROY: {
+      if (state != nullptr) save_config(*state);
       // Drain any view copies still queued so nothing leaks on close.
       MSG pending{};
       while (PeekMessageW(&pending, window, kViewMessage, kViewMessage,
@@ -744,7 +1035,11 @@ int run_net_console(application::NetConsole& console,
   HMENU menu = CreateMenu();
   HMENU file_menu = CreatePopupMenu();
   AppendMenuW(file_menu, MF_STRING, kMenuSendFile, L"发送文件...");
+  AppendMenuW(file_menu, MF_STRING, kMenuExportLog, L"导出日志...");
   AppendMenuW(file_menu, MF_STRING, kMenuClearLog, L"清空日志");
+  AppendMenuW(file_menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(file_menu, MF_STRING, kMenuSaveConfig, L"保存配置");
+  AppendMenuW(file_menu, MF_STRING, kMenuLoadConfig, L"加载配置");
   AppendMenuW(file_menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(file_menu, MF_STRING, kMenuExit, L"退出");
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file_menu), L"文件");
@@ -779,6 +1074,7 @@ int run_net_console(application::NetConsole& console,
       delete copy;
     }
   });
+  load_config(state);
   apply_view(state, console.view());
 
   MSG message{};

@@ -142,6 +142,9 @@ class NetConsole final {
  public:
   using ViewHandler = std::function<void(const NetView&)>;
 
+  // Sentinel for the broadcast overloads send_text()/send_file().
+  static constexpr std::size_t kAllPeers = static_cast<std::size_t>(-1);
+
   explicit NetConsole(foundation::LoggerPtr logger = nullptr);
   ~NetConsole();
 
@@ -170,10 +173,14 @@ class NetConsole final {
   // --- messaging -----------------------------------------------------------
   // Sends a chat frame to every live peer. Queued, never blocks the caller.
   foundation::Result<void> send_text(std::string text);
+  // Sends only to the peer at `index` in NetView::peers. kAllPeers broadcasts.
+  foundation::Result<void> send_text_to(std::size_t index, std::string text);
 
   // Queues a binary transfer to every handshaked peer in the local channel.
   // Reading and hashing happen on a worker, so the caller never blocks on I/O.
   foundation::Result<void> send_file(std::string path);
+  // Sends only to the peer at `index` in NetView::peers. kAllPeers broadcasts.
+  foundation::Result<void> send_file_to(std::size_t index, std::string path);
 
   // Cancels a transfer by id (all peers with that id) and tells them to stop.
   void cancel_file(std::string transfer_id);
