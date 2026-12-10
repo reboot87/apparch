@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <ctime>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -21,6 +22,9 @@
 #include "domain/net/frame.hpp"
 #include "domain/net/heartbeat.hpp"
 #include "foundation/diagnostics/log_format.hpp"
+#include "foundation/system/file.hpp"
+#include "foundation/system/path.hpp"
+#include "foundation/text/checksum.hpp"
 #include "platform/http.hpp"
 #include "platform/socket.hpp"
 
@@ -78,6 +82,27 @@ constexpr int kConnectTimeoutMs = 3000;
 std::string local_endpoint_text(const std::string& host, std::uint16_t port) {
   if (host.empty()) return ":" + std::to_string(port);
   return platform::describe_endpoint({host, port});
+}
+
+// A peer controls the offered name, so only its base name is used and control
+// characters never reach the filesystem. A plain ".." becomes a safe fallback
+// rather than a parent-directory reference.
+std::string safe_file_name(std::string name) {
+  for (char& c : name) {
+    if (c == '\\') c = '/';
+    if (static_cast<unsigned char>(c) < 0x20) c = '_';
+  }
+  const std::size_t slash = name.rfind('/');
+  if (slash != std::string::npos) name.erase(0, slash + 1);
+  if (name.empty() || name == "." || name == "..") return "download.bin";
+  return name;
+}
+
+std::atomic<std::uint64_t> g_next_transfer_id{1};
+
+std::string new_transfer_id() {
+  return std::to_string(static_cast<std::uint64_t>(now_ms())) + "-" +
+         std::to_string(g_next_transfer_id.fetch_add(1));
 }
 // One datagram must fit in a typical Ethernet MTU. The UDP transport does no
 // fragmentation or reassembly, so a larger message is rejected up front with a
@@ -180,6 +205,23 @@ struct NetConsole::Impl {
     std::string body;
   };
 
+  struct FileTransfer {
+    std::string id;
+    std::string name;
+    std::string peer;  // internal key: peer address + "/" + id
+    std::uint64_t size = 0;
+    std::uint64_t done = 0;
+    std::string sha256;
+    std::string state;
+    bool outbound = false;
+    std::string bytes;  // outbound payload or inbound accumulation
+  };
+
+  struct FileJob {
+    std::string path;
+    std::string name;
+  };
+
   foundation::LoggerPtr logger;
   // I/O-thread owned; configure() queues updates so no lock is needed here.
   NetConsoleConfig config;
@@ -199,6 +241,8 @@ struct NetConsole::Impl {
   // Shared secret. Guarded by `mutex` because the view thread can update it
   // while the I/O thread is composing handshakes.
   std::string access_token;
+  // Guarded by `mutex`: the view thread can change it while a transfer lands.
+  std::string download_directory = "incoming";
   std::atomic<TransportKind> kind{TransportKind::kNone};
 
   // --- I/O thread owned ---------------------------------------------------
@@ -239,6 +283,7 @@ struct NetConsole::Impl {
   platform::Endpoint udp_peer{};
   std::deque<NetLogLine> log_lines;
   std::uint64_t next_log_seq = 1;
+  std::vector<std::unique_ptr<FileTransfer>> transfers;
 
   // --- HTTP thread owned --------------------------------------------------
   std::vector<std::thread> http_threads;
@@ -253,7 +298,19 @@ struct NetConsole::Impl {
   int http_inflight = 0;
   std::string http_status_text;
 
-  explicit Impl(foundation::LoggerPtr log) : logger(std::move(log)) {}
+  // --- file worker --------------------------------------------------------
+  // Reading and hashing a large file must not stall the I/O thread. The
+  // worker only produces bytes; all protocol state stays on the I/O thread.
+  std::thread file_thread;
+  std::mutex file_mutex;
+  std::condition_variable file_cv;
+  std::deque<FileJob> file_jobs;
+  bool file_stop = false;
+
+  explicit Impl(foundation::LoggerPtr log) : logger(std::move(log)) {
+    auto base = foundation::executable_dir();
+    if (base) download_directory = (base.value() / "incoming").string();
+  }
 
   // ---- shared helpers ----------------------------------------------------
 
@@ -321,6 +378,17 @@ struct NetConsole::Impl {
       info.frames_out = peer->frames_out;
       info.handshaked = peer->handshaked;
       view.peers.push_back(std::move(info));
+    }
+    for (const auto& transfer : transfers) {
+      NetTransferInfo info;
+      info.id = transfer->id;
+      info.name = transfer->name;
+      info.peer = transfer->peer.substr(0, transfer->peer.rfind('/'));
+      info.size = transfer->size;
+      info.done = transfer->done;
+      info.outbound = transfer->outbound;
+      info.state = transfer->state;
+      view.transfers.push_back(std::move(info));
     }
     view.connected = !peers.empty();
 
@@ -708,6 +776,226 @@ struct NetConsole::Impl {
     broadcast_to_channel(sender, outgoing);
   }
 
+  // ---- binary transfer (I/O thread) -------------------------------------
+
+  static std::string transfer_key(const Peer& peer, const std::string& id) {
+    return peer.address + "/" + id;
+  }
+
+  FileTransfer* find_transfer(const std::string& key) {
+    for (auto& transfer : transfers) {
+      if (transfer->peer == key) return transfer.get();
+    }
+    return nullptr;
+  }
+
+  void erase_transfer(const std::string& key) {
+    for (auto it = transfers.begin(); it != transfers.end(); ++it) {
+      if ((*it)->peer == key) {
+        transfers.erase(it);
+        dirty = true;
+        return;
+      }
+    }
+  }
+
+  void send_file_ack(Peer& peer, const domain::Message& request,
+                     std::uint64_t offset, std::string_view outcome) {
+    domain::Message ack = make_message(domain::MessageKind::kFileAck);
+    ack.file_id = request.file_id;
+    ack.file_size = request.file_size;
+    ack.file_offset = offset;
+    ack.text.assign(outcome.begin(), outcome.end());
+    send_message(peer, ack);
+  }
+
+  void send_file_chunk(Peer& peer, FileTransfer& transfer,
+                       std::uint64_t offset) {
+    if (offset >= transfer.size) {
+      transfer.done = transfer.size;
+      transfer.state = "完成";
+      dirty = true;
+      log_line(LogKind::kOutbound, "文件发送完成 " + transfer.name);
+      return;
+    }
+    const std::size_t remaining =
+        static_cast<std::size_t>(transfer.size - offset);
+    const std::size_t length = std::min(config.file_chunk_bytes, remaining);
+    if (length == 0 || length + 256 > config.max_frame_bytes) {
+      transfer.state = "失败";
+      dirty = true;
+      log_line(LogKind::kError, "文件分块大小超过帧上限：" + transfer.name);
+      return;
+    }
+    domain::Message chunk = make_message(domain::MessageKind::kFileChunk);
+    chunk.file_id = transfer.id;
+    chunk.file_size = transfer.size;
+    chunk.file_offset = offset;
+    chunk.text.assign(transfer.bytes, static_cast<std::size_t>(offset), length);
+    if (!send_message(peer, chunk)) {
+      transfer.state = "失败";
+      dirty = true;
+      return;
+    }
+    transfer.done = offset + length;
+    dirty = true;
+  }
+
+  void begin_outbound_transfer(std::string id, std::string name,
+                               std::string bytes, std::string sha256) {
+    if (bytes.size() > config.max_file_bytes) {
+      log_line(LogKind::kError, "文件 " + name + " 超过 " +
+                                    std::to_string(config.max_file_bytes) +
+                                    " B 上限");
+      return;
+    }
+    bool any = false;
+    const std::string digest = sha256;
+    for (auto& peer : peers) {
+      if (!peer->handshaked) continue;
+      if (!peer->room.empty() && peer->room != display_channel) continue;
+      const std::string key = transfer_key(*peer, id);
+      erase_transfer(key);
+
+      auto transfer = std::make_unique<FileTransfer>();
+      transfer->id = id;
+      transfer->name = safe_file_name(name);
+      transfer->peer = key;
+      transfer->size = bytes.size();
+      transfer->sha256 = digest;
+      transfer->state = "等待接收";
+      transfer->outbound = true;
+      transfer->bytes = bytes;
+
+      domain::Message offer = make_message(domain::MessageKind::kFileOffer);
+      offer.file_id = id;
+      offer.file_name = transfer->name;
+      offer.file_size = transfer->size;
+      offer.file_sha256 = transfer->sha256;
+      offer.text = "binary";
+      if (!send_message(*peer, offer)) continue;
+      transfer->state = "发送中";
+      transfers.push_back(std::move(transfer));
+      any = true;
+    }
+    if (!any) {
+      log_line(LogKind::kError, "没有可发送文件的对端");
+      return;
+    }
+    log_line(LogKind::kOutbound, "文件已发出 " + name + " (" + id + ")");
+    dirty = true;
+  }
+
+  void handle_file_offer(Peer& peer, const domain::Message& message) {
+    if (message.file_id.empty() || message.file_sha256.size() != 64) {
+      log_line(LogKind::kError, "文件元信息不完整，忽略");
+      send_file_ack(peer, message, 0, "bad-offer");
+      return;
+    }
+    if (message.file_size > config.max_file_bytes) {
+      log_line(LogKind::kError,
+               "拒绝文件 " + safe_file_name(message.file_name) + "：" +
+                   std::to_string(message.file_size) + " B 超过上限");
+      send_file_ack(peer, message, 0, "too-large");
+      return;
+    }
+    const std::string key = transfer_key(peer, message.file_id);
+    if (find_transfer(key) != nullptr) {
+      send_file_ack(peer, message, 0, "duplicate");
+      return;
+    }
+    auto transfer = std::make_unique<FileTransfer>();
+    transfer->id = message.file_id;
+    transfer->name = safe_file_name(message.file_name);
+    transfer->peer = key;
+    transfer->size = message.file_size;
+    transfer->sha256 = message.file_sha256;
+    transfer->state = "接收中";
+    FileTransfer& created = *transfers.emplace_back(std::move(transfer));
+    log_line(LogKind::kInbound, "接收文件 " + created.name + " (" +
+                                    message.file_id + ")");
+    send_file_ack(peer, message, 0, "ok");
+    dirty = true;
+  }
+
+  void handle_file_chunk(Peer& peer, const domain::Message& message) {
+    FileTransfer* transfer = find_transfer(transfer_key(peer, message.file_id));
+    if (transfer == nullptr || transfer->outbound) {
+      log_line(LogKind::kError, "收到无对应邀请的文件分块，忽略");
+      send_file_ack(peer, message, 0, "no-offer");
+      return;
+    }
+    if (message.file_offset != transfer->done ||
+        message.text.size() > config.file_chunk_bytes ||
+        message.file_offset + message.text.size() > transfer->size) {
+      log_line(LogKind::kError, "文件分块偏移或长度错误：" + transfer->name);
+      send_file_ack(peer, message, transfer->done, "bad-chunk");
+      return;
+    }
+    transfer->bytes.append(message.text);
+    transfer->done = message.file_offset + message.text.size();
+    dirty = true;
+    if (transfer->done < transfer->size) {
+      send_file_ack(peer, message, transfer->done, "ok");
+      return;
+    }
+
+    const std::string digest = foundation::sha256(std::string_view(
+        transfer->bytes.data(), transfer->bytes.size())).hex();
+    if (digest != transfer->sha256) {
+      transfer->state = "失败";
+      log_line(LogKind::kError, "文件校验失败：" + transfer->name);
+      send_file_ack(peer, message, transfer->done, "sha256-mismatch");
+      return;
+    }
+    std::filesystem::path directory;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      directory = download_directory;
+    }
+    const std::filesystem::path target =
+        std::filesystem::path(directory) / transfer->name;
+    const auto written = foundation::atomic_write(target, transfer->bytes);
+    if (!written) {
+      transfer->state = "失败";
+      log_line(LogKind::kError,
+               "文件写入失败：" + written.error().message);
+      send_file_ack(peer, message, transfer->done, "write-failed");
+      return;
+    }
+    transfer->state = "完成";
+    log_line(LogKind::kInbound,
+             "文件接收完成 " + transfer->name + " -> " + target.string());
+    send_file_ack(peer, message, transfer->done, "ok");
+  }
+
+  void handle_file_ack(Peer& peer, const domain::Message& message) {
+    FileTransfer* transfer = find_transfer(transfer_key(peer, message.file_id));
+    if (transfer == nullptr || !transfer->outbound) return;
+    if (message.text != "ok" || message.file_offset != transfer->done) {
+      transfer->state = "失败";
+      dirty = true;
+      log_line(LogKind::kError, "文件传输被拒绝：" + transfer->name +
+                                    " (" + message.text + ")");
+      return;
+    }
+    if (message.file_offset >= transfer->size) {
+      transfer->done = transfer->size;
+      transfer->state = "完成";
+      dirty = true;
+      log_line(LogKind::kOutbound, "文件发送完成 " + transfer->name);
+      return;
+    }
+    send_file_chunk(peer, *transfer, message.file_offset);
+  }
+
+  void handle_file_cancel(Peer& peer, const domain::Message& message) {
+    const std::string key = transfer_key(peer, message.file_id);
+    if (find_transfer(key) == nullptr) return;
+    erase_transfer(key);
+    log_line(LogKind::kInfo, "对端取消文件传输 " + message.file_id);
+  }
+
   void handle_message(Peer& peer, const std::string& payload) {
     auto decoded = domain::decode_message(payload);
     if (!decoded) {
@@ -813,6 +1101,18 @@ struct NetConsole::Impl {
       case domain::MessageKind::kBye:
         log_line(LogKind::kInfo, who + " 已离开");
         peer.dead = true;
+        break;
+      case domain::MessageKind::kFileOffer:
+        handle_file_offer(peer, message);
+        break;
+      case domain::MessageKind::kFileChunk:
+        handle_file_chunk(peer, message);
+        break;
+      case domain::MessageKind::kFileAck:
+        handle_file_ack(peer, message);
+        break;
+      case domain::MessageKind::kFileCancel:
+        handle_file_cancel(peer, message);
         break;
       case domain::MessageKind::kUnknown:
         log_line(LogKind::kError, "未知消息类型，已忽略：" +
@@ -1114,6 +1414,8 @@ struct NetConsole::Impl {
     next_attempt_ms = 0;
     local_text.clear();
     has_udp_peer = false;
+    transfers.clear();
+    dirty = true;
     kind.store(TransportKind::kNone);
   }
 
@@ -1205,6 +1507,40 @@ struct NetConsole::Impl {
       wakeup.notify_one();
     }
   }
+
+  void run_file_worker() {
+    for (;;) {
+      FileJob job;
+      {
+        std::unique_lock<std::mutex> lock(file_mutex);
+        file_cv.wait(lock, [this] { return file_stop || !file_jobs.empty(); });
+        if (file_stop && file_jobs.empty()) return;
+        job = std::move(file_jobs.front());
+        file_jobs.pop_front();
+      }
+
+      const auto size = foundation::file_size(job.path);
+      if (size && size.value() > config.max_file_bytes) {
+        log_line(LogKind::kError, "文件 " + job.name + " 超过 " +
+                                      std::to_string(config.max_file_bytes) +
+                                      " B 上限，未发送");
+        continue;
+      }
+      auto bytes = foundation::read_file(job.path);
+      if (!bytes) {
+        log_line(LogKind::kError,
+                 "读取文件失败：" + bytes.error().message);
+        continue;
+      }
+      const std::string digest = foundation::sha256(bytes.value()).hex();
+      const std::string id = new_transfer_id();
+      // The I/O thread owns all transfer state; the worker only hands it a
+      // complete payload and digest.
+      post([this, id, job, bytes = std::move(bytes).take(), digest]() mutable {
+        begin_outbound_transfer(id, job.name, std::move(bytes), digest);
+      });
+    }
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -1221,9 +1557,17 @@ NetConsole::NetConsole(foundation::LoggerPtr logger)
   for (int index = 0; index < kHttpWorkers; ++index) {
     impl_->http_threads.emplace_back([this] { impl_->run_http(); });
   }
+  impl_->file_thread = std::thread([this] { impl_->run_file_worker(); });
 }
 
 NetConsole::~NetConsole() {
+  {
+    std::lock_guard<std::mutex> lock(impl_->file_mutex);
+    impl_->file_stop = true;
+  }
+  impl_->file_cv.notify_all();
+  if (impl_->file_thread.joinable()) impl_->file_thread.join();
+
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->stop_flag = true;
@@ -1449,6 +1793,59 @@ foundation::Result<void> NetConsole::send_text(std::string text) {
     impl.log_line(LogKind::kOutbound, one_line(text));
   });
   return {};
+}
+
+foundation::Result<void> NetConsole::send_file(std::string path) {
+  if (path.empty()) {
+    return foundation::Error(foundation::ErrorCode::kInvalidArgument,
+                             "send_file: 路径为空");
+  }
+  const std::filesystem::path file(path);
+  const std::string name = file.filename().string();
+  if (name.empty()) {
+    return foundation::Error(foundation::ErrorCode::kInvalidArgument,
+                             "send_file: 路径没有文件名");
+  }
+  Impl& impl = *impl_;
+  {
+    std::lock_guard<std::mutex> lock(impl.file_mutex);
+    impl.file_jobs.push_back(Impl::FileJob{std::move(path), safe_file_name(name)});
+  }
+  impl.file_cv.notify_one();
+  return {};
+}
+
+void NetConsole::cancel_file(std::string transfer_id) {
+  Impl& impl = *impl_;
+  impl.post([&impl, transfer_id = std::move(transfer_id)]() mutable {
+    for (auto& peer : impl.peers) {
+      if (!peer->channel || peer->channel->closed()) continue;
+      const std::string key = Impl::transfer_key(*peer, transfer_id);
+      if (impl.find_transfer(key) == nullptr) continue;
+      domain::Message cancel = impl.make_message(domain::MessageKind::kFileCancel);
+      cancel.file_id = transfer_id;
+      impl.send_message(*peer, cancel);
+    }
+    for (auto it = impl.transfers.begin(); it != impl.transfers.end();) {
+      if ((*it)->id == transfer_id) {
+        it = impl.transfers.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    impl.dirty = true;
+    impl.log_line(LogKind::kInfo, "已取消文件传输 " + transfer_id);
+  });
+}
+
+void NetConsole::set_download_directory(std::string directory) {
+  Impl& impl = *impl_;
+  {
+    std::lock_guard<std::mutex> lock(impl.mutex);
+    impl.download_directory = std::move(directory);
+    impl.dirty = true;
+  }
+  impl.wakeup.notify_one();
 }
 
 void NetConsole::drop_peer(std::size_t index) {

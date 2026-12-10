@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <commctrl.h>
+#include <commdlg.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -54,6 +55,7 @@ enum : int {
   kSendLabel = 1022,
   kTokenEdit = 1023,
   kTokenLabel = 1024,
+  kFileButton = 1025,
 };
 
 enum : int {
@@ -62,6 +64,7 @@ enum : int {
   kMenuStop = 2003,
   kMenuClearLog = 2004,
   kMenuAbout = 2005,
+  kMenuSendFile = 2006,
 };
 
 constexpr wchar_t kWindowClass[] = L"AppArchNetConsole";
@@ -101,6 +104,7 @@ struct ViewState {
   HWND start = nullptr;
   HWND stop = nullptr;
   HWND drop = nullptr;
+  HWND file_button = nullptr;
   HWND log = nullptr;
   HWND send = nullptr;
   HWND send_button = nullptr;
@@ -240,6 +244,18 @@ std::wstring counter_text(const application::NetView& view) {
   text += std::to_wstring(view.frames_in);
   text += L"/";
   text += std::to_wstring(view.frames_out);
+  if (!view.transfers.empty()) {
+    const auto& transfer = view.transfers.front();
+    text += L"  文件 ";
+    text += widen(transfer.name);
+    text += L" ";
+    text += std::to_wstring(transfer.done * 100 / std::max<std::uint64_t>(1, transfer.size));
+    text += L"% ";
+    text += widen(transfer.state);
+    if (view.transfers.size() > 1) {
+      text += L" (+" + std::to_wstring(view.transfers.size() - 1) + L")";
+    }
+  }
   return text;
 }
 
@@ -275,6 +291,7 @@ void apply_view(ViewState& state, const application::NetView& view) {
                                ? TRUE
                                : FALSE);
   EnableWindow(state.drop, view.connected ? TRUE : FALSE);
+  EnableWindow(state.file_button, view.connected ? TRUE : FALSE);
   EnableWindow(state.send_button, view.transport != application::TransportKind::kNone
                                       ? TRUE
                                       : FALSE);
@@ -304,6 +321,7 @@ void layout(ViewState& state, int width, int height) {
   MoveWindow(state.start, actions, 7, 62, 24, TRUE);
   MoveWindow(state.stop, actions + 68, 7, 62, 24, TRUE);
   MoveWindow(state.drop, actions + 136, 7, 62, 24, TRUE);
+  MoveWindow(state.file_button, actions + 204, 7, 62, 24, TRUE);
 
   // Row 1: identity.
   MoveWindow(state.name_label, kMargin, 42, 44, 18, TRUE);
@@ -383,6 +401,7 @@ void create_children(ViewState& state) {
   state.start = make_button(state, L"启动", kStartButton);
   state.stop = make_button(state, L"停止", kStopButton);
   state.drop = make_button(state, L"断开", kDropButton);
+  state.file_button = make_button(state, L"文件", kFileButton);
 
   state.name_label = make_label(state, L"名称", kNameLabel);
   state.name = make_edit(state, L"console", kNameEdit);
@@ -439,7 +458,8 @@ void create_children(ViewState& state) {
   const HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
   for (HWND control : {state.transport, state.host, state.port, state.name,
                        state.channel, state.start, state.stop, state.drop,
-                       state.log, state.send, state.send_button, state.token,
+                       state.file_button, state.log, state.send,
+                       state.send_button, state.token,
                        state.token_label, state.http_method, state.http_url,
                        state.http_button,
                        state.status, state.http_status, state.transport_label,
@@ -451,6 +471,7 @@ void create_children(ViewState& state) {
   refresh_field_labels(state);
   EnableWindow(state.stop, FALSE);
   EnableWindow(state.drop, FALSE);
+  EnableWindow(state.file_button, FALSE);
   EnableWindow(state.send_button, FALSE);
 }
 
@@ -547,6 +568,20 @@ void do_http(ViewState& state) {
   state.console->request_http(method, url, body);
 }
 
+void do_send_file(ViewState& state) {
+  if (state.console == nullptr) return;
+  wchar_t buffer[MAX_PATH] = L"";
+  OPENFILENAMEW dialog{};
+  dialog.lStructSize = sizeof(dialog);
+  dialog.hwndOwner = state.window;
+  dialog.lpstrFilter = L"所有文件\0*.*\0";
+  dialog.lpstrFile = buffer;
+  dialog.nMaxFile = MAX_PATH;
+  dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+  if (GetOpenFileNameW(&dialog) == 0) return;
+  report(state, state.console->send_file(narrow(buffer)), L"发送文件");
+}
+
 void handle_command(ViewState& state, int command, WORD notification) {
   if (command == kTransportCombo && notification == CBN_SELCHANGE) {
     refresh_field_labels(state);
@@ -569,6 +604,10 @@ void handle_command(ViewState& state, int command, WORD notification) {
       break;
     case kHttpButton:
       do_http(state);
+      break;
+    case kFileButton:
+    case kMenuSendFile:
+      do_send_file(state);
       break;
     case kMenuClearLog:
       if (state.log != nullptr) ListView_DeleteAllItems(state.log);
@@ -704,6 +743,7 @@ int run_net_console(application::NetConsole& console,
 
   HMENU menu = CreateMenu();
   HMENU file_menu = CreatePopupMenu();
+  AppendMenuW(file_menu, MF_STRING, kMenuSendFile, L"发送文件...");
   AppendMenuW(file_menu, MF_STRING, kMenuClearLog, L"清空日志");
   AppendMenuW(file_menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(file_menu, MF_STRING, kMenuExit, L"退出");

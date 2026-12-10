@@ -48,6 +48,22 @@ std::vector<std::string_view> split_header(std::string_view header) {
 
 // Strict signed decimal parse. Rejects empty input, signs without digits and
 // trailing garbage, so "12abc" cannot silently become 12.
+bool parse_uint64(std::string_view text, std::uint64_t* out) noexcept {
+  if (out == nullptr || text.empty()) return false;
+  std::uint64_t value = 0;
+  for (const char c : text) {
+    if (c < '0' || c > '9') return false;
+    const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+    if (value > (UINT64_MAX - digit) / 10U) {
+      value = UINT64_MAX;
+      continue;
+    }
+    value = value * 10U + digit;
+  }
+  *out = value;
+  return true;
+}
+
 bool parse_int64(std::string_view text, std::int64_t* out) noexcept {
   if (out == nullptr || text.empty()) return false;
   std::size_t index = 0;
@@ -85,6 +101,10 @@ const char* to_string(MessageKind kind) noexcept {
     case MessageKind::kChat:    return "chat";
     case MessageKind::kNotice:  return "notice";
     case MessageKind::kBye:     return "bye";
+    case MessageKind::kFileOffer:  return "file_offer";
+    case MessageKind::kFileChunk:  return "file_chunk";
+    case MessageKind::kFileAck:    return "file_ack";
+    case MessageKind::kFileCancel: return "file_cancel";
   }
   return "unknown";
 }
@@ -97,6 +117,10 @@ MessageKind parse_message_kind(std::string_view token) noexcept {
   if (token == "chat")    return MessageKind::kChat;
   if (token == "notice")  return MessageKind::kNotice;
   if (token == "bye")     return MessageKind::kBye;
+  if (token == "file_offer")  return MessageKind::kFileOffer;
+  if (token == "file_chunk")  return MessageKind::kFileChunk;
+  if (token == "file_ack")    return MessageKind::kFileAck;
+  if (token == "file_cancel") return MessageKind::kFileCancel;
   return MessageKind::kUnknown;
 }
 
@@ -166,6 +190,26 @@ std::string encode_message(const Message& message) {
     out += std::to_string(message.stamp_ms);
   }
   if (message.system) out += " sys=1";
+  if (!message.file_id.empty()) {
+    out += " fid=";
+    out += escape_header_value(message.file_id);
+  }
+  if (!message.file_name.empty()) {
+    out += " fname=";
+    out += escape_header_value(message.file_name);
+  }
+  if (message.file_size != 0) {
+    out += " fsize=";
+    out += std::to_string(message.file_size);
+  }
+  if (message.file_offset != 0) {
+    out += " off=";
+    out += std::to_string(message.file_offset);
+  }
+  if (!message.file_sha256.empty()) {
+    out += " sha=";
+    out += escape_header_value(message.file_sha256);
+  }
 
   out.push_back('\n');
   out += message.text;
@@ -226,6 +270,26 @@ foundation::Result<Message> decode_message(std::string_view wire) {
                                  "decode_message: ts is not an integer: '" +
                                      decoded + "'");
       }
+    } else if (key == "fid") {
+      message.file_id = decoded;
+    } else if (key == "fname") {
+      message.file_name = decoded;
+    } else if (key == "fsize") {
+      if (!parse_uint64(decoded, &message.file_size)) {
+        return foundation::Error(foundation::ErrorCode::kFormat,
+                                 "decode_message: fsize is not an unsigned "
+                                 "integer: '" +
+                                     decoded + "'");
+      }
+    } else if (key == "off") {
+      if (!parse_uint64(decoded, &message.file_offset)) {
+        return foundation::Error(foundation::ErrorCode::kFormat,
+                                 "decode_message: off is not an unsigned "
+                                 "integer: '" +
+                                     decoded + "'");
+      }
+    } else if (key == "sha") {
+      message.file_sha256 = decoded;
     }
     // Unknown keys are ignored on purpose: a newer peer may add fields and an
     // older build must still understand the message.

@@ -8,6 +8,8 @@
 #include "domain/net/heartbeat.hpp"
 #include "domain/net/protocol.hpp"
 #include "foundation/diagnostics/test.hpp"
+#include "foundation/system/file.hpp"
+#include "foundation/text/checksum.hpp"
 #include "platform/socket.hpp"
 
 #ifdef _WIN32
@@ -19,6 +21,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -280,6 +283,31 @@ APPARCH_TEST_CASE("protocol rejects malformed envelopes and ignores new keys") {
   APPARCH_CHECK(decoded.ok());
   APPARCH_CHECK_EQ(decoded.value().kind, domain::MessageKind::kNotice);
   APPARCH_CHECK_EQ(decoded.value().text, std::string("server restarting"));
+}
+
+APPARCH_TEST_CASE("protocol carries binary file chunks and metadata") {
+  domain::Message chunk;
+  chunk.kind = domain::MessageKind::kFileChunk;
+  chunk.file_id = "f-42";
+  chunk.file_name = "报告 2026.bin";
+  chunk.file_size = 4096;
+  chunk.file_offset = 1024;
+  chunk.file_sha256 = std::string(64, 'a');
+  chunk.text.assign("\0\x01\x02\n\xFF", 5);
+
+  const auto decoded = domain::decode_message(domain::encode_message(chunk));
+  APPARCH_CHECK(decoded.ok());
+  APPARCH_CHECK_EQ(decoded.value().kind, domain::MessageKind::kFileChunk);
+  APPARCH_CHECK_EQ(decoded.value().file_id, std::string("f-42"));
+  APPARCH_CHECK_EQ(decoded.value().file_name, std::string("报告 2026.bin"));
+  APPARCH_CHECK_EQ(decoded.value().file_size, std::uint64_t(4096));
+  APPARCH_CHECK_EQ(decoded.value().file_offset, std::uint64_t(1024));
+  APPARCH_CHECK_EQ(decoded.value().file_sha256, std::string(64, 'a'));
+  APPARCH_CHECK_EQ(decoded.value().text.size(), std::size_t(5));
+  APPARCH_CHECK_EQ(static_cast<unsigned char>(decoded.value().text[0]), 0U);
+  APPARCH_CHECK_EQ(static_cast<unsigned char>(decoded.value().text[4]), 255U);
+  APPARCH_CHECK(!domain::decode_message("v1 kind=file_chunk fsize=-1\n").ok());
+  APPARCH_CHECK(!domain::decode_message("v1 kind=file_ack off=1x\n").ok());
 }
 
 // --- platform/socket.hpp ----------------------------------------------------
@@ -858,4 +886,66 @@ APPARCH_TEST_CASE("named pipe server accepts several clients from its pool") {
   if (a.connection) a.connection->close();
   if (b.connection) b.connection->close();
   served.value()->close();
+}
+
+APPARCH_TEST_CASE("console streams a verified binary file between peers") {
+  const std::filesystem::path root =
+      std::filesystem::temp_directory_path() /
+      ("apparch-file-" + std::to_string(
+          static_cast<unsigned long long>(std::chrono::steady_clock::now()
+                                              .time_since_epoch()
+                                              .count())));
+  std::string payload;
+  payload.reserve(257);
+  for (int index = 0; index < 257; ++index) {
+    payload.push_back(static_cast<char>((index * 37 + 11) & 0xFF));
+  }
+  const std::filesystem::path source = root / "source" / "sample.bin";
+  APPARCH_CHECK(foundation::write_file(source, payload).ok());
+
+  application::NetConsoleConfig config;
+  config.file_chunk_bytes = 31;  // force several acknowledged chunks
+  config.max_file_bytes = 1U << 20;
+
+  {
+    application::NetConsole server;
+    application::NetConsole client;
+    server.configure(config);
+    client.configure(config);
+    server.set_token("file-secret");
+    client.set_token("file-secret");
+    server.set_download_directory((root / "received").string());
+
+    APPARCH_CHECK(server.listen_tcp(0).ok());
+    APPARCH_CHECK(wait_for(
+        [&server] { return bound_port(server.view().local_text) != 0; },
+        2000));
+    const std::uint16_t port = bound_port(server.view().local_text);
+    APPARCH_CHECK(port != 0);
+    APPARCH_CHECK(client.connect_tcp("127.0.0.1", port).ok());
+    APPARCH_CHECK(wait_for(
+        [&] { return all_handshaked(server.view(), 1) &&
+                     all_handshaked(client.view(), 1); },
+        5000));
+
+    APPARCH_CHECK(client.send_file(source.string()).ok());
+    const auto completed = [](const application::NetView& view) {
+      for (const auto& transfer : view.transfers) {
+        if (transfer.state == "完成" && transfer.size == 257) return true;
+      }
+      return false;
+    };
+    APPARCH_CHECK(wait_for([&] { return completed(server.view()); }, 8000));
+    if (!completed(server.view())) return;
+    APPARCH_CHECK(wait_for([&] { return completed(client.view()); }, 8000));
+
+    const auto received = foundation::read_file(root / "received" / "sample.bin");
+    APPARCH_CHECK(received.ok());
+    if (received.ok()) APPARCH_CHECK_EQ(received.value(), payload);
+    server.stop();
+    client.stop();
+  }
+
+  std::error_code ignored;
+  std::filesystem::remove_all(root, ignored);
 }

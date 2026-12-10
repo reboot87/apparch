@@ -36,6 +36,11 @@ struct NetConsoleConfig {
   std::size_t max_datagram_bytes = 1200;
   std::size_t max_frame_bytes = 1U << 20;
   std::size_t max_outbound_bytes = 4U << 20;
+  // Binary transfers are acknowledged one chunk at a time, so a large file
+  // never fills the bounded outbound queue. The receiver buffers one complete
+  // file before verifying its SHA-256 and writing it out.
+  std::size_t max_file_bytes = 64U << 20;
+  std::size_t file_chunk_bytes = 32U << 10;
   // UDP datagrams carry the same handshake token. Receivers drop unmatched
   // datagrams unless this is disabled for an open test channel.
   bool udp_require_token = true;
@@ -67,6 +72,19 @@ struct NetPeerInfo {
   bool handshaked = false;
 };
 
+// One in-flight or recently finished binary transfer. `done` is bytes sent or
+// received, depending on `outbound`; the console removes nothing until the
+// next transfer with the same id starts or the user cancels it.
+struct NetTransferInfo {
+  std::string id;
+  std::string name;
+  std::string peer;
+  std::uint64_t size = 0;
+  std::uint64_t done = 0;
+  bool outbound = false;
+  std::string state;  // "发送中", "接收中", "完成", "失败", "已取消"
+};
+
 // Everything a view needs to paint the console. Filled by the console, copied
 // under its lock; a view assigns fields to widgets and never queries the
 // console for state.
@@ -87,6 +105,7 @@ struct NetView {
   std::uint64_t frames_in = 0;
   std::uint64_t frames_out = 0;
   std::vector<NetPeerInfo> peers;
+  std::vector<NetTransferInfo> transfers;
   std::vector<NetLogLine> log;
   bool http_busy = false;
   std::string http_status_text;
@@ -137,6 +156,17 @@ class NetConsole final {
   // --- messaging -----------------------------------------------------------
   // Sends a chat frame to every live peer. Queued, never blocks the caller.
   foundation::Result<void> send_text(std::string text);
+
+  // Queues a binary transfer to every handshaked peer in the local channel.
+  // Reading and hashing happen on a worker, so the caller never blocks on I/O.
+  foundation::Result<void> send_file(std::string path);
+
+  // Cancels a transfer by id (all peers with that id) and tells them to stop.
+  void cancel_file(std::string transfer_id);
+
+  // Directory for received files. The base name of the offered file is kept;
+  // path separators from the sender are discarded.
+  void set_download_directory(std::string directory);
 
   // Drops the peer at `index` in NetView::peers. Out-of-range is ignored.
   void drop_peer(std::size_t index);

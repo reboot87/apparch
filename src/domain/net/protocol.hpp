@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -43,6 +44,12 @@ enum class MessageKind {
   kNotice,
   // Clean shutdown.
   kBye,
+  // Binary transfer envelope. file_offer and file_ack have a text body;
+  // file_chunk puts raw bytes after the header newline.
+  kFileOffer,
+  kFileChunk,
+  kFileAck,
+  kFileCancel,
 };
 
 // Stable lowercase token used on the wire and in logs. Never localised.
@@ -64,7 +71,16 @@ struct Message {
   // able to make a client treat its own text as a system line.
   bool system = false;
   std::int64_t stamp_ms = 0;
-  std::string text;     // body: chat line, notice, ping note, ...
+  // file_id correlates the messages of one transfer; file_size and
+  // file_offset are byte counts. file_sha256 is lower-case hex and only
+  // appears on file_offer.
+  std::string file_id;
+  std::string file_name;
+  std::uint64_t file_size = 0;
+  std::uint64_t file_offset = 0;
+  std::string file_sha256;
+  // body: chat line, notice, ping note, or raw bytes for file_chunk.
+  std::string text;
 };
 
 // Serialises a message. Never fails: every byte sequence is encodable because
