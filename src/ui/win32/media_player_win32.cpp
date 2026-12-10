@@ -162,9 +162,9 @@ class VideoRenderer final {
     }
     RECT area{};
     GetClientRect(hwnd_, &area);
-    const double width = static_cast<double>(area.right);
-    const double height = static_cast<double>(area.bottom);
-    if (width <= 0.0 || height <= 0.0) return;
+    const float width = static_cast<float>(area.right);
+    const float height = static_cast<float>(area.bottom);
+    if (width <= 0.0F || height <= 0.0F) return;
     const float black[4] = {0.0F, 0.0F, 0.0F, 1.0F};
     context_->OMSetRenderTargets(1, render_target_.GetAddressOf(), nullptr);
     context_->ClearRenderTargetView(render_target_.Get(), black);
@@ -174,15 +174,15 @@ class VideoRenderer final {
     viewport.Height = height;
     viewport.MinDepth = 0.0F;
     viewport.MaxDepth = 1.0F;
-    const double source_ratio =
-        static_cast<double>(texture_width_) / texture_height_;
-    const double target_ratio = width / height;
+    const float source_ratio =
+        static_cast<float>(texture_width_) / static_cast<float>(texture_height_);
+    const float target_ratio = width / height;
     if (source_ratio > target_ratio) {
       viewport.Height = width / source_ratio;
-      viewport.TopLeftY = static_cast<FLOAT>((height - viewport.Height) / 2.0);
+      viewport.TopLeftY = (height - viewport.Height) / 2.0F;
     } else {
       viewport.Width = height * source_ratio;
-      viewport.TopLeftX = static_cast<FLOAT>((width - viewport.Width) / 2.0);
+      viewport.TopLeftX = (width - viewport.Width) / 2.0F;
     }
     context_->RSSetViewports(1, &viewport);
 
@@ -727,7 +727,8 @@ void save_bitmap_bmp(HBITMAP bitmap, const wchar_t* path) {
   }
   BITMAPFILEHEADER header{};
   header.bfType = 0x4D42;
-  header.bfSize = sizeof(header) + sizeof(info.bmiHeader) + pixels.size();
+  header.bfSize = static_cast<DWORD>(sizeof(header) + sizeof(info.bmiHeader) +
+                                     pixels.size());
   header.bfOffBits = sizeof(header) + sizeof(info.bmiHeader);
   HANDLE file = ::CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
