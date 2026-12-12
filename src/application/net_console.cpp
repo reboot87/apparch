@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "domain/net/backoff.hpp"
+#include "domain/net/fragment.hpp"
 #include "domain/net/frame.hpp"
 #include "domain/net/heartbeat.hpp"
 #include "foundation/diagnostics/log_format.hpp"
@@ -299,6 +300,8 @@ struct NetConsole::Impl {
   // datagrams observed in `udp_replay_window_ms`.
   std::deque<std::pair<std::int64_t, std::string>> udp_seen_proofs;
   platform::Endpoint udp_peer{};
+  // Reassembles protocol messages split across several datagrams.
+  domain::FragmentReassembler udp_reassembler;
   std::deque<NetLogLine> log_lines;
   std::uint64_t next_log_seq = 1;
   std::vector<std::unique_ptr<FileTransfer>> transfers;
@@ -539,6 +542,31 @@ struct NetConsole::Impl {
     return auth_mac("udp|", std::to_string(stamp_ms), text);
   }
 
+  // Sends one protocol message, splitting it across datagrams when needed.
+  bool send_udp_message(const platform::Endpoint& endpoint,
+                        const std::string& wire) {
+    const auto datagrams =
+        domain::fragment_datagram(wire, config.max_datagram_bytes);
+    if (datagrams.empty()) {
+      log_line(LogKind::kError, "UDP 消息无法在 " +
+                                    std::to_string(config.max_datagram_bytes) +
+                                    " B 上限内分片");
+      return false;
+    }
+    bool any = false;
+    for (const std::string& datagram : datagrams) {
+      auto sent = udp_socket->send_to(endpoint, datagram.data(), datagram.size());
+      if (!sent) {
+        log_line(LogKind::kError, "UDP 发送失败：" + sent.error().message);
+        break;
+      }
+      bytes_out += sent.value();
+      ++frames_out;
+      any = true;
+    }
+    return any;
+  }
+
   bool auth_locked(Peer& peer, std::int64_t now) const {
     return peer.auth_lock_until_ms > now;
   }
@@ -629,6 +657,8 @@ struct NetConsole::Impl {
       options.ca_file = config.tls_ca_file;
       options.cert_file = config.tls_cert_file;
       options.key_file = config.tls_key_file;
+      options.certificate_pfx_file = config.tls_pfx_file;
+      options.pfx_password = config.tls_pfx_password;
       auto wrapped =
           (client_mode || pipe_client_mode)
               ? platform::tls_wrap_client(std::move(channel), options)
@@ -1009,20 +1039,57 @@ struct NetConsole::Impl {
     transfer->final_path = directory / transfer->name;
     transfer->temp_path = transfer->final_path;
     transfer->temp_path += ".part";
-    transfer->output.open(transfer->temp_path, std::ios::binary |
-                                                   std::ios::out |
-                                                   std::ios::trunc);
+
+    // A previous interrupted transfer leaves a .part file behind. Reuse its
+    // verified prefix instead of asking the sender to resend everything.
+    std::uint64_t resume_offset = 0;
+    const foundation::Result<std::uintmax_t> existing =
+        foundation::file_size(transfer->temp_path);
+    if (existing.ok() && existing.value() > 0U &&
+        existing.value() < transfer->size) {
+      std::ifstream prefix(transfer->temp_path, std::ios::binary);
+      std::string buffer(8192U, '\0');
+      bool readable = true;
+      while (readable && prefix) {
+        prefix.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const std::streamsize got = prefix.gcount();
+        if (got > 0) {
+          transfer->hash.update(
+              std::string_view(buffer.data(), static_cast<std::size_t>(got)));
+        }
+        readable = prefix.good() || prefix.eof() || got > 0;
+      }
+      if (readable && prefix.eof()) {
+        resume_offset = static_cast<std::uint64_t>(existing.value());
+        transfer->output.open(transfer->temp_path, std::ios::binary |
+                                                       std::ios::out |
+                                                       std::ios::app);
+      }
+    }
+    if (resume_offset == 0U) {
+      transfer->hash = foundation::Sha256Stream{};
+      transfer->output.open(transfer->temp_path, std::ios::binary |
+                                                     std::ios::out |
+                                                     std::ios::trunc);
+    }
     if (!transfer->output.is_open()) {
       log_line(LogKind::kError,
                "无法创建临时文件：" + transfer->temp_path.string());
       send_file_ack(peer, message, 0, "write-failed");
       return;
     }
+    transfer->done = resume_offset;
 
     FileTransfer& created = *transfers.emplace_back(std::move(transfer));
     log_line(LogKind::kInbound, "接收文件 " + created.name + " (" +
                                     message.file_id + ")");
-    send_file_ack(peer, message, 0, "ok");
+    if (resume_offset > 0U) {
+      log_line(LogKind::kInbound,
+               "从 " + std::to_string(resume_offset) + " B 续传 " +
+                   created.name);
+    }
+    send_file_ack(peer, message, resume_offset,
+                  resume_offset > 0U ? "resume" : "ok");
     dirty = true;
   }
 
@@ -1089,14 +1156,26 @@ struct NetConsole::Impl {
   void handle_file_ack(Peer& peer, const domain::Message& message) {
     FileTransfer* transfer = find_transfer(transfer_key(peer, message.file_id));
     if (transfer == nullptr || !transfer->outbound) return;
-    if (message.text != "ok" || message.file_offset != transfer->done) {
+    const bool resuming = message.text == "resume";
+    const bool accepted =
+        resuming
+            ? (transfer->done == 0U && message.file_offset > 0U &&
+               message.file_offset < transfer->size)
+            : (message.text == "ok" && message.file_offset == transfer->done);
+    if (!accepted) {
       transfer->state = "失败";
       dirty = true;
       log_line(LogKind::kError, "文件传输被拒绝：" + transfer->name +
                                     " (" + message.text + ")");
       return;
     }
-    if (message.file_offset >= transfer->size) {
+    transfer->done = message.file_offset;
+    if (resuming) {
+      log_line(LogKind::kOutbound, "对端从第 " +
+                                      std::to_string(transfer->done) +
+                                      " B 续传 " + transfer->name);
+    }
+    if (transfer->done >= transfer->size) {
       transfer->done = transfer->size;
       transfer->state = "完成";
       dirty = true;
@@ -1392,6 +1471,7 @@ struct NetConsole::Impl {
   }
 
   void drain_udp() {
+    udp_reassembler.prune(now_ms(), 10000);
     std::vector<std::uint8_t> buffer(config.receive_chunk);
     for (int round = 0; round < 8; ++round) {
       platform::Endpoint from;
@@ -1404,8 +1484,16 @@ struct NetConsole::Impl {
       has_udp_peer = true;
       udp_peer = from;
 
-      const std::string payload(reinterpret_cast<const char*>(buffer.data()),
-                                result.bytes);
+      std::string payload(reinterpret_cast<const char*>(buffer.data()),
+                          result.bytes);
+      if (domain::is_fragment_datagram(payload)) {
+        auto completed = udp_reassembler.add(payload);
+        if (!completed) continue;  // wait for the remaining fragments
+        log_line(LogKind::kInbound,
+                 platform::describe_endpoint(from) + " UDP 分片重组 " +
+                     std::to_string(completed->size()) + "B");
+        payload = std::move(*completed);
+      }
       auto decoded = domain::decode_message(payload);
       if (decoded && config.udp_require_token) {
         const std::string token = configured_token();
@@ -1626,6 +1714,7 @@ struct NetConsole::Impl {
     next_attempt_ms = 0;
     local_text.clear();
     has_udp_peer = false;
+    udp_reassembler.clear();
     while (!transfers.empty()) erase_transfer(transfers.front()->peer);
     dirty = true;
     kind.store(TransportKind::kNone);
@@ -1950,20 +2039,7 @@ foundation::Result<void> NetConsole::send_datagram(std::string host,
       impl.log_line(LogKind::kError, "UDP 消息编码失败");
       return;
     }
-    if (wire.size() > impl.config.max_datagram_bytes) {
-      impl.log_line(LogKind::kError,
-                    "UDP 消息 " + std::to_string(wire.size()) +
-                        " B 超过 " +
-                        std::to_string(impl.config.max_datagram_bytes) + " B 上限");
-      return;
-    }
-    auto sent = impl.udp_socket->send_to({host, port}, wire.data(), wire.size());
-    if (!sent) {
-      impl.log_line(LogKind::kError, "UDP 发送失败：" + sent.error().message);
-      return;
-    }
-    impl.bytes_out += sent.value();
-    ++impl.frames_out;
+    if (!impl.send_udp_message(platform::Endpoint{host, port}, wire)) return;
     impl.log_line(LogKind::kOutbound, "UDP -> " + host + ":" +
                                           std::to_string(port) + " " +
                                           one_line(text));
@@ -2006,13 +2082,7 @@ foundation::Result<void> NetConsole::send_text_to(std::size_t index,
         message.response = impl.udp_proof(message.stamp_ms, message.text);
       }
       const std::string wire = domain::encode_message(message);
-      auto sent =
-          impl.udp_socket->send_to(impl.udp_peer, wire.data(), wire.size());
-      if (sent) {
-        impl.bytes_out += sent.value();
-        ++impl.frames_out;
-        any = true;
-      }
+      if (impl.send_udp_message(impl.udp_peer, wire)) any = true;
     }
     if (!any) {
       impl.log_line(LogKind::kError, "没有可发送的对端");

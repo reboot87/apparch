@@ -220,7 +220,8 @@ apparch_plugin_entry(void) {
 
 | 能力 | 位置 | 说明 |
 |---|---|---|
-| HTTP 客户端 | `src/platform/http.hpp` | 明文 HTTP/1.1，单请求单响应，不跟随重定向、不存 cookie；`https://` 返回 `kUnsupported`（TLS 后端未随本层分发），不会静默降级成明文。放在 platform 是因为它依赖 socket/DNS，且未来要接 TLS 后端 |
+| HTTP 客户端 | `src/platform/http.hpp` | HTTP/1.1 会话：重定向、Cookie、gzip/deflate、keep-alive、代理、可选 HTTPS 与 mTLS 客户端证书；`multipart/form-data` 表单字段与二进制文件（自动生成 Boundary，`encode_multipart_form` / `decode_multipart_form` 可独立使用）。放在 platform 是因为它依赖 socket/DNS/TLS；TLS 后端不可用时 `https://` 明确失败，不降级成明文 |
+| 密钥保护 | `src/platform/secret_store.hpp` | Windows 用 DPAPI 保护小密钥并输出可写进 ini 的 base64；无系统密钥库的平台返回 `kUnsupported`，调用方不得落盘明文 |
 
 ## 媒体播放器
 

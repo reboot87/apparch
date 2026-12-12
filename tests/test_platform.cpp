@@ -221,6 +221,158 @@ APPARCH_TEST_CASE("http session follows redirects and carries cookies") {
   server.stop();
 }
 
+APPARCH_TEST_CASE("http multipart form encodes and decodes") {
+  platform::HttpFormField field;
+  field.name = R"(note "quoted"; with semicolon)";
+  field.value = "line one\r\nline two";
+  platform::HttpFormFile file;
+  file.name = "upload";
+  file.filename = R"(dir\file name.txt)";
+  file.content_type = "text/plain";
+  const char raw[] = "binary\0data\r\n--boundary-looking-data";
+  file.data.assign(raw, sizeof(raw) - 1U);
+
+  std::string boundary;
+  auto encoded = platform::encode_multipart_form({field}, {file}, &boundary);
+  APPARCH_CHECK(encoded.ok());
+  if (!encoded.ok()) return;
+  APPARCH_CHECK(!boundary.empty());
+
+  auto type = platform::multipart_content_type(boundary);
+  APPARCH_CHECK(type.ok());
+  if (!type.ok()) return;
+
+  auto decoded =
+      platform::decode_multipart_form(type.value(), encoded.value());
+  APPARCH_CHECK(decoded.ok());
+  if (decoded.ok()) {
+    const auto& parts = decoded.value();
+    APPARCH_CHECK_EQ(parts.size(), std::size_t(2));
+    if (parts.size() == 2U) {
+      APPARCH_CHECK_EQ(parts[0].name, field.name);
+      APPARCH_CHECK(parts[0].filename.empty());
+      APPARCH_CHECK_EQ(parts[0].data, field.value);
+      APPARCH_CHECK_EQ(parts[1].name, std::string("upload"));
+      APPARCH_CHECK_EQ(parts[1].filename, file.filename);
+      APPARCH_CHECK_EQ(parts[1].content_type, file.content_type);
+      APPARCH_CHECK(parts[1].data == file.data);
+    }
+  }
+
+  // A boundary-looking byte sequence inside binary data is data, not a part
+  // boundary, unless it starts a line and is followed by CRLF or "--".
+  platform::HttpFormFile tricky;
+  tricky.name = "f";
+  tricky.filename = "x.bin";
+  tricky.data = std::string("prefix\r\n--") + boundary + "suffix";
+  std::string second_boundary;
+  auto second_encoded =
+      platform::encode_multipart_form({}, {tricky}, &second_boundary);
+  APPARCH_CHECK(second_encoded.ok());
+  if (second_encoded.ok()) {
+    auto second_type = platform::multipart_content_type(second_boundary);
+    APPARCH_CHECK(second_type.ok());
+    if (second_type.ok()) {
+      auto second_decoded = platform::decode_multipart_form(
+          second_type.value(), second_encoded.value());
+      APPARCH_CHECK(second_decoded.ok());
+      if (second_decoded.ok() && second_decoded.value().size() == 1U) {
+        APPARCH_CHECK(second_decoded.value()[0].data == tricky.data);
+      }
+    }
+  }
+
+  // Quoted boundary parameters and stricter failure modes.
+  APPARCH_CHECK(platform::decode_multipart_form(
+                    "multipart/form-data; boundary=\"" + boundary + "\"",
+                    encoded.value())
+                    .ok());
+  APPARCH_CHECK(!platform::decode_multipart_form("text/plain", encoded.value())
+                     .ok());
+  APPARCH_CHECK(
+      !platform::decode_multipart_form("multipart/form-data", encoded.value())
+           .ok());
+  APPARCH_CHECK(!platform::decode_multipart_form(
+                    "multipart/form-data; boundary=abc", encoded.value())
+                     .ok());
+  APPARCH_CHECK(!platform::encode_multipart_form({}, {}, nullptr).ok());
+  APPARCH_CHECK(!platform::multipart_content_type("bad\nboundary").ok());
+  platform::HttpFormField bad;
+  bad.name = "x\r\nX-Evil: 1";
+  APPARCH_CHECK(!platform::encode_multipart_form({bad}, {}, nullptr).ok());
+}
+
+APPARCH_TEST_CASE("http session posts multipart form") {
+  ScriptedHttpServer server;
+  const bool started = server.start({
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"});
+  APPARCH_CHECK(started);
+  if (!started) return;
+
+  platform::HttpRequest request;
+  request.method = "POST";
+  request.url =
+      "http://127.0.0.1:" + std::to_string(server.port()) + "/upload";
+  platform::HttpFormField title;
+  title.name = "title";
+  title.value = "sample";
+  request.form_fields.push_back(title);
+  platform::HttpFormFile upload;
+  upload.name = "file";
+  upload.filename = "data.bin";
+  upload.content_type = "application/octet-stream";
+  const char payload[] = "\0\1\2payload\377";
+  upload.data.assign(payload, sizeof(payload) - 1U);
+  request.form_files.push_back(upload);
+
+  const auto response = platform::http_request(request);
+  APPARCH_CHECK(response.ok());
+  if (response.ok()) APPARCH_CHECK_EQ(response.value().body, std::string("ok"));
+
+  const auto captured = server.requests();
+  APPARCH_CHECK_EQ(captured.size(), std::size_t(1));
+  if (captured.empty()) {
+    server.stop();
+    return;
+  }
+
+  std::string content_type;
+  std::size_t body_start = std::string::npos;
+  std::size_t line = 0;
+  while (line < captured[0].size()) {
+    const std::size_t eol = captured[0].find("\r\n", line);
+    const std::string line_text = captured[0].substr(
+        line, eol == std::string::npos ? std::string::npos : eol - line);
+    if (line_text.empty()) {
+      body_start = eol + 2U;
+      break;
+    }
+    if (line_text.rfind("Content-Type:", 0U) == 0U) {
+      content_type = line_text.substr(std::string("Content-Type: ").size());
+    }
+    if (eol == std::string::npos) break;
+    line = eol + 2U;
+  }
+  APPARCH_CHECK(!content_type.empty());
+  APPARCH_CHECK(body_start != std::string::npos);
+  if (!content_type.empty() && body_start != std::string::npos) {
+    auto parsed = platform::decode_multipart_form(
+        content_type, captured[0].substr(body_start));
+    APPARCH_CHECK(parsed.ok());
+    if (parsed.ok()) {
+      const auto& parts = parsed.value();
+      APPARCH_CHECK_EQ(parts.size(), std::size_t(2));
+      if (parts.size() == 2U) {
+        APPARCH_CHECK_EQ(parts[0].name, std::string("title"));
+        APPARCH_CHECK_EQ(parts[0].data, std::string("sample"));
+        APPARCH_CHECK_EQ(parts[1].filename, std::string("data.bin"));
+        APPARCH_CHECK(parts[1].data == upload.data);
+      }
+    }
+  }
+  server.stop();
+}
+
 APPARCH_TEST_CASE("http client decodes gzip and deflate responses") {
   if (!foundation::compression_available()) return;  // optional backend
   const std::string original(4096, 'x');
@@ -329,8 +481,19 @@ APPARCH_TEST_CASE("tls wraps a loopback tcp channel with a real handshake") {
       return;
     }
     platform::TlsOptions options;
-    options.certificate_pem = test_support::kTlsTestCertificate;
-    options.private_key_pem = test_support::kTlsTestPrivateKey;
+    if (std::string(platform::tls_backend_name()) == "schannel") {
+      // SChannel cannot consume a detached PEM key; import the same fixture
+      // from its PKCS#12 export instead.
+      std::string pfx;
+      if (!foundation::base64_decode(test_support::kTlsTestPfxBase64, pfx)) {
+        server_done.set_value(false);
+        return;
+      }
+      options.certificate_pfx = pfx;
+    } else {
+      options.certificate_pem = test_support::kTlsTestCertificate;
+      options.private_key_pem = test_support::kTlsTestPrivateKey;
+    }
     auto tls = platform::tls_wrap_server(std::move(accepted.connection), options);
     if (!tls) {
       server_done.set_value(false);
@@ -351,6 +514,217 @@ APPARCH_TEST_CASE("tls wraps a loopback tcp channel with a real handshake") {
     platform::TlsOptions options;
     options.verify_peer = false;  // self-signed fixture
     options.server_name = "localhost";
+    auto tls = platform::tls_wrap_client(std::move(connection).take(), options);
+    APPARCH_CHECK(tls.ok());
+    if (tls.ok()) {
+      client_ok = tls.value()->send("ping", 4).ok();
+      char buffer[64] = {};
+      const auto read = tls.value()->receive(buffer, sizeof(buffer), 5000);
+      client_ok = client_ok && read.status == platform::IoStatus::kOk &&
+                  std::string(buffer, read.bytes) == "pong";
+      tls.value()->close();
+    }
+  }
+  const bool server_ok = server_result.wait_for(std::chrono::seconds(10)) ==
+                             std::future_status::ready &&
+                         server_result.get();
+  server.join();
+  APPARCH_CHECK(client_ok);
+  APPARCH_CHECK(server_ok);
+}
+
+APPARCH_TEST_CASE("tls session resumption exports and reuses a session") {
+  if (!platform::tls_available()) return;  // null backend builds stay offline
+  const bool schannel =
+      std::string(platform::tls_backend_name()) == "schannel";
+  auto shared = platform::tls_create_session_context();
+  if (!schannel) APPARCH_CHECK(shared != nullptr);
+
+  auto listener = platform::TcpListener::bind({"127.0.0.1", 0});
+  APPARCH_CHECK(listener.ok());
+  if (!listener.ok()) return;
+  const std::uint16_t port = listener.value()->port();
+  auto tcp_listener = std::move(listener).take();
+
+  std::promise<bool> server_done;
+  auto server_result = server_done.get_future();
+  std::thread server([tcp_listener = std::move(tcp_listener), &server_done,
+                      schannel, shared]() mutable {
+    bool ok = true;
+    for (int index = 0; index < 2 && ok; ++index) {
+      auto accepted = tcp_listener->accept(5000);
+      if (accepted.status != platform::AcceptStatus::kAccepted ||
+          !accepted.connection) {
+        ok = false;
+        break;
+      }
+      platform::TlsOptions options;
+      options.session_context = shared;
+      if (schannel) {
+        std::string pfx;
+        if (!foundation::base64_decode(test_support::kTlsTestPfxBase64, pfx)) {
+          ok = false;
+          break;
+        }
+        options.certificate_pfx = pfx;
+      } else {
+        options.certificate_pem = test_support::kTlsTestCertificate;
+        options.private_key_pem = test_support::kTlsTestPrivateKey;
+      }
+      auto tls =
+          platform::tls_wrap_server(std::move(accepted.connection), options);
+      if (!tls) {
+        ok = false;
+        break;
+      }
+      char buffer[64] = {};
+      const auto read = tls.value()->receive(buffer, sizeof(buffer), 5000);
+      ok = read.status == platform::IoStatus::kOk &&
+           std::string(buffer, read.bytes) == "ping" &&
+           tls.value()->send("pong", 4).ok();
+    }
+    server_done.set_value(ok);
+  });
+
+  auto exchange = [](platform::TlsChannel& channel) {
+    if (!channel.send("ping", 4).ok()) return false;
+    char buffer[64] = {};
+    const auto read = channel.receive(buffer, sizeof(buffer), 5000);
+    return read.status == platform::IoStatus::kOk &&
+           std::string(buffer, read.bytes) == "pong";
+  };
+
+  platform::TlsSession exported;
+  bool first_ok = false;
+  {
+    auto connection = platform::tcp_connect({"127.0.0.1", port}, 5000);
+    APPARCH_CHECK(connection.ok());
+    if (connection.ok()) {
+      platform::TlsOptions options;
+      options.verify_peer = false;  // self-signed fixture
+      options.server_name = "localhost";
+      auto tls =
+          platform::tls_wrap_client(std::move(connection).take(), options);
+      APPARCH_CHECK(tls.ok());
+      if (tls.ok()) {
+        first_ok = exchange(*tls.value());
+        auto session = platform::tls_export_session(*tls.value());
+        if (session.ok()) {
+          exported = std::move(session).take();
+        } else if (!schannel) {
+          first_ok = false;  // OpenSSL must export a resumable session
+        }
+        tls.value()->close();
+      }
+    }
+  }
+
+  bool second_ok = false;
+  bool resumed = false;
+  {
+    auto connection = platform::tcp_connect({"127.0.0.1", port}, 5000);
+    APPARCH_CHECK(connection.ok());
+    if (connection.ok()) {
+      platform::TlsOptions options;
+      options.verify_peer = false;  // self-signed fixture
+      options.server_name = "localhost";
+      options.resume_session = exported.ticket;
+      auto tls =
+          platform::tls_wrap_client(std::move(connection).take(), options);
+      APPARCH_CHECK(tls.ok());
+      if (tls.ok()) {
+        second_ok = exchange(*tls.value());
+        resumed = platform::tls_session_resumed(*tls.value());
+        tls.value()->close();
+      }
+    }
+  }
+
+  const bool server_ok =
+      server_result.wait_for(std::chrono::seconds(10)) ==
+          std::future_status::ready &&
+      server_result.get();
+  server.join();
+  APPARCH_CHECK(first_ok);
+  APPARCH_CHECK(second_ok);
+  APPARCH_CHECK(server_ok);
+  if (!schannel) {
+    APPARCH_CHECK(!exported.empty());
+    APPARCH_CHECK_EQ(exported.backend, std::string("openssl"));
+    APPARCH_CHECK(resumed);
+  }
+  // SChannel reports the OS result through session_resumed(). Its cache is
+  // governed by machine-wide policy (ServerCacheTime / ticket settings) and
+  // is not guaranteed for a short-lived process, so only the OpenSSL path
+  // asserts an actual resumption. Both backends already proved the second
+  // handshake succeeds and the API returns a value.
+}
+
+APPARCH_TEST_CASE("tls supports mutual authentication with a client certificate") {
+  if (!platform::tls_available()) return;
+
+  auto listener = platform::TcpListener::bind({"127.0.0.1", 0});
+  APPARCH_CHECK(listener.ok());
+  if (!listener.ok()) return;
+  const std::uint16_t port = listener.value()->port();
+  const bool schannel = std::string(platform::tls_backend_name()) == "schannel";
+
+  auto tcp_listener = std::move(listener).take();
+  std::promise<bool> server_done;
+  auto server_result = server_done.get_future();
+  std::thread server([tcp_listener = std::move(tcp_listener), &server_done,
+                      schannel]() mutable {
+    auto accepted = tcp_listener->accept(5000);
+    if (accepted.status != platform::AcceptStatus::kAccepted ||
+        !accepted.connection) {
+      server_done.set_value(false);
+      return;
+    }
+    platform::TlsOptions options;
+    if (schannel) {
+      std::string pfx;
+      if (!foundation::base64_decode(test_support::kTlsTestPfxBase64, pfx)) {
+        server_done.set_value(false);
+        return;
+      }
+      options.certificate_pfx = pfx;
+    } else {
+      options.certificate_pem = test_support::kTlsTestCertificate;
+      options.private_key_pem = test_support::kTlsTestPrivateKey;
+    }
+    options.request_client_cert = true;
+    options.verify_peer = false;  // self-signed client fixture
+    auto tls = platform::tls_wrap_server(std::move(accepted.connection), options);
+    if (!tls) {
+      server_done.set_value(false);
+      return;
+    }
+    const bool client_cert_seen = tls.value()->peer_certificate_present();
+    char buffer[64] = {};
+    const auto read = tls.value()->receive(buffer, sizeof(buffer), 5000);
+    const bool okay = client_cert_seen &&
+                      read.status == platform::IoStatus::kOk &&
+                      std::string(buffer, read.bytes) == "ping" &&
+                      tls.value()->send("pong", 4).ok();
+    server_done.set_value(okay);
+  });
+
+  auto connection = platform::tcp_connect({"127.0.0.1", port}, 5000);
+  APPARCH_CHECK(connection.ok());
+  bool client_ok = false;
+  if (connection.ok()) {
+    platform::TlsOptions options;
+    options.verify_peer = false;
+    options.server_name = "localhost";
+    if (schannel) {
+      std::string pfx;
+      if (foundation::base64_decode(test_support::kTlsTestPfxBase64, pfx)) {
+        options.certificate_pfx = pfx;
+      }
+    } else {
+      options.certificate_pem = test_support::kTlsTestCertificate;
+      options.private_key_pem = test_support::kTlsTestPrivateKey;
+    }
     auto tls = platform::tls_wrap_client(std::move(connection).take(), options);
     APPARCH_CHECK(tls.ok());
     if (tls.ok()) {

@@ -6,6 +6,7 @@
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/opensslv.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 
@@ -29,6 +30,17 @@ struct BioState {
   ByteChannel* channel = nullptr;
   int timeout_ms = 0;
   bool nonblocking = false;
+};
+
+// A caller-owned SSL_CTX. Sharing it keeps server session caches and TLS 1.3
+// ticket keys across handshakes; the void shared_ptr in TlsOptions aliases
+// this object so callers never see OpenSSL types.
+struct SharedTlsContext {
+  explicit SharedTlsContext(SSL_CTX* value) : context(value) {}
+  ~SharedTlsContext() {
+    if (context != nullptr) SSL_CTX_free(context);
+  }
+  SSL_CTX* context = nullptr;
 };
 
 int bio_write(BIO* bio, const char* data, int size) {
@@ -99,6 +111,10 @@ std::string ssl_error_text() {
   return std::string(buffer);
 }
 
+// When a server asks for a client certificate but the chain check is disabled
+// for a local fixture, OpenSSL still needs a callback that accepts the cert.
+int accept_all_certificates(int, X509_STORE_CTX*) { return 1; }
+
 bool load_certificate(SSL_CTX* context, const TlsOptions& options) {
   if (!options.cert_file.empty()) {
     return SSL_CTX_use_certificate_chain_file(context,
@@ -142,9 +158,12 @@ std::int64_t steady_ms() {
 class TlsChannelImpl final : public TlsChannel {
  public:
   TlsChannelImpl(std::unique_ptr<ByteChannel> transport, SSL_CTX* context,
-                 SSL* ssl, BIO_METHOD* method)
+                 SSL* ssl, BIO_METHOD* method, bool owns_context,
+                 std::shared_ptr<void> context_keepalive)
       : transport_(std::move(transport)),
         context_(context),
+        owns_context_(owns_context),
+        context_keepalive_(std::move(context_keepalive)),
         ssl_(ssl),
         method_(method) {}
 
@@ -235,10 +254,11 @@ class TlsChannelImpl final : public TlsChannel {
       BIO_meth_free(method_);
       method_ = nullptr;
     }
-    if (context_ != nullptr) {
+    if (owns_context_ && context_ != nullptr) {
       SSL_CTX_free(context_);
-      context_ = nullptr;
     }
+    context_ = nullptr;
+    context_keepalive_.reset();
     if (transport_ != nullptr) {
       transport_->close();
     }
@@ -246,6 +266,47 @@ class TlsChannelImpl final : public TlsChannel {
 
   bool closed() const override {
     return ssl_ == nullptr || transport_ == nullptr || transport_->closed();
+  }
+
+  bool peer_certificate_present() const noexcept override {
+    if (ssl_ == nullptr) return false;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    X509* certificate = SSL_get1_peer_certificate(ssl_);
+#else
+    X509* certificate = SSL_get_peer_certificate(ssl_);
+#endif
+    if (certificate == nullptr) return false;
+    X509_free(certificate);
+    return true;
+  }
+
+  bool session_resumed() const noexcept override {
+    return ssl_ != nullptr && SSL_session_reused(ssl_) == 1;
+  }
+
+  Result<TlsSession> export_session() const override {
+    if (ssl_ == nullptr) {
+      return Error(ErrorCode::kInvalidArgument,
+                   "TLS session export needs a completed handshake");
+    }
+    SSL_SESSION* session = SSL_get1_session(ssl_);
+    if (session == nullptr) {
+      return Error(ErrorCode::kNotConfigured,
+                   "TLS handshake produced no resumable session");
+    }
+    unsigned char* encoded = nullptr;
+    const int length = i2d_SSL_SESSION(session, &encoded);
+    SSL_SESSION_free(session);
+    if (length <= 0 || encoded == nullptr) {
+      if (encoded != nullptr) OPENSSL_free(encoded);
+      return Error(ErrorCode::kExternal, "TLS session encoding failed");
+    }
+    TlsSession result;
+    result.backend = "openssl";
+    result.ticket.assign(reinterpret_cast<const char*>(encoded),
+                         static_cast<std::size_t>(length));
+    OPENSSL_free(encoded);
+    return result;
   }
 
   std::string peer_text() const override {
@@ -271,6 +332,8 @@ class TlsChannelImpl final : public TlsChannel {
 
   std::unique_ptr<ByteChannel> transport_;
   SSL_CTX* context_ = nullptr;
+  bool owns_context_ = true;
+  std::shared_ptr<void> context_keepalive_;
   SSL* ssl_ = nullptr;
   BIO_METHOD* method_ = nullptr;
   // Heap-owned because OpenSSL's BIO destroy callback frees it.
@@ -292,38 +355,95 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
   }
 
   const bool client = mode == TlsMode::kClient;
-  SSL_CTX* context =
-      SSL_CTX_new(client ? TLS_client_method() : TLS_server_method());
+  SSL_CTX* context = nullptr;
+  bool owns_context = true;
+  std::shared_ptr<void> keepalive;
+  if (options.session_context) {
+    auto* holder =
+        static_cast<SharedTlsContext*>(options.session_context.get());
+    if (holder == nullptr || holder->context == nullptr) {
+      return Error(ErrorCode::kInvalidArgument,
+                   "tls_wrap: invalid shared TLS session context");
+    }
+    context = holder->context;
+    owns_context = false;
+    keepalive = options.session_context;
+  } else {
+    context = SSL_CTX_new(client ? TLS_client_method() : TLS_server_method());
+  }
   if (context == nullptr) {
     return Error(ErrorCode::kExternal, "TLS_CTX_new failed: " +
                                            ssl_error_text());
   }
+  auto release_context = [&]() {
+    if (owns_context && context != nullptr) SSL_CTX_free(context);
+    context = nullptr;
+  };
   SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION);
   SSL_CTX_set_mode(context, SSL_MODE_ENABLE_PARTIAL_WRITE |
                                 SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
   if (client) {
+    // The caller owns the exported session, so a private context only needs
+    // to make SSL_get1_session() available after the handshake.
+    if (owns_context) {
+      SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_CLIENT);
+    }
     SSL_CTX_set_verify(context,
                        options.verify_peer ? SSL_VERIFY_PEER : SSL_VERIFY_NONE,
                        nullptr);
     if (!options.ca_file.empty() &&
         SSL_CTX_load_verify_locations(context, options.ca_file.c_str(),
                                       nullptr) != 1) {
-      SSL_CTX_free(context);
+      release_context();
       return Error(ErrorCode::kInvalidArgument,
                    "TLS CA file failed: " + ssl_error_text());
     }
     if (options.verify_peer && options.ca_file.empty() &&
         SSL_CTX_set_default_verify_paths(context) != 1) {
-      SSL_CTX_free(context);
+      release_context();
       return Error(ErrorCode::kExternal,
                    "TLS default trust store failed: " + ssl_error_text());
     }
+    if (!options.ca_certificate_pem.empty()) {
+      BIO* pem = BIO_new_mem_buf(options.ca_certificate_pem.data(),
+                                 static_cast<int>(
+                                     options.ca_certificate_pem.size()));
+      X509* cert =
+          pem == nullptr ? nullptr
+                         : PEM_read_bio_X509(pem, nullptr, nullptr, nullptr);
+      if (pem != nullptr) BIO_free(pem);
+      if (cert == nullptr ||
+          X509_STORE_add_cert(SSL_CTX_get_cert_store(context), cert) != 1) {
+        if (cert != nullptr) X509_free(cert);
+        release_context();
+        return Error(ErrorCode::kInvalidArgument,
+                     "TLS PEM trust anchor failed: " + ssl_error_text());
+      }
+      X509_free(cert);
+    }
+    const bool has_client_cert =
+        !options.cert_file.empty() || !options.certificate_pem.empty();
+    if (has_client_cert &&
+        (!load_certificate(context, options) ||
+         !load_private_key(context, options) ||
+         SSL_CTX_check_private_key(context) != 1)) {
+      release_context();
+      return Error(ErrorCode::kInvalidArgument,
+                   "TLS client certificate/key failed: " +
+                       ssl_error_text());
+    }
   } else {
+    if (options.request_client_cert) {
+      SSL_CTX_set_verify(
+          context,
+          SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+          options.verify_peer ? nullptr : accept_all_certificates);
+    }
     if (!load_certificate(context, options) ||
         !load_private_key(context, options) ||
         SSL_CTX_check_private_key(context) != 1) {
-      SSL_CTX_free(context);
+      release_context();
       return Error(ErrorCode::kInvalidArgument,
                    "TLS certificate/key failed: " + ssl_error_text());
     }
@@ -336,18 +456,34 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
     if (ssl != nullptr) SSL_free(ssl);
     if (bio != nullptr) BIO_free(bio);
     else BIO_meth_free(method);
-    SSL_CTX_free(context);
+    release_context();
     return Error(ErrorCode::kExternal, "TLS allocation failed: " +
                                            ssl_error_text());
   }
 
-  auto channel = std::unique_ptr<TlsChannelImpl>(
-      new TlsChannelImpl(std::move(transport), context, ssl, method));
+  auto channel = std::unique_ptr<TlsChannelImpl>(new TlsChannelImpl(
+      std::move(transport), context, ssl, method, owns_context,
+      std::move(keepalive)));
   channel->state().channel = channel->transport_raw();
   channel->state().timeout_ms = options.handshake_timeout_ms;
   BIO_set_data(bio, &channel->state());
   BIO_set_init(bio, 1);
   SSL_set_bio(ssl, bio, bio);
+
+  if (client && !options.resume_session.empty()) {
+    const unsigned char* encoded = reinterpret_cast<const unsigned char*>(
+        options.resume_session.data());
+    SSL_SESSION* session =
+        d2i_SSL_SESSION(nullptr, &encoded,
+                        static_cast<long>(options.resume_session.size()));
+    if (session == nullptr) {
+      return Error(ErrorCode::kInvalidArgument,
+                   "TLS resume session is not a valid OpenSSL ticket: " +
+                       ssl_error_text());
+    }
+    SSL_set_session(ssl, session);
+    SSL_SESSION_free(session);
+  }
 
   if (client) {
     const std::string host = options.server_name.empty()
@@ -390,6 +526,16 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
 bool tls_available() noexcept { return true; }
 
 const char* tls_backend_name() noexcept { return "openssl"; }
+
+std::shared_ptr<void> tls_create_session_context() {
+  SSL_CTX* context = SSL_CTX_new(TLS_method());
+  if (context == nullptr) return {};
+  SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION);
+  SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_BOTH);
+  const auto holder =
+      std::shared_ptr<SharedTlsContext>(new SharedTlsContext(context));
+  return std::shared_ptr<void>(holder, holder.get());
+}
 
 Result<std::unique_ptr<TlsChannel>> tls_wrap(
     std::unique_ptr<ByteChannel> transport, TlsMode mode,

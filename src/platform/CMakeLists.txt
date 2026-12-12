@@ -1,25 +1,41 @@
 # TLS is optional and selected like the other foundation backends. "auto"
-# enables OpenSSL when CMake can find it and otherwise compiles the explicit
-# failure adapter; "0"/"none" force the adapter even when OpenSSL is present.
+# uses the OS-native SChannel on Windows (no external library, works for every
+# MSVC target architecture) and OpenSSL elsewhere when CMake can find it.
+# "0"/"none" force the explicit failure adapter; "1" is the historical alias
+# for OpenSSL.
 set(APPARCH_TLS_BACKEND "auto" CACHE STRING
-    "TLS backend: auto, none/0, or openssl/1")
-set_property(CACHE APPARCH_TLS_BACKEND PROPERTY STRINGS "auto" "none" "openssl" "0" "1")
+    "TLS backend: auto, none/0, openssl/1, or schannel")
+set_property(CACHE APPARCH_TLS_BACKEND PROPERTY STRINGS
+             "auto" "none" "openssl" "schannel" "0" "1")
+
+set(APPARCH_TLS_ENABLED 0)
+set(APPARCH_TLS_OPENSSL 0)
+set(APPARCH_TLS_SCHANNEL 0)
 
 if(APPARCH_TLS_BACKEND STREQUAL "auto")
-  find_package(OpenSSL QUIET)
-  if(OpenSSL_FOUND)
-    set(APPARCH_TLS_ENABLED 1)
+  if(WIN32)
+    set(APPARCH_TLS_SCHANNEL 1)
   else()
-    set(APPARCH_TLS_ENABLED 0)
+    find_package(OpenSSL QUIET)
+    if(OpenSSL_FOUND)
+      set(APPARCH_TLS_OPENSSL 1)
+    endif()
   endif()
 elseif(APPARCH_TLS_BACKEND STREQUAL "openssl" OR APPARCH_TLS_BACKEND STREQUAL "1")
   find_package(OpenSSL REQUIRED)
-  set(APPARCH_TLS_ENABLED 1)
-else()
-  set(APPARCH_TLS_ENABLED 0)
+  set(APPARCH_TLS_OPENSSL 1)
+elseif(APPARCH_TLS_BACKEND STREQUAL "schannel")
+  if(NOT WIN32)
+    message(FATAL_ERROR "APPARCH_TLS_BACKEND=schannel requires Windows")
+  endif()
+  set(APPARCH_TLS_SCHANNEL 1)
 endif()
 
-if(APPARCH_TLS_ENABLED)
+if(APPARCH_TLS_SCHANNEL)
+  set(APPARCH_TLS_ENABLED 1)
+  set(APPARCH_TLS_SOURCE detail/tls_schannel.cpp)
+elseif(APPARCH_TLS_OPENSSL)
+  set(APPARCH_TLS_ENABLED 1)
   set(APPARCH_TLS_SOURCE detail/tls_openssl.cpp)
 else()
   set(APPARCH_TLS_SOURCE detail/tls_null.cpp)
@@ -30,6 +46,7 @@ add_library(apparch_platform STATIC
   store_factory.cpp
   http.cpp
   socket.cpp
+  secret_store.cpp
   ${APPARCH_TLS_SOURCE}
   media_source.cpp
   audio_output.cpp
@@ -40,15 +57,20 @@ target_link_libraries(apparch_platform PUBLIC apparch_foundation)
 target_compile_definitions(apparch_platform PUBLIC
   APPARCH_TLS_BACKEND=${APPARCH_TLS_ENABLED})
 
-if(APPARCH_TLS_ENABLED)
+if(APPARCH_TLS_OPENSSL)
   # PRIVATE: OpenSSL types never appear in a public header or ABI.
   target_link_libraries(apparch_platform PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+elseif(APPARCH_TLS_SCHANNEL)
+  # SSPI handshake/record APIs; crypt32 is linked for every Windows build
+  # below because the secret store uses DPAPI too.
+  target_link_libraries(apparch_platform PRIVATE secur32)
 endif()
 
 # Winsock lives in ws2_32 on Windows; POSIX sockets are in libc.
 if(WIN32)
   target_link_libraries(apparch_platform PRIVATE
     advapi32
+    crypt32
     ws2_32
     mf mfplat mfreadwrite mfuuid
     d3d11 dxgi

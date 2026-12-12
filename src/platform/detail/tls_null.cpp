@@ -8,6 +8,8 @@ bool tls_available() noexcept { return false; }
 
 const char* tls_backend_name() noexcept { return "none"; }
 
+std::shared_ptr<void> tls_create_session_context() { return {}; }
+
 foundation::Result<std::unique_ptr<TlsChannel>> tls_wrap(
     std::unique_ptr<ByteChannel>, TlsMode, const TlsOptions&) {
   return foundation::Error(foundation::ErrorCode::kNotConfigured,

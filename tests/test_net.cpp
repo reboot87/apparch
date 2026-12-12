@@ -4,6 +4,7 @@
 // rather than by clicking buttons in the GUI.
 #include "application/net_console.hpp"
 #include "domain/net/backoff.hpp"
+#include "domain/net/fragment.hpp"
 #include "domain/net/frame.hpp"
 #include "domain/net/heartbeat.hpp"
 #include "domain/net/protocol.hpp"
@@ -24,7 +25,9 @@
 #include <filesystem>
 #include <cstring>
 #include <functional>
+#include <iomanip>
 #include <memory>
+#include <sstream>
 #include <random>
 #include <string>
 #include <thread>
@@ -634,7 +637,75 @@ APPARCH_TEST_CASE("token handshake keeps the secret off the wire") {
   server.stop();
 }
 
-APPARCH_TEST_CASE("console refuses UDP messages larger than one MTU") {
+APPARCH_TEST_CASE("udp fragments reassemble in any order") {
+  std::string payload;
+  for (int index = 0; index < 3000; ++index) {
+    payload.push_back(static_cast<char>('a' + index % 26));
+  }
+  constexpr std::size_t kMtu = 200U;
+  const auto datagrams = domain::fragment_datagram(payload, kMtu);
+  APPARCH_CHECK(datagrams.size() > 1U);
+  for (const std::string& datagram : datagrams) {
+    APPARCH_CHECK(datagram.size() <= kMtu);
+  }
+
+  domain::FragmentReassembler reassembler;
+  std::optional<std::string> complete;
+  for (auto it = datagrams.rbegin(); it != datagrams.rend(); ++it) {
+    auto done = reassembler.add(*it);
+    if (done) complete = std::move(done);
+  }
+  APPARCH_CHECK(complete.has_value());
+  if (complete) APPARCH_CHECK_EQ(*complete, payload);
+  APPARCH_CHECK_EQ(reassembler.pending_count(), std::size_t(0));
+
+  // A datagram that already fits stays unframed for older peers.
+  const auto single = domain::fragment_datagram("hello", kMtu);
+  APPARCH_CHECK_EQ(single.size(), std::size_t(1));
+  APPARCH_CHECK_EQ(single.front(), std::string("hello"));
+  APPARCH_CHECK(domain::fragment_datagram(payload, 8U).empty());
+}
+
+APPARCH_TEST_CASE("udp fragment envelopes reject malformed input") {
+  const std::string payload(500, 'x');
+  const auto datagrams = domain::fragment_datagram(payload, 120U);
+  APPARCH_CHECK(!datagrams.empty());
+  if (!datagrams.empty()) {
+    const auto decoded = domain::decode_fragment(datagrams.front());
+    APPARCH_CHECK(decoded.ok());
+    if (decoded.ok()) {
+      APPARCH_CHECK_EQ(decoded.value().count, datagrams.size());
+      APPARCH_CHECK_EQ(decoded.value().total_size, payload.size());
+    }
+  }
+  APPARCH_CHECK(!domain::decode_fragment("plain message").ok());
+  APPARCH_CHECK(!domain::decode_fragment("AF1 1234").ok());
+  APPARCH_CHECK(!domain::decode_fragment("AF1 00000000 2/2 4\nhello").ok());
+  APPARCH_CHECK(!domain::decode_fragment("AF1 00000000 2/2 4\n").ok());
+
+  // Conflicting metadata clears the in-flight group instead of mixing data.
+  domain::FragmentReassembler reassembler;
+  const auto parts = domain::fragment_datagram(std::string(300, 'y'), 120U);
+  APPARCH_CHECK(parts.size() >= 2U);
+  if (parts.size() >= 2U) {
+    const auto first = domain::decode_fragment(parts[0]);
+    APPARCH_CHECK(first.ok());
+    if (first.ok()) {
+      std::ostringstream id_stream;
+      id_stream << std::hex << std::setw(8) << std::setfill('0')
+                << first.value().id;
+      const std::string conflicting =
+          "AF1 " + id_stream.str() + " 1/" +
+          std::to_string(first.value().count) + " 999\n" +
+          first.value().payload;
+      APPARCH_CHECK(!reassembler.add(parts[0]).has_value());
+      APPARCH_CHECK(!reassembler.add(conflicting).has_value());
+      APPARCH_CHECK_EQ(reassembler.pending_count(), std::size_t(0));
+    }
+  }
+}
+
+APPARCH_TEST_CASE("console splits oversized UDP messages across datagrams") {
   application::NetConsole console;
   console.set_token("udp-limit");
   APPARCH_CHECK(console.bind_udp(0).ok());
@@ -645,7 +716,7 @@ APPARCH_TEST_CASE("console refuses UDP messages larger than one MTU") {
   APPARCH_CHECK(console.send_datagram("127.0.0.1", port,
                                       std::string(2000, 'x')).ok());
   APPARCH_CHECK(wait_for(
-      [&console] { return log_contains(console.view(), "超过 1200 B 上限"); },
+      [&console] { return log_contains(console.view(), "UDP 分片重组"); },
       2000));
   console.stop();
 }
@@ -1054,5 +1125,73 @@ APPARCH_TEST_CASE("console streams a verified binary file between peers") {
   }
 
   std::error_code ignored;
+  std::filesystem::remove_all(root, ignored);
+}
+
+APPARCH_TEST_CASE("console resumes a file transfer from a partial part file") {
+  const std::filesystem::path root =
+      std::filesystem::temp_directory_path() /
+      ("apparch-resume-" + std::to_string(
+          static_cast<unsigned long long>(std::chrono::steady_clock::now()
+                                              .time_since_epoch()
+                                              .count())));
+  std::string payload;
+  payload.reserve(257);
+  for (int index = 0; index < 257; ++index) {
+    payload.push_back(static_cast<char>((index * 37 + 11) & 0xFF));
+  }
+  const std::filesystem::path source = root / "source" / "sample.bin";
+  APPARCH_CHECK(foundation::write_file(source, payload).ok());
+  std::error_code ignored;
+  std::filesystem::create_directories(root / "received", ignored);
+  APPARCH_CHECK(foundation::write_file(
+                    root / "received" / "sample.bin.part",
+                    payload.substr(0U, 100U)).ok());
+
+  application::NetConsoleConfig config;
+  config.file_chunk_bytes = 31;
+  config.max_file_bytes = 1U << 20;
+  {
+    application::NetConsole server;
+    application::NetConsole client;
+    server.configure(config);
+    client.configure(config);
+    server.set_token("resume-secret");
+    client.set_token("resume-secret");
+    server.set_download_directory((root / "received").string());
+    APPARCH_CHECK(server.listen_tcp(0).ok());
+    APPARCH_CHECK(wait_for(
+        [&server] { return bound_port(server.view().local_text) != 0; },
+        2000));
+    APPARCH_CHECK(client.connect_tcp(
+        "127.0.0.1", bound_port(server.view().local_text)).ok());
+    APPARCH_CHECK(wait_for(
+        [&] { return all_handshaked(server.view(), 1) &&
+                     all_handshaked(client.view(), 1); },
+        5000));
+
+    APPARCH_CHECK(client.send_file(source.string()).ok());
+    const auto completed = [](const application::NetView& view) {
+      for (const auto& transfer : view.transfers) {
+        if (transfer.state == "完成" && transfer.size == 257) return true;
+      }
+      return false;
+    };
+    APPARCH_CHECK(wait_for([&] { return completed(server.view()); }, 8000));
+    if (!completed(server.view())) {
+      server.stop();
+      client.stop();
+      std::filesystem::remove_all(root, ignored);
+      return;
+    }
+    APPARCH_CHECK(wait_for([&] { return completed(client.view()); }, 8000));
+    APPARCH_CHECK(log_contains(server.view(), "续传"));
+
+    const auto received = foundation::read_file(root / "received" / "sample.bin");
+    APPARCH_CHECK(received.ok());
+    if (received.ok()) APPARCH_CHECK_EQ(received.value(), payload);
+    server.stop();
+    client.stop();
+  }
   std::filesystem::remove_all(root, ignored);
 }

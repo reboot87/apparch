@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -37,8 +38,9 @@ struct NetConsoleConfig {
   std::size_t max_frame_bytes = 1U << 20;
   std::size_t max_outbound_bytes = 4U << 20;
   // Binary transfers are acknowledged one chunk at a time, so a large file
-  // never fills the bounded outbound queue. The receiver buffers one complete
-  // file before verifying its SHA-256 and writing it out.
+  // never fills the bounded outbound queue. The receiver writes chunks into a
+  // .part file with an incremental SHA-256 and renames it into place only after
+  // the final digest matches.
   std::size_t max_file_bytes = 64U << 20;
   std::size_t file_chunk_bytes = 32U << 10;
   // UDP datagrams carry the same handshake token. Receivers drop unmatched
@@ -58,10 +60,47 @@ struct NetConsoleConfig {
   std::string tls_cert_file;
   std::string tls_key_file;
   std::string tls_server_name;
+  // Native Windows SChannel needs a PKCS#12 certificate with a private key.
+  // These map to TlsOptions::certificate_pfx_file / pfx_password.
+  std::string tls_pfx_file;
+  std::string tls_pfx_password;
   std::int64_t heartbeat_interval_ms = 1000;
   int heartbeat_missed_limit = 5;
   domain::BackoffPolicy backoff{};
 };
+
+// Persisted UI choices for the console. Kept separate from NetConsoleConfig:
+// the latter is an in-process runtime contract, while these fields are written
+// to disk and can be restored by any front end (GUI, TUI or test harness).
+struct NetConsoleSettings {
+  TransportKind transport = TransportKind::kTcpServer;
+  std::string host;
+  std::string port;
+  std::string name;
+  std::string channel;
+  std::string token;
+  std::string http_method = "GET";
+  std::string http_url;
+  bool tls_enable = false;
+  bool tls_verify = true;
+  std::string tls_ca;
+  std::string tls_cert;
+  std::string tls_key;
+  std::string tls_server;
+  std::string tls_pfx_file;
+  // Persisted through the OS secret store when one is available; never written
+  // as plain text to the ini file.
+  std::string tls_pfx_password;
+};
+
+// Reads/writes the settings above through foundation::Config::load/save.
+// Missing files are reported as kNotFound so callers can decide whether that
+// is an error; malformed values fall back to defaults rather than failing the
+// whole load, matching the behaviour of a human-edited ini file.
+foundation::Result<NetConsoleSettings> load_net_console_settings(
+    const std::filesystem::path& path);
+foundation::Result<void> save_net_console_settings(
+    const std::filesystem::path& path, const NetConsoleSettings& settings);
 
 // Colour class of a log line. The view maps these onto brushes; the console
 // never formats anything for display beyond the text itself.

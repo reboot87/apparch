@@ -183,7 +183,7 @@ Result<FileWatcher> FileWatcher::create(const std::filesystem::path& directory,
 
   FileWatcher watcher;
   watcher.impl_ = std::move(impl);
-  return watcher;
+  return Result<FileWatcher>(std::move(watcher));
 #elif defined(__linux__)
   const int descriptor = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
   if (descriptor < 0) {

@@ -1,0 +1,105 @@
+# apparch
+
+一个 C++17 的分层应用骨架：底层是可复用的 `foundation`，其上是平台适配 `platform`、纯策略 `domain`、应用编排 `application`，最上层是视图 `ui`。层次依赖由 `scripts/check-layers.ps1` 守卫，不允许反向依赖。
+
+```text
+foundation  ->  platform / domain  ->  application  ->  ui
+```
+
+## 快速开始
+
+需要 CMake 3.21+（使用 presets 时）和 Ninja。Windows MSVC 工具链需 VS2022 14.30+；VS2017 14.16 未验证通过：旧 CRT 定义了 `exception_info` 宏，且编译器对 UTF-8 中文字面量处理不可靠。
+
+```bash
+# Windows x64 / MinGW-w64
+cmake --preset windows-x64-mingw
+cmake --build --preset windows-x64-mingw
+ctest --preset windows-x64-mingw
+
+# Windows x64 / MSVC + Ninja（需先进入 MSVC 开发环境）
+cmake --preset windows-x64-msvc-ninja
+cmake --build --preset windows-x64-msvc-ninja
+ctest --preset windows-x64-msvc-ninja
+
+# Linux x64（WSL 或原生）
+cmake --preset linux-x64
+cmake --build --preset linux-x64
+ctest --preset linux-x64
+```
+
+其他预设见 `CMakePresets.json`：`windows-x86-*`、`windows-arm64-*`、`linux-arm64`、`android-arm64`。Android 与 ARM64 MSVC 只做编译检查，不在 x64 runner 上执行测试。
+
+产物默认落在 `build/<preset>/bin`，插件落在 `build/<preset>/plugins`。
+
+## 命令行工具
+
+| 程序 | 用法 | 说明 |
+|---|---|---|
+| `apparch_cli` | `apparch_cli` | 组合根示例：日志注入、配置驱动存储、Note 增删查。 |
+| `apparch_files` | `apparch_files [目录]`；`apparch_files --list [目录]` | 文件管理器；Windows 开 GUI，其他平台用 `--list` 输出目录。 |
+| `apparch_net` | `apparch_net`；`--selftest`；`--http URL`；`--protocol` | 网络控制台；GUI 在 Windows，自检与协议说明跨平台。 |
+| `apparch_player` | `apparch_player [文件]`；`--info 文件` | 媒体播放器；Windows 开 GUI，`--info` 无界面打印媒体信息。 |
+| `apparch_web` | `apparch_web [--port N] [--host 127.0.0.1] [--config file.ini]` | 浏览器版网络控制台；启动本地 HTTP 服务并打印 URL，页面轮询 `/api/view` 并通过 `/api/action` 转发命令。 |
+| `apparch_plugin_info` | `apparch_plugin_info [目录]` | 列出插件元数据与拒绝加载的原因；默认扫描可执行文件目录。 |
+| `apparch_crash_report` | `apparch_crash_report <dump.dmp> [--html 路径] [--no-html] [--json 路径] [--quiet]`；`--latest [目录]` | 把 minidump 转成文本/HTML/JSON 报告。 |
+
+所有工具都通过 `foundation::command_line(argc, argv)` 取参数，避免 Windows 下窄字符 argv 被区域设置转换成错误路径。
+
+## 功能地图
+
+| 层 | 能力 |
+|---|---|
+| `foundation` | `Result/Error`、ScopeGuard、字节视图、格式化、字符串、hex/base64、glob、CRC32/FNV/SHA-256、Unicode、正则、压缩、JSON；文件/路径/配置/进程/环境/时间/UUID/随机/线程池/mmap/文件监控；日志、metrics、Event、Stopwatch、轻量自测框架；动态库加载与插件 C ABI。 |
+| `platform` | TCP/UDP/IPv6/DNS/命名管道/Unix socket、IoReactor、异步连接；可选 TLS/mTLS 包装；HTTP/1.1 会话（重定向、Cookie、gzip/deflate、keep-alive、代理、IPv6、可选客户端证书、multipart/form-data 表单与文件上传）；文件 KV 与可选 SQLite；崩溃捕获、注解、dump 轮转、分析与报告。 |
+| `domain` | 网络消息协议与帧编码、UDP 分片/重组、指数退避、心跳/ RTT 判定；播放状态与同步策略。 |
+| `application` | Note Workspace；文件浏览与增删改移动；网络控制台的传输、频道、认证、文件传输（流式落盘 + SHA-256 + 取消 + 断点续传）、HTTP 请求、配置持久化；播放器状态机、视图模型与会话令牌。 |
+| `ui` | Windows 文件管理器、播放器、网络控制台视图；其他平台提供可构建的 stub。 |
+
+更细的基础库契约见 `src/foundation/FOUNDATION.md`；播放器与插件的约定也集中在该文档。
+
+## 可选后端与开关
+
+| 开关 | 取值 | 说明 |
+|---|---|---|
+| `APPARCH_FORMAT_BACKEND` | `0`（内置）/ `1`（fmt） | 格式化后端，公共头不暴露 fmt。 |
+| `APPARCH_LOG_BACKEND` | `0`（内置）/ `1`（spdlog） | 日志后端，支持命名 logger、多 sink、source location。 |
+| `APPARCH_JSON_BACKEND` | `0`（内置）/ `1`（nlohmann/json） | JSON 后端。 |
+| `APPARCH_COMPRESS_BACKEND` | `0`（无）/ `1`（zlib） | 压缩后端；为 0 时 `compress()` 返回 `kNotConfigured`。 |
+| `APPARCH_TLS_BACKEND` | `auto` / `none`（或 `0`）/ `openssl`（或 `1`）/ `schannel` | TLS 后端：Windows `auto` 使用原生 SChannel，其他平台 `auto` 优先 OpenSSL；无后端时返回 `kNotConfigured`，不会降级明文。 |
+| `APPARCH_WITH_SQLITE` | `ON` / `OFF` | 是否编译 SQLite KV 适配器。 |
+| `APPARCH_ENABLE_CRASH` | `ON` / `OFF` | 崩溃捕获与分析库；关闭后普通程序不链 dbghelp/Crashpad/信号处理器。 |
+| `APPARCH_CRASH_BACKEND` | `0`（内建）/ `1`（Crashpad） | 需通过 Conan 工具链提供 Crashpad 依赖。 |
+| `APPARCH_ENABLE_HW_DECODE` | `0` / `1` | Windows DXVA 硬解；运行时仍可选强制软解或要求硬解。 |
+| `APPARCH_ENABLE_SANITIZERS` | `ON` / `OFF` | 非 MSVC 构建启用 ASan + UBSan。 |
+
+示例：
+
+```bash
+cmake -S . -B build/alternate -G Ninja \
+  -DAPPARCH_FORMAT_BACKEND=1 -DAPPARCH_LOG_BACKEND=1 \
+  -DAPPARCH_JSON_BACKEND=1 -DAPPARCH_COMPRESS_BACKEND=1 \
+  -DAPPARCH_TLS_BACKEND=openssl -DAPPARCH_WITH_SQLITE=ON
+```
+
+## 测试与发布
+
+```bash
+cmake --build <build-dir> --target apparch_symbols
+ctest --test-dir <build-dir> --output-on-failure
+```
+
+- `apparch_tests` 是主测试二进制，按模块拆成多个 translation unit。
+- `apparch_crash_tests` 单独验证真实崩溃转储与报告生成。
+- 插件测试使用 `build/<preset>/plugins` 下的有效插件与错误 ABI 夹具。
+- 符号归档写入 `build/<preset>/symbols/manifest.json`，CI 按平台/架构上传。
+- CI 覆盖 MSVC x64/x86/arm64、MinGW、Linux gcc/clang-ASan、macOS、Android、no-crash、alternate backends 与 Crashpad 编译检查。
+
+## 已知边界
+
+- 原生 GUI 视图目前只有 Win32；跨平台的网页 UI 先覆盖网络控制台（`apparch_web`），文件管理和播放器仍用 CLI/headless 验证。网页服务默认只绑定 `127.0.0.1`，前端不持有业务判断；TLS 密码不通过 `/api/config` 回显。
+- 媒体解码/输出仅 Windows（Media Foundation + WASAPI），无字幕、无播放列表、无网络流；硬解仅 DXVA。
+- 文件监控在 macOS 上返回 `kUnsupported`。
+- Windows 使用原生 SChannel（PFX/PKCS#12 证书 + 密码，`ca_file` 由系统信任库代替；`ca_certificate_pem` 可作为进程内信任根）；非 Windows 使用 OpenSSL（PEM 或 PEM 内存块）。两种后端都支持服务端请求客户端证书的 mTLS；SChannel 客户端证书必须是 PKCS#12，OpenSSL 使用 PEM。仍不支持证书自动选择策略、TLS 重协商与 ALPN。会话恢复由 `tls_export_session` / `TlsOptions::resume_session` 驱动，OpenSSL 用共享上下文保存服务端 ticket key 并可在测试中断言复用；SChannel 的缓存由系统策略（如 `ServerCacheTime`）管理，`tls_session_resumed` 报告实际是否复用，短生命周期进程不保证命中。
+- PFX 密码在 Windows 通过 DPAPI 加密后写入配置；没有系统密钥库的其他平台不持久化密码。旧配置中的明文密码会在下次保存时移除。
+- HTTP 客户端是 HTTP/1.1 会话模型，支持 `multipart/form-data`（文本字段 + 二进制文件，自动生成 Boundary，也提供独立的编解码 API）；不含 HTTP/2、SOCKS 代理或流式大文件上传。HTTP/2 暂不实现：当前 TLS 后端没有 ALPN，仓库和本地工具链也没有可用的 HPACK/HTTP2 依赖，HTTPS 场景无法协商 h2，明文 h2c 只能与自建端点互通，做半成品没有实际价值。
+- UDP 默认单报文上限 1200 字节，超长消息自动分片并按消息摘要重组（乱序、重复与畸形片段可安全处理），但没有重传和拥塞控制，丢包仍需上层重试；可靠文件传输走 TCP 或命名管道，接收方可从已有 `.part` 前缀续传，最终仍以 SHA-256 校验。

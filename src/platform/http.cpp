@@ -2,13 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <random>
 #include <utility>
 
+#include "foundation/text/checksum.hpp"
 #include "foundation/text/compress.hpp"
 #include "foundation/text/string.hpp"
 #include "platform/socket.hpp"
@@ -590,6 +593,342 @@ Result<HttpCookie> parse_http_cookie(std::string_view header,
 }
 
 // ---------------------------------------------------------------------------
+// multipart/form-data
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool multipart_bchar(char c) {
+  if (std::isalnum(static_cast<unsigned char>(c)) != 0) return true;
+  switch (c) {
+    case '\'':
+    case '(':
+    case ')':
+    case '+':
+    case '_':
+    case ',':
+    case '-':
+    case '.':
+    case '/':
+    case ':':
+    case '=':
+    case '?':
+    case ' ':
+      return true;
+    default:
+      return false;
+  }
+}
+
+void skip_spaces(std::string_view text, std::size_t* cursor) {
+  while (*cursor < text.size() &&
+         std::isspace(static_cast<unsigned char>(text[*cursor])) != 0) {
+    ++*cursor;
+  }
+}
+
+bool has_crlf(std::string_view text) {
+  return text.find('\r') != std::string_view::npos ||
+         text.find('\n') != std::string_view::npos;
+}
+
+std::string generate_boundary() {
+  static std::atomic<std::uint64_t> counter{0};
+  std::random_device device;
+  std::uint64_t value =
+      (static_cast<std::uint64_t>(device()) << 32U) ^
+      static_cast<std::uint64_t>(device());
+  value ^= static_cast<std::uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  value += counter.fetch_add(1U, std::memory_order_relaxed);
+  static const char digits[] = "0123456789abcdef";
+  std::string boundary = "----AppArchBoundary";
+  for (int shift = 60; shift >= 0; shift -= 4) {
+    boundary.push_back(digits[(value >> shift) & 0x0FU]);
+  }
+  return boundary;
+}
+
+using ParamList = std::vector<std::pair<std::string, std::string>>;
+
+// Parses `; key=value; key="value"` parameters. Quoted values may contain
+// escaped quotes and backslashes, and semicolons inside quotes are data.
+bool parse_params(std::string_view text, ParamList* out) {
+  std::size_t cursor = 0;
+  while (cursor < text.size()) {
+    skip_spaces(text, &cursor);
+    if (cursor >= text.size()) break;
+    if (text[cursor] == ';') {
+      ++cursor;
+      continue;
+    }
+    const std::size_t equals = text.find('=', cursor);
+    const std::size_t semicolon = text.find(';', cursor);
+    if (equals == std::string_view::npos ||
+        (semicolon != std::string_view::npos && equals > semicolon)) {
+      cursor =
+          semicolon == std::string_view::npos ? text.size() : semicolon + 1U;
+      continue;
+    }
+    const std::string key =
+        std::string(trim_view(text.substr(cursor, equals - cursor)));
+    cursor = equals + 1U;
+    skip_spaces(text, &cursor);
+    std::string value;
+    if (cursor < text.size() && text[cursor] == '"') {
+      ++cursor;
+      bool closed = false;
+      while (cursor < text.size()) {
+        const char c = text[cursor++];
+        if (c == '\\' && cursor < text.size()) {
+          value.push_back(text[cursor++]);
+        } else if (c == '"') {
+          closed = true;
+          break;
+        } else {
+          value.push_back(c);
+        }
+      }
+      if (!closed) return false;
+    } else {
+      const std::size_t end = text.find(';', cursor);
+      value = std::string(trim_view(text.substr(
+          cursor, end == std::string_view::npos ? std::string_view::npos
+                                                : end - cursor)));
+      cursor = end == std::string_view::npos ? text.size() : end;
+    }
+    if (!key.empty()) out->emplace_back(key, std::move(value));
+    const std::size_t next = text.find(';', cursor);
+    cursor = next == std::string_view::npos ? text.size() : next + 1U;
+  }
+  return true;
+}
+
+bool parse_disposition(std::string_view header, std::string* name,
+                       std::string* filename) {
+  const std::size_t semicolon = header.find(';');
+  if (semicolon == std::string_view::npos ||
+      !iequals(trim_view(header.substr(0U, semicolon)), "form-data")) {
+    return false;
+  }
+  ParamList params;
+  if (!parse_params(header.substr(semicolon + 1U), &params)) return false;
+  for (const auto& param : params) {
+    if (iequals(param.first, "name")) *name = param.second;
+    if (iequals(param.first, "filename")) *filename = param.second;
+  }
+  return !name->empty();
+}
+
+bool append_quoted(std::string* out, std::string_view value) {
+  if (has_crlf(value)) return false;
+  out->push_back('"');
+  for (const char c : value) {
+    if (c == '"' || c == '\\') out->push_back('\\');
+    out->push_back(c);
+  }
+  out->push_back('"');
+  return true;
+}
+
+bool append_multipart_part(std::string* body, const std::string& boundary,
+                           std::string_view name, std::string_view filename,
+                           std::string_view content_type,
+                           std::string_view data) {
+  if (name.empty() || has_crlf(name) || has_crlf(filename) ||
+      has_crlf(content_type)) {
+    return false;
+  }
+  *body += "--";
+  *body += boundary;
+  *body += "\r\n";
+  *body += "Content-Disposition: form-data; name=";
+  if (!append_quoted(body, name)) return false;
+  if (!filename.empty()) {
+    *body += "; filename=";
+    if (!append_quoted(body, filename)) return false;
+  }
+  *body += "\r\n";
+  if (!content_type.empty()) {
+    *body += "Content-Type: ";
+    body->append(content_type);
+    *body += "\r\n";
+  }
+  *body += "\r\n";
+  body->append(data);
+  *body += "\r\n";
+  return true;
+}
+
+bool parse_part_headers(std::string_view head, std::string* disposition,
+                        std::string* content_type) {
+  std::size_t cursor = 0;
+  while (cursor < head.size()) {
+    const std::size_t end = head.find("\r\n", cursor);
+    const std::string_view line = head.substr(
+        cursor, end == std::string_view::npos ? std::string_view::npos
+                                              : end - cursor);
+    const std::size_t colon = line.find(':');
+    if (colon != std::string_view::npos) {
+      const std::string_view name = trim_view(line.substr(0U, colon));
+      const std::string_view value = trim_view(line.substr(colon + 1U));
+      if (iequals(name, "Content-Disposition")) *disposition = std::string(value);
+      if (iequals(name, "Content-Type")) *content_type = std::string(value);
+    }
+    if (end == std::string_view::npos) break;
+    cursor = end + 2U;
+  }
+  return !disposition->empty();
+}
+
+}  // namespace
+
+Result<std::string> multipart_content_type(std::string_view boundary) {
+  if (boundary.empty() || boundary.size() > 70U ||
+      boundary.back() == ' ') {
+    return invalid_error(__func__, "invalid multipart boundary");
+  }
+  for (const char c : boundary) {
+    if (!multipart_bchar(c)) {
+      return invalid_error(__func__, "invalid multipart boundary character");
+    }
+  }
+  return std::string("multipart/form-data; boundary=") + std::string(boundary);
+}
+
+Result<std::string> multipart_boundary(std::string_view content_type) {
+  const std::size_t first = content_type.find(';');
+  if (first == std::string_view::npos ||
+      !starts_with_ci(trim_view(content_type.substr(0U, first)),
+                      "multipart/form-data")) {
+    return invalid_error(__func__, "Content-Type is not multipart/form-data");
+  }
+  ParamList params;
+  if (!parse_params(content_type.substr(first + 1U), &params)) {
+    return invalid_error(__func__, "invalid multipart Content-Type parameters");
+  }
+  for (const auto& param : params) {
+    if (!iequals(param.first, "boundary")) continue;
+    const auto checked = multipart_content_type(param.second);
+    if (!checked) return checked.error();
+    return param.second;
+  }
+  return invalid_error(__func__,
+                       "multipart Content-Type has no boundary parameter");
+}
+
+Result<std::string> encode_multipart_form(
+    const std::vector<HttpFormField>& fields,
+    const std::vector<HttpFormFile>& files, std::string* boundary_out,
+    std::string_view boundary_override) {
+  if (fields.empty() && files.empty()) {
+    return invalid_error(__func__, "no multipart form parts");
+  }
+  std::string boundary;
+  if (!boundary_override.empty()) {
+    const auto checked = multipart_content_type(boundary_override);
+    if (!checked) return checked.error();
+    boundary.assign(boundary_override);
+  } else {
+    boundary = generate_boundary();
+  }
+  std::string body;
+  for (const HttpFormField& field : fields) {
+    if (!append_multipart_part(&body, boundary, field.name, {},
+                               field.content_type, field.value)) {
+      return invalid_error(__func__, "invalid form field name or content type");
+    }
+  }
+  for (const HttpFormFile& file : files) {
+    if (!append_multipart_part(&body, boundary, file.name, file.filename,
+                               file.content_type, file.data)) {
+      return invalid_error(__func__, "invalid file part name or filename");
+    }
+  }
+  body += "--";
+  body += boundary;
+  body += "--\r\n";
+  if (boundary_out != nullptr) *boundary_out = boundary;
+  return body;
+}
+
+Result<std::vector<HttpMultipartPart>> decode_multipart_form(
+    std::string_view content_type, std::string_view body) {
+  auto boundary = multipart_boundary(content_type);
+  if (!boundary) return boundary.error();
+  const std::string delimiter = "--" + std::move(boundary).take();
+  const std::string marker = "\r\n" + delimiter;
+  std::vector<HttpMultipartPart> parts;
+
+  if (body.size() < delimiter.size() + 2U ||
+      body.compare(0U, delimiter.size(), delimiter) != 0) {
+    return format_error(__func__, "multipart body has no opening delimiter");
+  }
+  std::size_t cursor = delimiter.size();
+  for (;;) {
+    if (cursor > body.size()) {
+      return format_error(__func__, "malformed multipart body");
+    }
+    if (body.compare(cursor, 2U, "--") == 0) {
+      cursor += 2U;
+      if (body.compare(cursor, 2U, "\r\n") == 0) cursor += 2U;
+      if (cursor != body.size()) {
+        return format_error(__func__,
+                            "trailing bytes after multipart closing delimiter");
+      }
+      return parts;
+    }
+    if (body.compare(cursor, 2U, "\r\n") != 0) {
+      return format_error(__func__, "malformed multipart delimiter");
+    }
+    cursor += 2U;
+
+    const std::size_t head_end = body.find("\r\n\r\n", cursor);
+    if (head_end == std::string_view::npos) {
+      return format_error(__func__, "multipart part has no header terminator");
+    }
+    const std::string_view headers = body.substr(cursor, head_end - cursor);
+    cursor = head_end + 4U;
+
+    // A boundary-looking byte sequence inside file data is not a delimiter
+    // unless it starts a line and is followed by CRLF or "--".
+    std::size_t next = std::string_view::npos;
+    for (std::size_t probe = body.find(marker, cursor);
+         probe != std::string_view::npos;
+         probe = body.find(marker, probe + 1U)) {
+      const std::size_t tail = probe + marker.size();
+      if (tail + 2U <= body.size() &&
+          (body.compare(tail, 2U, "\r\n") == 0 ||
+           body.compare(tail, 2U, "--") == 0)) {
+        next = probe;
+        break;
+      }
+    }
+    if (next == std::string_view::npos) {
+      return format_error(__func__, "multipart body has no closing delimiter");
+    }
+    const std::string_view data = body.substr(cursor, next - cursor);
+
+    std::string disposition;
+    std::string part_type;
+    if (!parse_part_headers(headers, &disposition, &part_type)) {
+      return format_error(__func__,
+                          "multipart part has no Content-Disposition");
+    }
+    HttpMultipartPart part;
+    if (!parse_disposition(disposition, &part.name, &part.filename)) {
+      return format_error(__func__, "invalid multipart Content-Disposition");
+    }
+    part.content_type = std::move(part_type);
+    part.data = std::string(data);
+    parts.push_back(std::move(part));
+    // Skip the whole "\r\n--boundary" marker; the next iteration starts just
+    // after the delimiter, where "--" means the closing boundary.
+    cursor = next + marker.size();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // HttpSession
 // ---------------------------------------------------------------------------
 
@@ -603,20 +942,27 @@ struct HttpSession::Impl {
   std::vector<HttpCookie> cookies;
 
   static std::string pool_key(const Endpoint& endpoint, bool tls,
-                              bool verify_peer, const std::string& ca_file) {
+                              const HttpRequest& request) {
     // TLS settings are part of the key: a session must never reuse a
-    // connection that was established with different trust settings.
+    // connection that was established with different trust or identity
+    // settings. Hash in-memory PFX blobs so the key stays log-safe.
+    std::string identity;
+    if (!request.tls_certificate_pfx.empty()) {
+      identity = "pfx:" + foundation::sha256_hex(request.tls_certificate_pfx);
+    } else {
+      identity = "file:" + request.tls_cert_file + ":" + request.tls_key_file;
+    }
     return std::string(tls ? "https:" : "http:") + endpoint.host + ":" +
-           std::to_string(endpoint.port) + (verify_peer ? ":v" : ":i") +
-           (ca_file.empty() ? "" : ":" + ca_file);
+           std::to_string(endpoint.port) +
+           (request.tls_verify_peer ? ":v" : ":i") +
+           (request.tls_ca_file.empty() ? "" : ":" + request.tls_ca_file) +
+           (tls ? ":" + identity : "");
   }
 
   Result<std::unique_ptr<ByteChannel>> acquire(
       const Endpoint& endpoint, std::string* prefix, int timeout_ms, bool tls,
-      bool verify_peer, const std::string& ca_file,
-      const std::string& server_name) {
-    const std::string key =
-        pool_key(endpoint, tls, verify_peer, ca_file);
+      const HttpRequest& request, const std::string& server_name) {
+    const std::string key = pool_key(endpoint, tls, request);
     auto found = connections.find(key);
     if (found != connections.end()) {
       if (!found->second.channel->closed()) {
@@ -634,9 +980,13 @@ struct HttpSession::Impl {
       return std::unique_ptr<ByteChannel>(std::move(connected).take());
     }
     TlsOptions options;
-    options.verify_peer = verify_peer;
+    options.verify_peer = request.tls_verify_peer;
     options.server_name = server_name.empty() ? endpoint.host : server_name;
-    options.ca_file = ca_file;
+    options.ca_file = request.tls_ca_file;
+    options.cert_file = request.tls_cert_file;
+    options.key_file = request.tls_key_file;
+    options.certificate_pfx = request.tls_certificate_pfx;
+    options.pfx_password = request.tls_pfx_password;
     options.handshake_timeout_ms = timeout_ms;
     auto wrapped = tls_wrap_client(std::move(connected).take(), options);
     if (!wrapped) return wrapped.error();
@@ -708,6 +1058,27 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
   std::string url = request.url;
   std::vector<std::string> chain;
   std::string body = request.body;
+  std::string multipart_type;
+
+  if (!request.form_fields.empty() || !request.form_files.empty()) {
+    if (!body.empty()) {
+      return invalid_error(__func__, "body and form parts cannot be combined");
+    }
+    for (const HttpHeader& header : request.headers) {
+      if (iequals(header.name, "Content-Type")) {
+        return invalid_error(
+            __func__, "Content-Type is generated for multipart form parts");
+      }
+    }
+    std::string boundary;
+    auto encoded = encode_multipart_form(request.form_fields, request.form_files,
+                                         &boundary, request.form_boundary);
+    if (!encoded) return encoded.error();
+    body = std::move(encoded).take();
+    auto content_type = multipart_content_type(boundary);
+    if (!content_type) return content_type.error();
+    multipart_type = std::move(content_type).take();
+  }
 
   for (int hop = 0; hop <= max_redirects; ++hop) {
     auto parsed = parse_http_url(url);
@@ -741,12 +1112,9 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
         request.timeout_millis, 60000U));
     std::string prefix;
     const std::string pool_key =
-        HttpSession::Impl::pool_key(endpoint, use_tls, request.tls_verify_peer,
-                                    request.tls_ca_file);
-    auto acquired =
-        impl_->acquire(endpoint, &prefix, timeout, use_tls,
-                       request.tls_verify_peer, request.tls_ca_file,
-                       target.host);
+        HttpSession::Impl::pool_key(endpoint, use_tls, request);
+    auto acquired = impl_->acquire(endpoint, &prefix, timeout, use_tls, request,
+                                   target.host);
     if (!acquired) {
       return Error(ErrorCode::kIo,
                    __func__ + std::string(": connect to ") + endpoint.host +
@@ -787,6 +1155,11 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
       }
     }
     if (!has_accept_encoding) head += "Accept-Encoding: gzip, deflate\r\n";
+    if (!multipart_type.empty()) {
+      head += "Content-Type: ";
+      head += multipart_type;
+      head += "\r\n";
+    }
     head += "Content-Length: ";
     head += std::to_string(body.size());
     head += "\r\n\r\n";
@@ -850,6 +1223,10 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
          method == "POST")) {
       request.method = "GET";
       body.clear();
+      request.form_fields.clear();
+      request.form_files.clear();
+      request.form_boundary.clear();
+      multipart_type.clear();
     }
     (void)reused;
   }

@@ -43,21 +43,20 @@ jobs:
           # host_target spelling: the runner is x64, so use the x64 host
           # toolchain for every cross target. Plain "arm64" selects an
           # ARM64 clang.exe that cannot execute on an x64 runner.
+          # Windows auto now selects the native SChannel backend, so every
+          # MSVC architecture can exercise TLS without cross-arch OpenSSL.
           - arch: x64
             vcvars: amd64
             test: true
-            tls: auto
-          # The runner only ships x64 OpenSSL libraries. Cross targets are
-          # compile checks, so use the explicit no-TLS adapter instead of
-          # linking libraries for the wrong architecture.
+            tls: schannel
           - arch: x86
             vcvars: amd64_x86
             test: true
-            tls: none
+            tls: schannel
           - arch: arm64
             vcvars: amd64_arm64
             test: false
-            tls: none
+            tls: schannel
     steps:
       - uses: actions/checkout@v4
 

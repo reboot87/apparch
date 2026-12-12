@@ -13,6 +13,13 @@ else()
   set(APPARCH_UI_SOURCE null/file_manager_null.cpp)
 endif()
 
+# The browser front end is toolkit-independent and available on every platform;
+# Win32 additionally keeps the native views for the existing executables.
+set(APPARCH_UI_SOURCE
+  ${APPARCH_UI_SOURCE}
+  web/web_console.cpp
+)
+
 add_library(apparch_ui STATIC ${APPARCH_UI_SOURCE})
 
 target_include_directories(apparch_ui PUBLIC "${CMAKE_SOURCE_DIR}/src")

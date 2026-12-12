@@ -16,6 +16,31 @@ struct HttpHeader {
   std::string value;
 };
 
+// One text field of a multipart/form-data request. `content_type` is optional;
+// when empty no per-part Content-Type header is emitted.
+struct HttpFormField {
+  std::string name;
+  std::string value;
+  std::string content_type;
+};
+
+// One file part. `data` is byte-safe, so arbitrary binary content is allowed.
+struct HttpFormFile {
+  std::string name;
+  std::string filename;
+  std::string content_type = "application/octet-stream";
+  std::string data;
+};
+
+// Parsed view of one multipart part. A part with an empty `filename` is a
+// regular field; otherwise it is a file upload.
+struct HttpMultipartPart {
+  std::string name;
+  std::string filename;
+  std::string content_type;
+  std::string data;
+};
+
 struct HttpRequest {
   std::string method = "GET";
   // http://host[:port]/path?query or https://... IPv6 literals use brackets,
@@ -25,8 +50,22 @@ struct HttpRequest {
   // ca_file empty means the system trust store.
   bool tls_verify_peer = true;
   std::string tls_ca_file;
+  // Optional client certificate for mutual TLS. PEM fields are used by the
+  // OpenSSL backend; the PFX fields are used by Windows SChannel.
+  std::string tls_cert_file;
+  std::string tls_key_file;
+  std::string tls_certificate_pfx;
+  std::string tls_pfx_password;
   std::vector<HttpHeader> headers;
   std::string body;
+  // multipart/form-data parts. When either vector is non-empty, HttpSession
+  // builds the body and Content-Type automatically; supplying `body` or a
+  // manual Content-Type together with form parts is an error.
+  std::vector<HttpFormField> form_fields;
+  std::vector<HttpFormFile> form_files;
+  // Optional explicit boundary. Must contain only RFC 2046 bchars; a safe
+  // random boundary is generated when empty.
+  std::string form_boundary;
   std::size_t timeout_millis = 10000;
   // Response body cap; a larger body is an error rather than an allocation.
   std::size_t max_body_bytes = 16U * 1024U * 1024U;
@@ -100,6 +139,26 @@ foundation::Result<HttpUrl> parse_http_url(std::string_view url);
 // Parses one Set-Cookie header against the domain that served it.
 foundation::Result<HttpCookie> parse_http_cookie(std::string_view header,
                                                  std::string_view host);
+
+// Serializes form parts into a multipart/form-data body. When `boundary` is
+// non-null it receives the boundary actually used, which the caller must put
+// in the Content-Type header (see the helpers below).
+foundation::Result<std::string> encode_multipart_form(
+    const std::vector<HttpFormField>& fields,
+    const std::vector<HttpFormFile>& files, std::string* boundary = nullptr,
+    std::string_view boundary_override = {});
+
+// Parses a multipart/form-data body. `content_type` is the full header value
+// and must carry a boundary parameter. CRLF line endings and a final closing
+// delimiter are required, as specified by RFC 2046/7578.
+foundation::Result<std::vector<HttpMultipartPart>> decode_multipart_form(
+    std::string_view content_type, std::string_view body);
+
+// Builds / parses the `multipart/form-data; boundary=...` Content-Type value.
+foundation::Result<std::string> multipart_content_type(
+    std::string_view boundary);
+foundation::Result<std::string> multipart_boundary(
+    std::string_view content_type);
 
 // Convenience one-shot request with a fresh session. No cookies or pooled
 // connections survive it; use HttpSession when that matters.

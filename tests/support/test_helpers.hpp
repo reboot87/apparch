@@ -20,7 +20,9 @@
 #include <unistd.h>
 #endif
 
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -203,6 +205,40 @@ class ScriptedHttpServer {
           request.append(buffer, static_cast<std::size_t>(got));
         }
         if (request.empty()) break;
+
+        // Read the body announced by Content-Length so uploads are captured in
+        // full instead of stopping at the request head.
+        const std::size_t head_end = request.find("\r\n\r\n");
+        if (head_end != std::string::npos) {
+          const std::string head = request.substr(0U, head_end);
+          std::size_t expected = 0;
+          std::size_t line = 0;
+          while (line < head.size()) {
+            const std::size_t eol = head.find("\r\n", line);
+            const std::string field =
+                head.substr(line, eol == std::string::npos
+                                      ? std::string::npos
+                                      : eol - line);
+            const std::size_t colon = field.find(':');
+            if (colon != std::string::npos) {
+              std::string name = field.substr(0U, colon);
+              for (char& c : name) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+              }
+              if (name == "content-length") {
+                expected = static_cast<std::size_t>(
+                    std::strtoul(field.substr(colon + 1U).c_str(), nullptr, 10));
+              }
+            }
+            if (eol == std::string::npos) break;
+            line = eol + 2U;
+          }
+          while (request.size() - (head_end + 4U) < expected) {
+            const int got = ::recv(client, buffer, sizeof(buffer), 0);
+            if (got <= 0) break;
+            request.append(buffer, static_cast<std::size_t>(got));
+          }
+        }
         {
           std::lock_guard<std::mutex> lock(mutex_);
           requests_.push_back(request);

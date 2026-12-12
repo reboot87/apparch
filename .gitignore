@@ -1,7 +1,10 @@
 build/
 out/
 artifacts/
+output/
 Testing/
+# Generated documentation snapshot; not a project deliverable.
+apparch_cpp_coding_standard.html
 CMakeUserPresets.json
 .vcpkg/
 .vs/

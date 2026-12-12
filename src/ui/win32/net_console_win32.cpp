@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-#include "foundation/system/config.hpp"
+#include "application/net_console.hpp"
 #include "foundation/system/path.hpp"
 #include "foundation/text/humanize.hpp"
 #include "ui/win32/win32_utf8.hpp"
@@ -80,6 +80,10 @@ enum : int {
   kCancelTransferButton = 1040,
   kTransferList = 1041,
   kTransferLabel = 1042,
+  kTlsPfxFileLabel = 1043,
+  kTlsPfxFileEdit = 1044,
+  kTlsPfxPasswordLabel = 1045,
+  kTlsPfxPasswordEdit = 1046,
 };
 
 enum : int {
@@ -150,6 +154,10 @@ struct ViewState {
   HWND tls_cert_label = nullptr;
   HWND tls_key_label = nullptr;
   HWND tls_server_label = nullptr;
+  HWND tls_pfx_file_label = nullptr;
+  HWND tls_pfx_file = nullptr;
+  HWND tls_pfx_password_label = nullptr;
+  HWND tls_pfx_password = nullptr;
   HWND send = nullptr;
   HWND send_button = nullptr;
   HWND http_method = nullptr;
@@ -514,7 +522,7 @@ void apply_view(ViewState& state, const application::NetView& view) {
 // ---- layout ---------------------------------------------------------------
 
 constexpr int kMargin = 10;
-constexpr int kLogTop = 142;
+constexpr int kLogTop = 168;
 // Height reserved below the log. Starting at send_y (log bottom + 8), the
 // three rows occupy 74 px; add the leading gap and an 8 px bottom margin gives
 // 90 px. Overshooting leaves a dead band under the status line that looks like
@@ -562,9 +570,14 @@ void layout(ViewState& state, int width, int height) {
   MoveWindow(state.tls_server_label, kMargin + 548, 96, 44, 18, TRUE);
   MoveWindow(state.tls_server, kMargin + 596, 92,
              std::max(content - 596, 80), 22, TRUE);
+  MoveWindow(state.tls_pfx_file_label, kMargin, 120, 60, 18, TRUE);
+  MoveWindow(state.tls_pfx_file, kMargin + 64, 116, 320, 22, TRUE);
+  MoveWindow(state.tls_pfx_password_label, kMargin + 392, 120, 56, 18, TRUE);
+  MoveWindow(state.tls_pfx_password, kMargin + 452, 116,
+             std::max(content - 452, 80), 22, TRUE);
 
-  // Row 4: status line.
-  MoveWindow(state.status, kMargin, 118, content, 20, TRUE);
+  // Row 5: status line.
+  MoveWindow(state.status, kMargin, 144, content, 20, TRUE);
 
   // Log list and peer list fill the middle.
   const int log_height = std::max(height - kLogTop - kBottomRows, 60);
@@ -676,6 +689,16 @@ void create_children(ViewState& state) {
   state.tls_key = make_edit(state, L"", kTlsKeyEdit);
   state.tls_server_label = make_label(state, L"SNI", kTlsServerLabel);
   state.tls_server = make_edit(state, L"", kTlsServerEdit);
+  state.tls_pfx_file_label = make_label(state, L"PFX 文件", kTlsPfxFileLabel);
+  state.tls_pfx_file = make_edit(state, L"", kTlsPfxFileEdit);
+  state.tls_pfx_password_label =
+      make_label(state, L"密码", kTlsPfxPasswordLabel);
+  state.tls_pfx_password = CreateWindowExW(
+      WS_EX_CLIENTEDGE, L"Edit", L"",
+      WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD, 0, 0, 220, 22,
+      state.window,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTlsPfxPasswordEdit)),
+      GetModuleHandleW(nullptr), nullptr);
 
   state.log = CreateWindowExW(
       WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
@@ -768,7 +791,9 @@ void create_children(ViewState& state) {
                        state.tls_verify, state.tls_ca, state.tls_cert,
                        state.tls_key, state.tls_server, state.tls_ca_label,
                        state.tls_cert_label, state.tls_key_label,
-                       state.tls_server_label, state.send,
+                       state.tls_server_label, state.tls_pfx_file_label,
+                       state.tls_pfx_file, state.tls_pfx_password_label,
+                       state.tls_pfx_password, state.send,
                        state.send_button, state.token,
                        state.token_label, state.http_method, state.http_url,
                        state.http_button,
@@ -789,14 +814,19 @@ void create_children(ViewState& state) {
 
 // ---- commands -------------------------------------------------------------
 
+void report_error(ViewState& state, const foundation::Error& error,
+                  const wchar_t* action) {
+  std::wstring message = action;
+  message += L" 失败：";
+  message += widen(error.message);
+  MessageBoxW(state.window, message.c_str(), L"网络控制台",
+              MB_OK | MB_ICONWARNING);
+}
+
 void report(ViewState& state, const foundation::Result<void>& result,
             const wchar_t* action) {
   if (result.ok()) return;
-  std::wstring message = action;
-  message += L" 失败：";
-  message += widen(result.error().message);
-  MessageBoxW(state.window, message.c_str(), L"网络控制台",
-              MB_OK | MB_ICONWARNING);
+  report_error(state, result.error(), action);
 }
 
 std::filesystem::path config_path() {
@@ -806,71 +836,76 @@ std::filesystem::path config_path() {
 }
 
 void save_config(ViewState& state) {
-  foundation::Config config;
-  config.set("transport",
-             std::to_string(static_cast<int>(SendMessageW(
-                 state.transport, CB_GETCURSEL, 0, 0))));
-  config.set("host", narrow(get_text(state.host)));
-  config.set("port", narrow(get_text(state.port)));
-  config.set("name", narrow(get_text(state.name)));
-  config.set("channel", narrow(get_text(state.channel)));
-  config.set("token", narrow(get_text(state.token)));
-  config.set("http_method",
-             std::to_string(static_cast<int>(SendMessageW(
-                 state.http_method, CB_GETCURSEL, 0, 0))));
-  config.set("http_url", narrow(get_text(state.http_url)));
-  config.set("tls_enable",
-             SendMessageW(state.tls_enable, BM_GETCHECK, 0, 0) == BST_CHECKED
-                 ? "1"
-                 : "0");
-  config.set("tls_verify",
-             SendMessageW(state.tls_verify, BM_GETCHECK, 0, 0) == BST_CHECKED
-                 ? "1"
-                 : "0");
-  config.set("tls_ca", narrow(get_text(state.tls_ca)));
-  config.set("tls_cert", narrow(get_text(state.tls_cert)));
-  config.set("tls_key", narrow(get_text(state.tls_key)));
-  config.set("tls_server", narrow(get_text(state.tls_server)));
-  (void)config.save(config_path());
+  application::NetConsoleSettings settings;
+  const int transport_index = static_cast<int>(
+      SendMessageW(state.transport, CB_GETCURSEL, 0, 0));
+  settings.transport =
+      (transport_index >= 0 && transport_index < kTransportCount)
+          ? kTransports[transport_index].kind
+          : application::TransportKind::kTcpServer;
+  settings.host = narrow(get_text(state.host));
+  settings.port = narrow(get_text(state.port));
+  settings.name = narrow(get_text(state.name));
+  settings.channel = narrow(get_text(state.channel));
+  settings.token = narrow(get_text(state.token));
+  const int method_index = static_cast<int>(
+      SendMessageW(state.http_method, CB_GETCURSEL, 0, 0));
+  settings.http_method =
+      (method_index >= 0 && method_index < kHttpMethodCount)
+          ? narrow(kHttpMethods[method_index])
+          : "GET";
+  settings.http_url = narrow(get_text(state.http_url));
+  settings.tls_enable =
+      SendMessageW(state.tls_enable, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  settings.tls_verify =
+      SendMessageW(state.tls_verify, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  settings.tls_ca = narrow(get_text(state.tls_ca));
+  settings.tls_cert = narrow(get_text(state.tls_cert));
+  settings.tls_key = narrow(get_text(state.tls_key));
+  settings.tls_server = narrow(get_text(state.tls_server));
+  settings.tls_pfx_file = narrow(get_text(state.tls_pfx_file));
+  settings.tls_pfx_password = narrow(get_text(state.tls_pfx_password));
+  report(state, application::save_net_console_settings(config_path(), settings),
+         L"保存配置");
 }
 
 void load_config(ViewState& state) {
-  auto loaded = foundation::Config::load(config_path());
-  if (!loaded) return;
-  const foundation::Config& config = loaded.value();
-  const auto transport = config.get_int("transport");
-  if (transport && transport.value() >= 0 &&
-      transport.value() < kTransportCount) {
-    SendMessageW(state.transport, CB_SETCURSEL,
-                 static_cast<WPARAM>(transport.value()), 0);
+  const auto loaded = application::load_net_console_settings(config_path());
+  if (!loaded) {
+    if (loaded.error().is(foundation::ErrorCode::kNotFound)) return;
+    report_error(state, loaded.error(), L"加载配置");
+    return;
   }
-  set_text(state.host, widen(config.get("host", narrow(get_text(state.host)))));
-  set_text(state.port, widen(config.get("port", narrow(get_text(state.port)))));
-  set_text(state.name, widen(config.get("name", narrow(get_text(state.name)))));
-  set_text(state.channel,
-           widen(config.get("channel", narrow(get_text(state.channel)))));
-  set_text(state.token, widen(config.get("token", narrow(get_text(state.token)))));
-  set_text(state.http_url,
-           widen(config.get("http_url", narrow(get_text(state.http_url)))));
-  const auto method = config.get_int("http_method");
-  if (method && method.value() >= 0 && method.value() < kHttpMethodCount) {
-    SendMessageW(state.http_method, CB_SETCURSEL,
-                 static_cast<WPARAM>(method.value()), 0);
+  const application::NetConsoleSettings& settings = loaded.value();
+  for (int index = 0; index < kTransportCount; ++index) {
+    if (kTransports[index].kind == settings.transport) {
+      SendMessageW(state.transport, CB_SETCURSEL, static_cast<WPARAM>(index), 0);
+      break;
+    }
   }
-  const auto tls_enable = config.get_bool("tls_enable");
-  if (tls_enable) {
-    SendMessageW(state.tls_enable, BM_SETCHECK,
-                 tls_enable.value() ? BST_CHECKED : BST_UNCHECKED, 0);
+  set_text(state.host, widen(settings.host));
+  set_text(state.port, widen(settings.port));
+  set_text(state.name, widen(settings.name));
+  set_text(state.channel, widen(settings.channel));
+  set_text(state.token, widen(settings.token));
+  for (int index = 0; index < kHttpMethodCount; ++index) {
+    if (narrow(kHttpMethods[index]) == settings.http_method) {
+      SendMessageW(state.http_method, CB_SETCURSEL, static_cast<WPARAM>(index),
+                   0);
+      break;
+    }
   }
-  const auto tls_verify = config.get_bool("tls_verify");
-  if (tls_verify) {
-    SendMessageW(state.tls_verify, BM_SETCHECK,
-                 tls_verify.value() ? BST_CHECKED : BST_UNCHECKED, 0);
-  }
-  set_text(state.tls_ca, widen(config.get("tls_ca", "")));
-  set_text(state.tls_cert, widen(config.get("tls_cert", "")));
-  set_text(state.tls_key, widen(config.get("tls_key", "")));
-  set_text(state.tls_server, widen(config.get("tls_server", "")));
+  set_text(state.http_url, widen(settings.http_url));
+  SendMessageW(state.tls_enable, BM_SETCHECK,
+               settings.tls_enable ? BST_CHECKED : BST_UNCHECKED, 0);
+  SendMessageW(state.tls_verify, BM_SETCHECK,
+               settings.tls_verify ? BST_CHECKED : BST_UNCHECKED, 0);
+  set_text(state.tls_ca, widen(settings.tls_ca));
+  set_text(state.tls_cert, widen(settings.tls_cert));
+  set_text(state.tls_key, widen(settings.tls_key));
+  set_text(state.tls_server, widen(settings.tls_server));
+  set_text(state.tls_pfx_file, widen(settings.tls_pfx_file));
+  set_text(state.tls_pfx_password, widen(settings.tls_pfx_password));
   refresh_field_labels(state);
 }
 
@@ -913,6 +948,8 @@ void do_start(ViewState& state) {
   config.tls_cert_file = narrow(get_text(state.tls_cert));
   config.tls_key_file = narrow(get_text(state.tls_key));
   config.tls_server_name = narrow(get_text(state.tls_server));
+  config.tls_pfx_file = narrow(get_text(state.tls_pfx_file));
+  config.tls_pfx_password = narrow(get_text(state.tls_pfx_password));
   state.console->configure(config);
 
   state.console->set_name(narrow(get_text(state.name)));

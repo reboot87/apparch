@@ -95,10 +95,10 @@ std::filesystem::path write_dump(EXCEPTION_POINTERS* info,
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) {
-      MINIDUMP_EXCEPTION_INFORMATION exception_info{};
-      exception_info.ThreadId = GetCurrentThreadId();
-      exception_info.ExceptionPointers = info;
-      exception_info.ClientPointers = FALSE;
+      MINIDUMP_EXCEPTION_INFORMATION dump_exception_info{};
+      dump_exception_info.ThreadId = GetCurrentThreadId();
+      dump_exception_info.ExceptionPointers = info;
+      dump_exception_info.ClientPointers = FALSE;
 
       DWORD flags = MiniDumpNormal | MiniDumpWithThreadInfo |
                     MiniDumpWithUnloadedModules | MiniDumpWithProcessThreadData;
@@ -108,7 +108,7 @@ std::filesystem::path write_dump(EXCEPTION_POINTERS* info,
 
       ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
                              static_cast<MINIDUMP_TYPE>(flags),
-                             info != nullptr ? &exception_info : nullptr,
+                             info != nullptr ? &dump_exception_info : nullptr,
                              nullptr, nullptr) != FALSE;
       if (!ok && info != nullptr) {
         // Some dbghelp versions reject a hand-built EXCEPTION_POINTERS. The

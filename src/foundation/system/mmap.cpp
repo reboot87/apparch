@@ -141,7 +141,7 @@ Result<MappedFile> MappedFile::open(const std::filesystem::path& path) {
   mapped.handle_ = file;
   mapped.data_ = static_cast<const std::uint8_t*>(view);
   mapped.size_ = static_cast<std::size_t>(file_size.QuadPart);
-  return mapped;
+  return Result<MappedFile>(std::move(mapped));
 #else
   const std::string native = path.native();
   const int descriptor = ::open(native.c_str(), O_RDONLY | O_CLOEXEC);

@@ -5,6 +5,7 @@
 
 #include "application/file_browser.hpp"
 #include "application/media_player.hpp"
+#include "application/net_console.hpp"
 #include "application/kv_note_repository.hpp"
 #include "application/workspace.hpp"
 #include "foundation/core/bit_flags.hpp"
@@ -43,6 +44,7 @@
 #include "foundation/system/thread.hpp"
 #include "foundation/system/time.hpp"
 #include "platform/http.hpp"
+#include "platform/secret_store.hpp"
 #include "platform/store_factory.hpp"
 
 #include <algorithm>
@@ -308,4 +310,96 @@ APPARCH_TEST_CASE("file browser move, empty directory and filter") {
   APPARCH_CHECK(path_exists(scratch / "src"));
 
   std::filesystem::remove_all(scratch);
+}
+
+APPARCH_TEST_CASE("net console settings round trip") {
+  const auto root =
+      std::filesystem::temp_directory_path() / "apparch-net-settings";
+  std::filesystem::remove_all(root);
+  APPARCH_CHECK(foundation::ensure_dir(root).ok());
+  const auto path = root / "net_console.ini";
+
+  application::NetConsoleSettings settings;
+  settings.transport = application::TransportKind::kPipeClient;
+  settings.host = "localhost";
+  settings.port = "5000";
+  settings.name = "tester";
+  settings.channel = "lab";
+  settings.token = "secret";
+  settings.http_method = "HEAD";
+  settings.http_url = "http://localhost/health";
+  settings.tls_enable = true;
+  settings.tls_verify = false;
+  settings.tls_ca = "ca.pem";
+  settings.tls_cert = "cert.pem";
+  settings.tls_key = "key.pem";
+  settings.tls_server = "example.test";
+  settings.tls_pfx_file = "device.pfx";
+  settings.tls_pfx_password = "p@ss";
+
+  APPARCH_CHECK(application::save_net_console_settings(path, settings).ok());
+  const auto loaded = application::load_net_console_settings(path);
+  APPARCH_CHECK(loaded.ok());
+  APPARCH_CHECK(loaded.value().transport == settings.transport);
+  APPARCH_CHECK_EQ(loaded.value().host, settings.host);
+  APPARCH_CHECK_EQ(loaded.value().port, settings.port);
+  APPARCH_CHECK_EQ(loaded.value().name, settings.name);
+  APPARCH_CHECK_EQ(loaded.value().channel, settings.channel);
+  APPARCH_CHECK_EQ(loaded.value().token, settings.token);
+  APPARCH_CHECK_EQ(loaded.value().http_method, settings.http_method);
+  APPARCH_CHECK_EQ(loaded.value().http_url, settings.http_url);
+  APPARCH_CHECK(loaded.value().tls_enable == settings.tls_enable);
+  APPARCH_CHECK(loaded.value().tls_verify == settings.tls_verify);
+  APPARCH_CHECK_EQ(loaded.value().tls_ca, settings.tls_ca);
+  APPARCH_CHECK_EQ(loaded.value().tls_cert, settings.tls_cert);
+  APPARCH_CHECK_EQ(loaded.value().tls_key, settings.tls_key);
+  APPARCH_CHECK_EQ(loaded.value().tls_server, settings.tls_server);
+  APPARCH_CHECK_EQ(loaded.value().tls_pfx_file, settings.tls_pfx_file);
+  if (platform::secret_store_available()) {
+    APPARCH_CHECK_EQ(loaded.value().tls_pfx_password, settings.tls_pfx_password);
+  } else {
+    APPARCH_CHECK(loaded.value().tls_pfx_password.empty());
+  }
+
+  // The password must never appear in the ini, on any platform.
+  {
+    std::ifstream saved(path, std::ios::in);
+    const std::string text((std::istreambuf_iterator<char>(saved)),
+                           std::istreambuf_iterator<char>());
+    APPARCH_CHECK(text.find(settings.tls_pfx_password) == std::string::npos);
+    APPARCH_CHECK(text.find("tls_pfx_password=") == std::string::npos);
+  }
+
+  // Old ini files stored UI combo indices; those still load with the same
+  // mapping the view used before the persistence moved into the application.
+  {
+    std::ofstream legacy(path, std::ios::out | std::ios::trunc);
+    legacy << "transport=2\n"
+           << "http_method=1\n"
+           << "name=legacy\n"
+           << "tls_pfx_password=legacy-secret\n";
+  }
+  const auto migrated = application::load_net_console_settings(path);
+  APPARCH_CHECK(migrated.ok());
+  APPARCH_CHECK(migrated.value().transport ==
+                application::TransportKind::kUdp);
+  APPARCH_CHECK_EQ(migrated.value().http_method, std::string("POST"));
+  APPARCH_CHECK_EQ(migrated.value().name, std::string("legacy"));
+  APPARCH_CHECK_EQ(migrated.value().tls_pfx_password,
+                   std::string("legacy-secret"));
+
+  // Rewriting a migrated config must drop the plaintext key.
+  const auto rewritten_path = root / "net_console_rewritten.ini";
+  APPARCH_CHECK(
+      application::save_net_console_settings(rewritten_path, migrated.value())
+          .ok());
+  {
+    std::ifstream rewritten(rewritten_path, std::ios::in);
+    const std::string text((std::istreambuf_iterator<char>(rewritten)),
+                           std::istreambuf_iterator<char>());
+    APPARCH_CHECK(text.find("legacy-secret") == std::string::npos);
+    APPARCH_CHECK(text.find("tls_pfx_password=") == std::string::npos);
+  }
+
+  std::filesystem::remove_all(root);
 }

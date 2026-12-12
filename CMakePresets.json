@@ -25,19 +25,31 @@
       "name": "windows-x64-msvc-ninja",
       "inherits": "base",
       "displayName": "Windows x64 (MSVC + Ninja)",
-      "toolchainFile": "${sourceDir}/cmake/msvc-ninja.cmake"
+      "toolchainFile": "${sourceDir}/cmake/msvc-ninja.cmake",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_PROCESSOR": "x64",
+        "APPARCH_MSVC_TARGET_ARCH": "x64"
+      }
     },
     {
       "name": "windows-x86-msvc-ninja",
       "inherits": "base",
       "displayName": "Windows x86 (MSVC + Ninja)",
-      "toolchainFile": "${sourceDir}/cmake/msvc-ninja.cmake"
+      "toolchainFile": "${sourceDir}/cmake/msvc-ninja.cmake",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_PROCESSOR": "x86",
+        "APPARCH_MSVC_TARGET_ARCH": "x86"
+      }
     },
     {
       "name": "windows-arm64-msvc-ninja",
       "inherits": "base",
       "displayName": "Windows ARM64 (MSVC + Ninja)",
-      "toolchainFile": "${sourceDir}/cmake/msvc-ninja.cmake"
+      "toolchainFile": "${sourceDir}/cmake/msvc-ninja.cmake",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_PROCESSOR": "arm64",
+        "APPARCH_MSVC_TARGET_ARCH": "arm64"
+      }
     },
     {
       "name": "windows-x64-msvc",

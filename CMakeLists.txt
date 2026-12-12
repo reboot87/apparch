@@ -131,6 +131,12 @@ add_executable(apparch_player tools/media_player_main.cpp)
 target_link_libraries(apparch_player PRIVATE
   apparch_ui apparch_application apparch_foundation)
 
+# Browser front end: a small loopback HTTP server that renders NetView and
+# forwards commands. Built on every platform, independent of the native GUI.
+add_executable(apparch_web tools/web_main.cpp)
+target_link_libraries(apparch_web PRIVATE
+  apparch_ui apparch_application apparch_foundation)
+
 enable_testing()
 # One binary, one case registry, several translation units: a change to the
 # player no longer recompiles every foundation test, and failures report the
@@ -145,9 +151,10 @@ add_executable(apparch_tests
   tests/test_application.cpp
   tests/test_platform.cpp
   tests/test_media_player.cpp
-  tests/test_net.cpp)
+  tests/test_net.cpp
+  tests/test_web_ui.cpp)
 target_include_directories(apparch_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests")
-target_link_libraries(apparch_tests PRIVATE apparch_application apparch_foundation)
+target_link_libraries(apparch_tests PRIVATE apparch_ui apparch_application apparch_foundation)
 add_test(NAME apparch_unit_tests COMMAND apparch_tests)
 
 # Plugins are MODULE libraries collected in one directory: dropping a library

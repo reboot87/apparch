@@ -14,24 +14,72 @@ namespace apparch::platform {
 
 enum class TlsMode { kClient, kServer };
 
+// Opaque session state carried between handshakes. SChannel keeps its cache
+// inside the OS, so `ticket` is empty for that backend and resumption happens
+// automatically for the same process/credential/server name.
+struct TlsSession {
+  std::string backend;
+  std::string ticket;  // opaque bytes; may contain NUL
+  bool empty() const noexcept { return ticket.empty(); }
+};
+
 struct TlsOptions {
-  // Client: verify the certificate chain and the host name. Never turn this
-  // off for production traffic; it exists for local self-signed fixtures.
+  // Client: verify the server certificate chain and host name. Server: when
+  // request_client_cert is set, verify the client certificate chain. Never
+  // turn this off for production traffic; it exists for local self-signed
+  // fixtures.
   bool verify_peer = true;
   std::string server_name;  // SNI and host-name check; defaults to peer host
-  std::string ca_file;      // empty means the system trust store
+  // Server mode: ask for a client certificate. The certificate is required;
+  // verify_peer decides whether its chain must validate.
+  bool request_client_cert = false;
+  // OpenSSL only: empty means the system trust store. SChannel always uses
+  // the Windows trust store.
+  std::string ca_file;
+  // In-memory PEM trust anchor. OpenSSL adds it to the verify store; SChannel
+  // uses it as an in-process root store instead of the machine trust store.
+  std::string ca_certificate_pem;
   std::string cert_file;    // server certificate / client certificate
   std::string key_file;     // private key for cert_file
   // In-memory PEM alternative for embedded certificates and tests. File paths
   // take precedence when both are supplied.
   std::string certificate_pem;
   std::string private_key_pem;
+  // PKCS#12 alternative used by the native Windows SChannel backend, which
+  // cannot consume a detached PEM key. `certificate_pfx` is the raw blob;
+  // `certificate_pfx_file` is read when `certificate_pfx` is empty. Both are
+  // ignored by the OpenSSL backend, which keeps using the PEM fields above.
+  std::string certificate_pfx;
+  std::string certificate_pfx_file;
+  std::string pfx_password;
+  // Session exported by tls_export_session(). OpenSSL loads it before the
+  // handshake; SChannel ignores it and resumes from its own cache.
+  std::string resume_session;
+  // Optional shared context. OpenSSL keeps its server-side session cache and
+  // ticket keys here so several handshakes can resume. Reuse it only for the
+  // same certificate/verification identity. SChannel ignores it.
+  std::shared_ptr<void> session_context;
   int handshake_timeout_ms = 5000;
 };
 
 // A ByteChannel whose send/receive methods are TLS records over a transport
 // channel. The underlying descriptor stays visible to IoReactor.
-class TlsChannel : public ByteChannel {};
+class TlsChannel : public ByteChannel {
+ public:
+  // True when the peer sent a certificate during the handshake. Used to prove
+  // that mutual TLS really happened instead of merely being requested.
+  virtual bool peer_certificate_present() const noexcept { return false; }
+
+  // True when this channel's handshake resumed an earlier session.
+  virtual bool session_resumed() const noexcept { return false; }
+
+  // Exports the negotiated session for a later handshake. Backends that keep
+  // the cache internally return kUnsupported.
+  virtual foundation::Result<TlsSession> export_session() const {
+    return foundation::Error(foundation::ErrorCode::kUnsupported,
+                             "TLS backend manages sessions internally");
+  }
+};
 
 // True when a real TLS backend was compiled in. A "false" build returns
 // kNotConfigured from wrap_client/wrap_server instead of falling back to
@@ -52,5 +100,19 @@ inline foundation::Result<std::unique_ptr<TlsChannel>> tls_wrap_server(
     std::unique_ptr<ByteChannel> transport, const TlsOptions& options) {
   return tls_wrap(std::move(transport), TlsMode::kServer, options);
 }
+
+inline foundation::Result<TlsSession> tls_export_session(
+    const TlsChannel& channel) {
+  return channel.export_session();
+}
+
+inline bool tls_session_resumed(const TlsChannel& channel) noexcept {
+  return channel.session_resumed();
+}
+
+// Creates an opaque context that shares session state between handshakes when
+// passed through TlsOptions::session_context. Returns nullptr on backends
+// whose session cache is managed by the OS (SChannel) or not compiled in.
+std::shared_ptr<void> tls_create_session_context();
 
 }  // namespace apparch::platform
