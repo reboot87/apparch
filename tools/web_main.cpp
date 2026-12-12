@@ -5,6 +5,8 @@
 //   apparch_web                     http://127.0.0.1:<free port>/
 //   apparch_web --port 9000         fixed port
 //   apparch_web --config file.ini   enable the /api/config persistence
+//   apparch_web --host 0.0.0.0 --auth-token secret
+//                                   required for any non-loopback binding
 
 #include <chrono>
 #include <cstdio>
@@ -21,7 +23,9 @@ namespace {
 int usage() {
   std::printf(
       "用法:\n"
-      "  apparch_web [--port N] [--host 127.0.0.1] [--config file.ini]\n");
+      "  apparch_web [--port N] [--host 127.0.0.1] [--config file.ini]\n"
+      "              [--auth-token token]\n"
+      "非回环 --host 必须提供 --auth-token。\n");
   return 2;
 }
 
@@ -44,6 +48,10 @@ int main(int argc, char** argv) {
     }
     if (arg == "--config" && index + 1U < args.size()) {
       options.config_path = args.text[++index];
+      continue;
+    }
+    if (arg == "--auth-token" && index + 1U < args.size()) {
+      options.auth_token = args.text[++index];
       continue;
     }
     return usage();

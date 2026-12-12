@@ -21,6 +21,11 @@ struct WebConsoleOptions {
   int receive_timeout_ms = 250;
   // Path of the ini file used by /api/config. Empty disables persistence.
   std::string config_path;
+  // Shared secret for /api/* requests. Loopback bindings may leave it empty
+  // for zero-config local use; non-loopback bindings must provide one.
+  // Clients send it in the X-AppArch-Token header; the embedded page injects
+  // the same value so it keeps working without manual login.
+  std::string auth_token;
 };
 
 class WebConsoleServer final {

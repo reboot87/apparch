@@ -7,8 +7,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <random>
+#include <system_error>
 #include <utility>
 
 #include "foundation/text/checksum.hpp"
@@ -731,30 +734,39 @@ bool append_quoted(std::string* out, std::string_view value) {
   return true;
 }
 
-bool append_multipart_part(std::string* body, const std::string& boundary,
+bool append_multipart_head(std::string* out, const std::string& boundary,
                            std::string_view name, std::string_view filename,
-                           std::string_view content_type,
-                           std::string_view data) {
+                           std::string_view content_type) {
   if (name.empty() || has_crlf(name) || has_crlf(filename) ||
       has_crlf(content_type)) {
     return false;
   }
-  *body += "--";
-  *body += boundary;
-  *body += "\r\n";
-  *body += "Content-Disposition: form-data; name=";
-  if (!append_quoted(body, name)) return false;
+  *out += "--";
+  *out += boundary;
+  *out += "\r\n";
+  *out += "Content-Disposition: form-data; name=";
+  if (!append_quoted(out, name)) return false;
   if (!filename.empty()) {
-    *body += "; filename=";
-    if (!append_quoted(body, filename)) return false;
+    *out += "; filename=";
+    if (!append_quoted(out, filename)) return false;
   }
-  *body += "\r\n";
+  *out += "\r\n";
   if (!content_type.empty()) {
-    *body += "Content-Type: ";
-    body->append(content_type);
-    *body += "\r\n";
+    *out += "Content-Type: ";
+    out->append(content_type);
+    *out += "\r\n";
   }
-  *body += "\r\n";
+  *out += "\r\n";
+  return true;
+}
+
+bool append_multipart_part(std::string* body, const std::string& boundary,
+                           std::string_view name, std::string_view filename,
+                           std::string_view content_type,
+                           std::string_view data) {
+  if (!append_multipart_head(body, boundary, name, filename, content_type)) {
+    return false;
+  }
   body->append(data);
   *body += "\r\n";
   return true;
@@ -840,6 +852,10 @@ Result<std::string> encode_multipart_form(
     }
   }
   for (const HttpFormFile& file : files) {
+    if (!file.path.empty()) {
+      return invalid_error(
+          __func__, "file path requires HttpSession streaming upload");
+    }
     if (!append_multipart_part(&body, boundary, file.name, file.filename,
                                file.content_type, file.data)) {
       return invalid_error(__func__, "invalid file part name or filename");
@@ -850,6 +866,129 @@ Result<std::string> encode_multipart_form(
   body += "--\r\n";
   if (boundary_out != nullptr) *boundary_out = boundary;
   return body;
+}
+
+std::string multipart_file_name(const HttpFormFile& file) {
+  if (!file.filename.empty()) return file.filename;
+  if (file.path.empty()) return {};
+  return std::filesystem::path(file.path).filename().u8string();
+}
+
+Result<std::size_t> multipart_stream_length(
+    const std::vector<HttpFormField>& fields,
+    const std::vector<HttpFormFile>& files, std::string_view boundary) {
+  std::size_t total = 0U;
+  for (const HttpFormField& field : fields) {
+    std::string head;
+    if (!append_multipart_head(&head, std::string(boundary), field.name, {},
+                               field.content_type)) {
+      return invalid_error(__func__, "invalid form field name or content type");
+    }
+    total += head.size() + field.value.size() + 2U;
+  }
+  for (const HttpFormFile& file : files) {
+    std::uintmax_t size = file.data.size();
+    if (!file.path.empty()) {
+      if (!file.data.empty()) {
+        return invalid_error(__func__, "file data and path cannot be combined");
+      }
+      std::error_code error;
+      size = std::filesystem::file_size(file.path, error);
+      if (error) {
+        return io_error(__func__,
+                        "cannot stat '" + file.path + "': " + error.message());
+      }
+    }
+    std::string head;
+    if (!append_multipart_head(&head, std::string(boundary), file.name,
+                               multipart_file_name(file), file.content_type)) {
+      return invalid_error(__func__, "invalid file part name or filename");
+    }
+    total += head.size() + static_cast<std::size_t>(size) + 2U;
+  }
+  total += 2U + boundary.size() + 4U;
+  return total;
+}
+
+Result<void> send_multipart_stream(
+    platform::ByteChannel& channel, const std::vector<HttpFormField>& fields,
+    const std::vector<HttpFormFile>& files, std::string_view boundary) {
+  auto send_bytes = [&](std::string_view bytes) -> Result<void> {
+    const auto written = channel.send(bytes.data(), bytes.size());
+    if (!written) {
+      return io_error(__func__, "send failed: " + written.error().message);
+    }
+    return {};
+  };
+
+  const std::string boundary_text(boundary);
+  for (const HttpFormField& field : fields) {
+    std::string head;
+    if (!append_multipart_head(&head, boundary_text, field.name, {},
+                               field.content_type)) {
+      return invalid_error(__func__, "invalid form field name or content type");
+    }
+    auto sent = send_bytes(head);
+    if (!sent) return sent;
+    sent = send_bytes(field.value);
+    if (!sent) return sent;
+    sent = send_bytes("\r\n");
+    if (!sent) return sent;
+  }
+
+  for (const HttpFormFile& file : files) {
+    std::uintmax_t size = file.data.size();
+    if (!file.path.empty()) {
+      if (!file.data.empty()) {
+        return invalid_error(__func__, "file data and path cannot be combined");
+      }
+      std::error_code error;
+      size = std::filesystem::file_size(file.path, error);
+      if (error) {
+        return io_error(__func__,
+                        "cannot stat '" + file.path + "': " + error.message());
+      }
+    }
+    std::string head;
+    if (!append_multipart_head(&head, boundary_text, file.name,
+                               multipart_file_name(file), file.content_type)) {
+      return invalid_error(__func__, "invalid file part name or filename");
+    }
+    auto sent = send_bytes(head);
+    if (!sent) return sent;
+
+    if (file.path.empty()) {
+      sent = send_bytes(file.data);
+      if (!sent) return sent;
+    } else {
+      std::ifstream input(file.path, std::ios::binary);
+      if (!input) {
+        return io_error(__func__, "cannot open '" + file.path + "'");
+      }
+      std::array<char, 64U * 1024U> buffer{};
+      std::uintmax_t remaining = size;
+      while (remaining > 0U) {
+        const std::size_t want = static_cast<std::size_t>(
+            std::min<std::uintmax_t>(remaining, buffer.size()));
+        input.read(buffer.data(), static_cast<std::streamsize>(want));
+        const std::streamsize got = input.gcount();
+        if (got <= 0) {
+          return io_error(__func__, "short read from '" + file.path + "'");
+        }
+        sent = send_bytes(
+            std::string_view(buffer.data(), static_cast<std::size_t>(got)));
+        if (!sent) return sent;
+        remaining -= static_cast<std::uintmax_t>(got);
+      }
+    }
+    sent = send_bytes("\r\n");
+    if (!sent) return sent;
+  }
+
+  std::string tail = "--";
+  tail += boundary_text;
+  tail += "--\r\n";
+  return send_bytes(tail);
 }
 
 Result<std::vector<HttpMultipartPart>> decode_multipart_form(
@@ -1059,6 +1198,9 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
   std::vector<std::string> chain;
   std::string body = request.body;
   std::string multipart_type;
+  bool streaming_multipart = false;
+  std::string stream_boundary;
+  std::size_t stream_length = 0U;
 
   if (!request.form_fields.empty() || !request.form_files.empty()) {
     if (!body.empty()) {
@@ -1070,14 +1212,44 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
             __func__, "Content-Type is generated for multipart form parts");
       }
     }
-    std::string boundary;
-    auto encoded = encode_multipart_form(request.form_fields, request.form_files,
-                                         &boundary, request.form_boundary);
-    if (!encoded) return encoded.error();
-    body = std::move(encoded).take();
-    auto content_type = multipart_content_type(boundary);
-    if (!content_type) return content_type.error();
-    multipart_type = std::move(content_type).take();
+    for (const HttpFormFile& file : request.form_files) {
+      if (!file.path.empty()) streaming_multipart = true;
+    }
+    if (streaming_multipart) {
+      if (!request.form_boundary.empty()) {
+        auto checked = multipart_content_type(request.form_boundary);
+        if (!checked) return checked.error();
+        stream_boundary = request.form_boundary;
+      } else {
+        stream_boundary = generate_boundary();
+      }
+      auto length = multipart_stream_length(
+          request.form_fields, request.form_files, stream_boundary);
+      if (!length) return length.error();
+      stream_length = length.value();
+      auto content_type = multipart_content_type(stream_boundary);
+      if (!content_type) return content_type.error();
+      multipart_type = std::move(content_type).take();
+    } else {
+      std::string boundary;
+      auto encoded = encode_multipart_form(
+          request.form_fields, request.form_files, &boundary,
+          request.form_boundary);
+      if (!encoded) return encoded.error();
+      body = std::move(encoded).take();
+      auto content_type = multipart_content_type(boundary);
+      if (!content_type) return content_type.error();
+      multipart_type = std::move(content_type).take();
+    }
+  }
+
+  if (request.range_enabled) {
+    for (const HttpHeader& header : request.headers) {
+      if (iequals(header.name, "Range")) {
+        return invalid_error(__func__,
+                             "range fields and a Range header cannot be combined");
+      }
+    }
   }
 
   for (int hop = 0; hop <= max_redirects; ++hop) {
@@ -1160,14 +1332,26 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
       head += multipart_type;
       head += "\r\n";
     }
+    if (request.range_enabled) {
+      head += "Range: bytes=";
+      head += std::to_string(request.range_first);
+      head += '-';
+      if (request.range_has_last) head += std::to_string(request.range_last);
+      head += "\r\n";
+    }
     head += "Content-Length: ";
-    head += std::to_string(body.size());
+    head += std::to_string(streaming_multipart ? stream_length : body.size());
     head += "\r\n\r\n";
-    head += body;
+    if (!streaming_multipart) head += body;
 
     auto written = channel->send(head.data(), head.size());
     if (!written) {
       return io_error(__func__, "send failed: " + written.error().message);
+    }
+    if (streaming_multipart) {
+      auto streamed = send_multipart_stream(
+          *channel, request.form_fields, request.form_files, stream_boundary);
+      if (!streamed) return streamed.error();
     }
     const std::int64_t deadline = now_ms() + timeout;
     auto read = read_response(*channel, std::move(prefix), deadline,
@@ -1227,6 +1411,9 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
       request.form_files.clear();
       request.form_boundary.clear();
       multipart_type.clear();
+      streaming_multipart = false;
+      stream_boundary.clear();
+      stream_length = 0U;
     }
     (void)reused;
   }

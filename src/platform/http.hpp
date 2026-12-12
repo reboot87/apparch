@@ -25,11 +25,15 @@ struct HttpFormField {
 };
 
 // One file part. `data` is byte-safe, so arbitrary binary content is allowed.
+// Set `path` instead to stream a file from disk without loading it into memory;
+// `data` must then be empty. Streaming is only available through
+// HttpSession::request(); encode_multipart_form() rejects path-only parts.
 struct HttpFormFile {
   std::string name;
   std::string filename;
   std::string content_type = "application/octet-stream";
   std::string data;
+  std::string path;
 };
 
 // Parsed view of one multipart part. A part with an empty `filename` is a
@@ -66,6 +70,13 @@ struct HttpRequest {
   // Optional explicit boundary. Must contain only RFC 2046 bchars; a safe
   // random boundary is generated when empty.
   std::string form_boundary;
+  // Optional Range request. When enabled, emits `Range: bytes=first-` or
+  // `Range: bytes=first-last`; a manual Range header is rejected to avoid
+  // ambiguous requests. A 206 response is returned like any other response.
+  bool range_enabled = false;
+  std::uint64_t range_first = 0;
+  std::uint64_t range_last = 0;
+  bool range_has_last = false;
   std::size_t timeout_millis = 10000;
   // Response body cap; a larger body is an error rather than an allocation.
   std::size_t max_body_bytes = 16U * 1024U * 1024U;

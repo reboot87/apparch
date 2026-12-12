@@ -39,7 +39,7 @@ ctest --preset linux-x64
 | `apparch_files` | `apparch_files [目录]`；`apparch_files --list [目录]` | 文件管理器；Windows 开 GUI，其他平台用 `--list` 输出目录。 |
 | `apparch_net` | `apparch_net`；`--selftest`；`--http URL`；`--protocol` | 网络控制台；GUI 在 Windows，自检与协议说明跨平台。 |
 | `apparch_player` | `apparch_player [文件]`；`--info 文件` | 媒体播放器；Windows 开 GUI，`--info` 无界面打印媒体信息。 |
-| `apparch_web` | `apparch_web [--port N] [--host 127.0.0.1] [--config file.ini]` | 浏览器版网络控制台；启动本地 HTTP 服务并打印 URL，页面轮询 `/api/view` 并通过 `/api/action` 转发命令。 |
+| `apparch_web` | `apparch_web [--port N] [--host 127.0.0.1] [--config file.ini] [--auth-token token]` | 浏览器版网络控制台；启动本地 HTTP 服务并打印 URL，页面通过 SSE `/api/events` 接收视图，并通过 `/api/action` 转发命令。非回环监听必须提供 `--auth-token`。 |
 | `apparch_plugin_info` | `apparch_plugin_info [目录]` | 列出插件元数据与拒绝加载的原因；默认扫描可执行文件目录。 |
 | `apparch_crash_report` | `apparch_crash_report <dump.dmp> [--html 路径] [--no-html] [--json 路径] [--quiet]`；`--latest [目录]` | 把 minidump 转成文本/HTML/JSON 报告。 |
 
@@ -96,10 +96,10 @@ ctest --test-dir <build-dir> --output-on-failure
 
 ## 已知边界
 
-- 原生 GUI 视图目前只有 Win32；跨平台的网页 UI 先覆盖网络控制台（`apparch_web`），文件管理和播放器仍用 CLI/headless 验证。网页服务默认只绑定 `127.0.0.1`，前端不持有业务判断；TLS 密码不通过 `/api/config` 回显。
+- 原生 GUI 视图目前只有 Win32；跨平台的网页 UI 先覆盖网络控制台（`apparch_web`），文件管理和播放器仍用 CLI/headless 验证。网页服务默认只绑定 `127.0.0.1`，前端不持有业务判断；TLS 密码不通过 `/api/config` 回显。非回环监听必须提供 `--auth-token`，`/api/*` 请求需带 `X-AppArch-Token` header；页面只注入“是否需要鉴权”，token 由浏览器提示输入并保存在 `sessionStorage`，服务端不回显。页面通过 `GET /api/events` 的 SSE 流接收视图更新，流不可用时回退到轮询。
 - 媒体解码/输出仅 Windows（Media Foundation + WASAPI），无字幕、无播放列表、无网络流；硬解仅 DXVA。
 - 文件监控在 macOS 上返回 `kUnsupported`。
 - Windows 使用原生 SChannel（PFX/PKCS#12 证书 + 密码，`ca_file` 由系统信任库代替；`ca_certificate_pem` 可作为进程内信任根）；非 Windows 使用 OpenSSL（PEM 或 PEM 内存块）。两种后端都支持服务端请求客户端证书的 mTLS；SChannel 客户端证书必须是 PKCS#12，OpenSSL 使用 PEM。仍不支持证书自动选择策略、TLS 重协商与 ALPN。会话恢复由 `tls_export_session` / `TlsOptions::resume_session` 驱动，OpenSSL 用共享上下文保存服务端 ticket key 并可在测试中断言复用；SChannel 的缓存由系统策略（如 `ServerCacheTime`）管理，`tls_session_resumed` 报告实际是否复用，短生命周期进程不保证命中。
 - PFX 密码在 Windows 通过 DPAPI 加密后写入配置；没有系统密钥库的其他平台不持久化密码。旧配置中的明文密码会在下次保存时移除。
-- HTTP 客户端是 HTTP/1.1 会话模型，支持 `multipart/form-data`（文本字段 + 二进制文件，自动生成 Boundary，也提供独立的编解码 API）；不含 HTTP/2、SOCKS 代理或流式大文件上传。HTTP/2 暂不实现：当前 TLS 后端没有 ALPN，仓库和本地工具链也没有可用的 HPACK/HTTP2 依赖，HTTPS 场景无法协商 h2，明文 h2c 只能与自建端点互通，做半成品没有实际价值。
+- HTTP 客户端是 HTTP/1.1 会话模型，支持 `multipart/form-data`（文本字段 + 二进制文件，自动生成 Boundary，也提供独立的编解码 API）、`Range` 请求与 206 响应，以及通过 `HttpFormFile::path` 从磁盘流式上传文件；独立编码函数 `encode_multipart_form` 仍是全内存语义。不含 HTTP/2、SOCKS 代理或响应体流式读取。HTTP/2 暂不实现：当前 TLS 后端没有 ALPN，仓库和本地工具链也没有可用的 HPACK/HTTP2 依赖，HTTPS 场景无法协商 h2，明文 h2c 只能与自建端点互通，做半成品没有实际价值。
 - UDP 默认单报文上限 1200 字节，超长消息自动分片并按消息摘要重组（乱序、重复与畸形片段可安全处理），但没有重传和拥塞控制，丢包仍需上层重试；可靠文件传输走 TCP 或命名管道，接收方可从已有 `.part` 前缀续传，最终仍以 SHA-256 校验。

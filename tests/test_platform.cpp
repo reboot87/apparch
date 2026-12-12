@@ -300,6 +300,143 @@ APPARCH_TEST_CASE("http multipart form encodes and decodes") {
   platform::HttpFormField bad;
   bad.name = "x\r\nX-Evil: 1";
   APPARCH_CHECK(!platform::encode_multipart_form({bad}, {}, nullptr).ok());
+  platform::HttpFormFile path_only;
+  path_only.name = "f";
+  path_only.path = "payload.bin";
+  APPARCH_CHECK(!platform::encode_multipart_form({}, {path_only}, nullptr).ok());
+}
+
+APPARCH_TEST_CASE("http session streams multipart files from disk") {
+  const auto root =
+      std::filesystem::temp_directory_path() / "apparch-http-stream-tests";
+  std::error_code error;
+  std::filesystem::remove_all(root, error);
+  std::filesystem::create_directories(root, error);
+  std::string payload;
+  payload.reserve(200000U);
+  for (std::size_t i = 0; i < 200000U; ++i) {
+    payload.push_back(static_cast<char>((i * 31U) % 251U));
+  }
+  const auto file = root / "payload.bin";
+  APPARCH_CHECK(foundation::write_file(file, payload).ok());
+
+  ScriptedHttpServer server;
+  const bool started = server.start({
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"});
+  APPARCH_CHECK(started);
+  if (!started) {
+    std::filesystem::remove_all(root, error);
+    return;
+  }
+
+  platform::HttpRequest request;
+  request.method = "POST";
+  request.url =
+      "http://127.0.0.1:" + std::to_string(server.port()) + "/upload";
+  platform::HttpFormField title;
+  title.name = "title";
+  title.value = "streamed";
+  request.form_fields.push_back(title);
+  platform::HttpFormFile upload;
+  upload.name = "file";
+  upload.filename = "payload.bin";
+  upload.content_type = "application/octet-stream";
+  upload.path = file.string();
+  request.form_files.push_back(upload);
+
+  const auto response = platform::http_request(request);
+  APPARCH_CHECK(response.ok());
+  if (response.ok()) APPARCH_CHECK_EQ(response.value().body, std::string("ok"));
+
+  const auto captured = server.requests();
+  APPARCH_CHECK_EQ(captured.size(), std::size_t(1));
+  if (!captured.empty()) {
+    std::string content_type;
+    std::size_t body_start = std::string::npos;
+    std::size_t line = 0;
+    while (line < captured[0].size()) {
+      const std::size_t eol = captured[0].find("\r\n", line);
+      const std::string line_text = captured[0].substr(
+          line, eol == std::string::npos ? std::string::npos : eol - line);
+      if (line_text.empty()) {
+        body_start = eol + 2U;
+        break;
+      }
+      if (line_text.rfind("Content-Type:", 0U) == 0U) {
+        content_type = line_text.substr(std::string("Content-Type: ").size());
+      }
+      if (eol == std::string::npos) break;
+      line = eol + 2U;
+    }
+    APPARCH_CHECK(!content_type.empty());
+    APPARCH_CHECK(body_start != std::string::npos);
+    if (!content_type.empty() && body_start != std::string::npos) {
+      auto parsed = platform::decode_multipart_form(
+          content_type, captured[0].substr(body_start));
+      APPARCH_CHECK(parsed.ok());
+      if (parsed.ok()) {
+        APPARCH_CHECK_EQ(parsed.value().size(), std::size_t(2));
+        if (parsed.value().size() == 2U) {
+          APPARCH_CHECK_EQ(parsed.value()[1].filename,
+                           std::string("payload.bin"));
+          APPARCH_CHECK(parsed.value()[1].data == payload);
+        }
+      }
+    }
+  }
+  server.stop();
+  std::filesystem::remove_all(root, error);
+}
+
+APPARCH_TEST_CASE("http client sends Range requests and returns 206") {
+  ScriptedHttpServer server;
+  const bool started = server.start(
+      {"HTTP/1.1 206 Partial Content\r\n"
+       "Content-Length: 10\r\n"
+       "Content-Range: bytes 10-19/100\r\n"
+       "Connection: close\r\n\r\n0123456789",
+       "HTTP/1.1 206 Partial Content\r\n"
+       "Content-Length: 4\r\n"
+       "Content-Range: bytes 20-23/100\r\n"
+       "Connection: close\r\n\r\ntail"});
+  APPARCH_CHECK(started);
+  if (!started) return;
+
+  platform::HttpRequest first;
+  first.url =
+      "http://127.0.0.1:" + std::to_string(server.port()) + "/range";
+  first.range_enabled = true;
+  first.range_first = 10;
+  first.range_last = 19;
+  first.range_has_last = true;
+  const auto first_response = platform::http_request(first);
+  APPARCH_CHECK(first_response.ok());
+  if (first_response.ok()) {
+    APPARCH_CHECK_EQ(first_response.value().status, 206);
+    APPARCH_CHECK_EQ(first_response.value().body, std::string("0123456789"));
+  }
+
+  platform::HttpRequest second;
+  second.url =
+      "http://127.0.0.1:" + std::to_string(server.port()) + "/range";
+  second.range_enabled = true;
+  second.range_first = 20;
+  const auto second_response = platform::http_request(second);
+  APPARCH_CHECK(second_response.ok());
+  if (second_response.ok()) {
+    APPARCH_CHECK_EQ(second_response.value().status, 206);
+    APPARCH_CHECK_EQ(second_response.value().body, std::string("tail"));
+  }
+
+  const auto captured = server.requests();
+  APPARCH_CHECK_EQ(captured.size(), std::size_t(2));
+  if (captured.size() == 2U) {
+    APPARCH_CHECK(captured[0].find("Range: bytes=10-19\r\n") !=
+                  std::string::npos);
+    APPARCH_CHECK(captured[1].find("Range: bytes=20-\r\n") !=
+                  std::string::npos);
+  }
+  server.stop();
 }
 
 APPARCH_TEST_CASE("http session posts multipart form") {

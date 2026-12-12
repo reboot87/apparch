@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
@@ -10,8 +11,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "foundation/text/json.hpp"
 #include "platform/socket.hpp"
@@ -152,8 +155,31 @@ application::NetConsoleSettings settings_from_json(const JsonValue& value) {
   return settings;
 }
 
-std::string html_page() {
-  return R"HTML(<!doctype html>
+bool is_loopback_host(std::string_view host) {
+  return host.empty() || host == "localhost" || host == "127.0.0.1" ||
+         host == "::1";
+}
+
+std::string trim_header_value(std::string_view value) {
+  const std::size_t begin = value.find_first_not_of(" \t");
+  if (begin == std::string_view::npos) return {};
+  const std::size_t end = value.find_last_not_of(" \t");
+  return std::string(value.substr(begin, end - begin + 1U));
+}
+
+bool token_equals(std::string_view left, std::string_view right) {
+  if (left.size() != right.size()) return false;
+  unsigned char difference = 0U;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    difference = static_cast<unsigned char>(
+        difference | (static_cast<unsigned char>(left[i]) ^
+                      static_cast<unsigned char>(right[i])));
+  }
+  return difference == 0U;
+}
+
+std::string html_page(bool auth_required) {
+  std::string page = R"HTML(<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <title>apparch 网络控制台</title>
 <style>
@@ -190,8 +216,14 @@ table{border-collapse:collapse;width:100%} td,th{border-bottom:1px solid #2b3143
 <section><div id="peers"></div><div id="transfers"></div><div id="log"></div></section>
 <script>
 const $=id=>document.getElementById(id);
+const AUTH_REQUIRED=__APPARCH_AUTH_REQUIRED__;
+let API_TOKEN='';
+if(AUTH_REQUIRED){API_TOKEN=sessionStorage.getItem('apparchToken')||'';
+if(!API_TOKEN){API_TOKEN=prompt('请输入网页控制台访问令牌')||'';if(API_TOKEN)sessionStorage.setItem('apparchToken',API_TOKEN)}}
 let lastSeq=0;
-async function api(path,body){const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});return r.json()}
+async function api(path,body){const headers={'X-AppArch-Token':API_TOKEN};
+if(body)headers['Content-Type']='application/json';
+const r=await fetch(path,body?{method:'POST',headers,body:JSON.stringify(body)}:{headers});return r.json()}
 function fields(){return {transport:$('transport').value,host:$('host').value,port:$('port').value,name:$('name').value,
 channel:$('channel').value,token:$('token').value,tls_enable:$('tls_enable').checked,tls_verify:$('tls_verify').checked,
 tls_ca:$('tls_ca').value,tls_cert:$('tls_cert').value,tls_key:$('tls_key').value,tls_server:$('tls_server').value,tls_pfx_file:$('tls_pfx_file').value}}
@@ -202,15 +234,30 @@ async function saveConfig(){const r=await api('/api/config',fields());if(!r.ok)a
 async function loadConfig(){const r=await api('/api/config');if(r.ok){for(const k of Object.keys(r.settings))if($(k)){
 const v=r.settings[k];if(typeof v==='boolean')$(k).checked=v;else $(k).value=v}}}
 function rows(items,cols){return '<table><tr>'+cols.map(c=>'<th>'+c+'</th>').join('')+'</tr>'+items.map(i=>'<tr>'+cols.map(c=>'<td>'+(i[c]??'')+'</td>').join('')+'</tr>').join('')+'</table>'}
-async function refresh(){const v=await api('/api/view');$('status').textContent=v.status+' · '+v.local+
+function applyView(v){$('status').textContent=v.status+' · '+v.local+
 ' · '+v.bytes_in+'B↓ '+v.bytes_out+'B↑';
 $('peers').innerHTML=rows(v.peers,['peer','name','channel','handshaked']);
 $('transfers').innerHTML=rows(v.transfers,['name','size','done','state']);
 for(const line of v.log){if(line.seq<=lastSeq)continue;lastSeq=line.seq;const d=document.createElement('div');
 d.className=line.kind;d.textContent=line.time+' ['+line.kind+'] '+line.text;$('log').appendChild(d)}
 $('log').scrollTop=$('log').scrollHeight}
-refresh().then(()=>setInterval(refresh,500));
+async function refresh(){applyView(await api('/api/view'))}
+function startEvents(){if(!window.fetch||!window.TextDecoder)return false;
+async function run(){try{const r=await fetch('/api/events',{headers:{'X-AppArch-Token':API_TOKEN}});
+if(!r.ok||!r.body)throw new Error('sse');const reader=r.body.getReader();const decoder=new TextDecoder();let buffer='';
+for(;;){const part=await reader.read();if(part.done)break;buffer+=decoder.decode(part.value,{stream:true});
+let cut;while((cut=buffer.indexOf('\n\n'))>=0){const block=buffer.slice(0,cut);buffer=buffer.slice(cut+2);
+for(const line of block.split('\n'))if(line.startsWith('data: ')){try{applyView(JSON.parse(line.slice(6)))}catch(e){}}}}}
+catch(e){}setTimeout(run,1000)}
+run();return true}
+refresh().then(()=>{if(!startEvents())setInterval(refresh,1000)});
 </script></body></html>)HTML";
+  const std::string placeholder = "__APPARCH_AUTH_REQUIRED__";
+  const std::size_t at = page.find(placeholder);
+  if (at != std::string::npos) {
+    page.replace(at, placeholder.size(), auth_required ? "true" : "false");
+  }
+  return page;
 }
 
 std::string json_response(int status, std::string_view body,
@@ -252,13 +299,22 @@ struct WebConsoleServer::Impl {
   std::uint16_t bound_port = 0;
   int receive_timeout_ms = 250;
   std::string config_path;
+  std::string auth_token;
+
+  struct SseClient {
+    std::unique_ptr<platform::ByteChannel> channel;
+    std::string pending;
+  };
+  std::thread event_worker;
+  std::mutex sse_mutex;
+  std::vector<std::unique_ptr<SseClient>> sse_clients;
 
   JsonValue dispatch(std::string_view method, std::string_view target,
                      const std::string& body) {
     if (method == "GET" && (target == "/" || target == "/index.html")) {
       JsonValue root = JsonValue::object();
       root.set("ok", true);
-      root.set("html", html_page());
+      root.set("html", html_page(!auth_token.empty()));
       return root;
     }
     if (method == "GET" && target == "/api/view") {
@@ -372,7 +428,73 @@ struct WebConsoleServer::Impl {
     return error_json("unknown action: " + action);
   }
 
-  void handle_client(platform::ByteChannel& channel) {
+  bool flush_sse(SseClient& client) {
+    while (!client.pending.empty()) {
+      const platform::IoResult sent = client.channel->try_send(
+          client.pending.data(), client.pending.size());
+      if (sent.status == platform::IoStatus::kOk) {
+        if (sent.bytes == 0U) return false;
+        client.pending.erase(0U, sent.bytes);
+        continue;
+      }
+      if (sent.status == platform::IoStatus::kTimeout) return true;
+      return false;
+    }
+    return true;
+  }
+
+  void start_event_stream(std::unique_ptr<platform::ByteChannel> channel) {
+    static constexpr std::string_view kHeaders =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream; charset=utf-8\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: keep-alive\r\n"
+        "X-Accel-Buffering: no\r\n\r\n";
+    const auto sent = channel->send(kHeaders.data(), kHeaders.size());
+    if (!sent.ok()) {
+      channel->close();
+      return;
+    }
+    auto client = std::make_unique<SseClient>();
+    client->channel = std::move(channel);
+    std::lock_guard<std::mutex> lock(sse_mutex);
+    sse_clients.push_back(std::move(client));
+  }
+
+  void event_loop() {
+    while (running.load()) {
+      {
+        std::lock_guard<std::mutex> lock(sse_mutex);
+        if (!sse_clients.empty()) {
+          std::string event = "event: view\ndata: ";
+          event += view_json(console.view()).dump();
+          event += "\n\n";
+          for (auto it = sse_clients.begin(); it != sse_clients.end();) {
+            SseClient& client = **it;
+            if (client.pending.size() + event.size() > (1U << 20)) {
+              client.channel->close();
+              it = sse_clients.erase(it);
+              continue;
+            }
+            client.pending += event;
+            if (!flush_sse(client)) {
+              client.channel->close();
+              it = sse_clients.erase(it);
+              continue;
+            }
+            ++it;
+          }
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    std::lock_guard<std::mutex> lock(sse_mutex);
+    for (auto& client : sse_clients) client->channel->close();
+    sse_clients.clear();
+  }
+
+  void handle_client(std::unique_ptr<platform::ByteChannel> channel_ptr) {
+    platform::ByteChannel& channel = *channel_ptr;
     std::string request;
     char buffer[4096];
     const std::size_t head_limit = 64U * 1024U;
@@ -387,6 +509,7 @@ struct WebConsoleServer::Impl {
     if (head_end == std::string::npos) return;
     const std::string head = request.substr(0U, head_end);
     std::size_t body_length = 0;
+    std::string presented_token;
     std::size_t line = 0;
     while (line < head.size()) {
       const std::size_t eol = head.find("\r\n", line);
@@ -401,6 +524,8 @@ struct WebConsoleServer::Impl {
         if (name == "content-length") {
           body_length = static_cast<std::size_t>(
               std::strtoul(field.substr(colon + 1U).c_str(), nullptr, 10));
+        } else if (name == "x-apparch-token") {
+          presented_token = trim_header_value(field.substr(colon + 1U));
         }
       }
       if (eol == std::string::npos) break;
@@ -429,6 +554,20 @@ struct WebConsoleServer::Impl {
     const std::size_t query = target.find('?');
     if (query != std::string::npos) target.erase(query);
 
+    if (target.rfind("/api/", 0U) == 0U && !auth_token.empty() &&
+        !token_equals(presented_token, auth_token)) {
+      const std::string response = json_response(
+          401, error_json("unauthorized").dump(),
+          "application/json; charset=utf-8");
+      channel.send(response.data(), response.size());
+      return;
+    }
+
+    if (method == "GET" && target == "/api/events") {
+      start_event_stream(std::move(channel_ptr));
+      return;
+    }
+
     const JsonValue result = dispatch(method, target, body);
     if (target == "/" || target == "/index.html") {
       const std::string html = result["html"].as_string();
@@ -450,8 +589,7 @@ struct WebConsoleServer::Impl {
           !accepted.connection) {
         continue;
       }
-      handle_client(*accepted.connection);
-      accepted.connection->close();
+      handle_client(std::move(accepted.connection));
     }
   }
 };
@@ -463,16 +601,22 @@ WebConsoleServer::~WebConsoleServer() { stop(); }
 
 Result<void> WebConsoleServer::start(const WebConsoleOptions& options) {
   if (impl_->running.load()) return {};
-  auto listener = platform::TcpListener::bind(
-      {options.host.empty() ? std::string("127.0.0.1") : options.host,
-       options.port});
+  const std::string host =
+      options.host.empty() ? std::string("127.0.0.1") : options.host;
+  if (!is_loopback_host(host) && options.auth_token.empty()) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "start: non-loopback web console requires an auth token");
+  }
+  auto listener = platform::TcpListener::bind({host, options.port});
   if (!listener) return listener.error();
   impl_->listener = std::move(listener).take();
   impl_->bound_port = impl_->listener->port();
   impl_->receive_timeout_ms = options.receive_timeout_ms;
   impl_->config_path = options.config_path;
+  impl_->auth_token = options.auth_token;
   impl_->running.store(true);
   impl_->worker = std::thread([this] { impl_->serve(); });
+  impl_->event_worker = std::thread([this] { impl_->event_loop(); });
   return {};
 }
 
@@ -480,6 +624,7 @@ void WebConsoleServer::stop() {
   if (!impl_->running.exchange(false)) return;
   if (impl_->listener) impl_->listener->close();
   if (impl_->worker.joinable()) impl_->worker.join();
+  if (impl_->event_worker.joinable()) impl_->event_worker.join();
 }
 
 std::uint16_t WebConsoleServer::port() const noexcept {
