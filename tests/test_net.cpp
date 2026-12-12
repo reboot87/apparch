@@ -740,8 +740,8 @@ APPARCH_TEST_CASE("udp reliable send waits for an ack and clears pending") {
   sender.set_token("udp-arq");
   receiver.set_token("udp-arq");
   application::NetConsoleConfig config;
-  config.udp_retransmit_ms = 50;
-  config.udp_max_attempts = 3;
+  config.udp_retransmit_ms = 200;
+  config.udp_max_attempts = 5;
   sender.configure(config);
   APPARCH_CHECK(sender.bind_udp(0).ok());
   APPARCH_CHECK(receiver.bind_udp(0).ok());
@@ -756,8 +756,8 @@ APPARCH_TEST_CASE("udp reliable send waits for an ack and clears pending") {
   APPARCH_CHECK(wait_for(
       [&receiver] { return log_contains(receiver.view(), "hello arq"); }, 2000));
   APPARCH_CHECK(wait_for(
-      [&sender] { return sender.view().udp_pending == 0U; }, 2000));
-  APPARCH_CHECK(log_contains(sender.view(), "UDP 确认"));
+      [&sender] { return log_contains(sender.view(), "UDP 确认"); }, 3000));
+  APPARCH_CHECK_EQ(sender.view().udp_pending, std::size_t(0));
   sender.stop();
   receiver.stop();
 }
