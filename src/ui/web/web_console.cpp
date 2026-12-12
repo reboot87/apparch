@@ -70,6 +70,9 @@ JsonValue view_json(const application::NetView& view) {
   root.set("bytes_out", static_cast<std::int64_t>(view.bytes_out));
   root.set("frames_in", static_cast<std::int64_t>(view.frames_in));
   root.set("frames_out", static_cast<std::int64_t>(view.frames_out));
+  root.set("udp_pending", static_cast<std::int64_t>(view.udp_pending));
+  root.set("udp_retransmits",
+           static_cast<std::int64_t>(view.udp_retransmits));
   root.set("http_busy", view.http_busy);
   root.set("http_status", view.http_status_text);
   root.set("error", view.error);
@@ -235,7 +238,7 @@ async function loadConfig(){const r=await api('/api/config');if(r.ok){for(const 
 const v=r.settings[k];if(typeof v==='boolean')$(k).checked=v;else $(k).value=v}}}
 function rows(items,cols){return '<table><tr>'+cols.map(c=>'<th>'+c+'</th>').join('')+'</tr>'+items.map(i=>'<tr>'+cols.map(c=>'<td>'+(i[c]??'')+'</td>').join('')+'</tr>').join('')+'</table>'}
 function applyView(v){$('status').textContent=v.status+' · '+v.local+
-' · '+v.bytes_in+'B↓ '+v.bytes_out+'B↑';
+' · '+v.bytes_in+'B↓ '+v.bytes_out+'B↑'+(v.udp_pending?' · UDP 待确认 '+v.udp_pending+' 重传 '+v.udp_retransmits:'');
 $('peers').innerHTML=rows(v.peers,['peer','name','channel','handshaked']);
 $('transfers').innerHTML=rows(v.transfers,['name','size','done','state']);
 for(const line of v.log){if(line.seq<=lastSeq)continue;lastSeq=line.seq;const d=document.createElement('div');

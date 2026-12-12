@@ -258,6 +258,7 @@ APPARCH_TEST_CASE("protocol message round trip keeps multi-line bodies") {
   message.name = "张三";
   message.channel = "大厅 1";
   message.stamp_ms = 1730000000000LL;
+  message.message_id = 42;
   message.text = "第一行\n第二行 = with delimiter";
 
   const std::string wire = domain::encode_message(message);
@@ -267,11 +268,23 @@ APPARCH_TEST_CASE("protocol message round trip keeps multi-line bodies") {
   APPARCH_CHECK_EQ(decoded.value().name, message.name);
   APPARCH_CHECK_EQ(decoded.value().channel, message.channel);
   APPARCH_CHECK_EQ(decoded.value().stamp_ms, message.stamp_ms);
+  APPARCH_CHECK_EQ(decoded.value().message_id, std::uint64_t(42));
   APPARCH_CHECK_EQ(decoded.value().text, message.text);
   APPARCH_CHECK_EQ(std::string(domain::to_string(message.kind)),
                    std::string("chat"));
   APPARCH_CHECK(domain::parse_message_kind("future") ==
                 domain::MessageKind::kUnknown);
+
+  domain::Message ack;
+  ack.kind = domain::MessageKind::kUdpAck;
+  ack.message_id = 42;
+  const auto ack_decoded =
+      domain::decode_message(domain::encode_message(ack));
+  APPARCH_CHECK(ack_decoded.ok());
+  APPARCH_CHECK_EQ(ack_decoded.value().kind, domain::MessageKind::kUdpAck);
+  APPARCH_CHECK_EQ(ack_decoded.value().message_id, std::uint64_t(42));
+  APPARCH_CHECK_EQ(std::string(domain::to_string(ack.kind)),
+                   std::string("udp_ack"));
 }
 
 APPARCH_TEST_CASE("protocol rejects malformed envelopes and ignores new keys") {
@@ -719,6 +732,64 @@ APPARCH_TEST_CASE("console splits oversized UDP messages across datagrams") {
       [&console] { return log_contains(console.view(), "UDP 分片重组"); },
       2000));
   console.stop();
+}
+
+APPARCH_TEST_CASE("udp reliable send waits for an ack and clears pending") {
+  application::NetConsole sender;
+  application::NetConsole receiver;
+  sender.set_token("udp-arq");
+  receiver.set_token("udp-arq");
+  application::NetConsoleConfig config;
+  config.udp_retransmit_ms = 50;
+  config.udp_max_attempts = 3;
+  sender.configure(config);
+  APPARCH_CHECK(sender.bind_udp(0).ok());
+  APPARCH_CHECK(receiver.bind_udp(0).ok());
+  APPARCH_CHECK(wait_for(
+      [&sender] { return bound_port(sender.view().local_text) != 0; }, 2000));
+  APPARCH_CHECK(wait_for(
+      [&receiver] { return bound_port(receiver.view().local_text) != 0; },
+      2000));
+  const std::uint16_t port = bound_port(receiver.view().local_text);
+  APPARCH_CHECK(port != 0);
+  APPARCH_CHECK(sender.send_datagram("127.0.0.1", port, "hello arq").ok());
+  APPARCH_CHECK(wait_for(
+      [&receiver] { return log_contains(receiver.view(), "hello arq"); }, 2000));
+  APPARCH_CHECK(wait_for(
+      [&sender] { return sender.view().udp_pending == 0U; }, 2000));
+  APPARCH_CHECK(log_contains(sender.view(), "UDP 确认"));
+  sender.stop();
+  receiver.stop();
+}
+
+APPARCH_TEST_CASE("udp reliable send retransmits until the attempt limit") {
+  application::NetConsole sender;
+  sender.set_token("udp-arq");
+  application::NetConsoleConfig config;
+  config.udp_retransmit_ms = 40;
+  config.udp_max_attempts = 3;
+  sender.configure(config);
+  APPARCH_CHECK(sender.bind_udp(0).ok());
+  APPARCH_CHECK(wait_for(
+      [&sender] { return bound_port(sender.view().local_text) != 0; }, 2000));
+
+  auto silent = platform::UdpSocket::bind({"127.0.0.1", 0});
+  APPARCH_CHECK(silent.ok());
+  if (!silent.ok()) {
+    sender.stop();
+    return;
+  }
+  APPARCH_CHECK(sender
+                    .send_datagram("127.0.0.1", silent.value()->port(),
+                                   "no ack here")
+                    .ok());
+  APPARCH_CHECK(wait_for(
+      [&sender] { return log_contains(sender.view(), "UDP 重传"); }, 2000));
+  APPARCH_CHECK(wait_for(
+      [&sender] { return sender.view().udp_pending == 0U; }, 2000));
+  APPARCH_CHECK(sender.view().udp_retransmits >= 1U);
+  silent.value()->close();
+  sender.stop();
 }
 
 APPARCH_TEST_CASE("checked frame encoding reports rejected payloads") {

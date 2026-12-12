@@ -12,6 +12,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -238,6 +239,13 @@ struct NetConsole::Impl {
     std::size_t peer_index = NetConsole::kAllPeers;
   };
 
+  struct UdpPending {
+    platform::Endpoint endpoint;
+    std::vector<std::string> datagrams;
+    std::int64_t next_send_ms = 0;
+    int attempts = 1;
+  };
+
   foundation::LoggerPtr logger;
   // I/O-thread owned; configure() queues updates so no lock is needed here.
   NetConsoleConfig config;
@@ -302,6 +310,13 @@ struct NetConsole::Impl {
   platform::Endpoint udp_peer{};
   // Reassembles protocol messages split across several datagrams.
   domain::FragmentReassembler udp_reassembler;
+  // Stop-and-wait ARQ state. Pending entries own the exact datagrams that were
+  // sent, so a retry is byte-identical and joins the same fragment group.
+  std::map<std::uint64_t, UdpPending> udp_pending;
+  std::uint64_t next_udp_id = 1;
+  std::uint64_t udp_retransmits = 0;
+  // Recently delivered reliable ids, bounded by the replay window.
+  std::deque<std::pair<std::int64_t, std::uint64_t>> udp_seen_ids;
   std::deque<NetLogLine> log_lines;
   std::uint64_t next_log_seq = 1;
   std::vector<std::unique_ptr<FileTransfer>> transfers;
@@ -380,6 +395,8 @@ struct NetConsole::Impl {
     view.bytes_out = bytes_out;
     view.frames_in = frames_in;
     view.frames_out = frames_out;
+    view.udp_pending = udp_pending.size();
+    view.udp_retransmits = udp_retransmits;
     view.error = last_error;
     {
       std::lock_guard<std::mutex> http_lock(http_state_mutex);
@@ -453,6 +470,9 @@ struct NetConsole::Impl {
         break;
       case TransportKind::kUdp:
         view.status_text = udp_socket ? "UDP 绑定 " + local_text : "已停止";
+        if (udp_socket && !udp_pending.empty()) {
+          view.status_text += " · 待确认 " + std::to_string(udp_pending.size());
+        }
         break;
     }
 
@@ -542,17 +562,8 @@ struct NetConsole::Impl {
     return auth_mac("udp|", std::to_string(stamp_ms), text);
   }
 
-  // Sends one protocol message, splitting it across datagrams when needed.
-  bool send_udp_message(const platform::Endpoint& endpoint,
-                        const std::string& wire) {
-    const auto datagrams =
-        domain::fragment_datagram(wire, config.max_datagram_bytes);
-    if (datagrams.empty()) {
-      log_line(LogKind::kError, "UDP 消息无法在 " +
-                                    std::to_string(config.max_datagram_bytes) +
-                                    " B 上限内分片");
-      return false;
-    }
+  bool send_udp_datagrams(const platform::Endpoint& endpoint,
+                          const std::vector<std::string>& datagrams) {
     bool any = false;
     for (const std::string& datagram : datagrams) {
       auto sent = udp_socket->send_to(endpoint, datagram.data(), datagram.size());
@@ -565,6 +576,101 @@ struct NetConsole::Impl {
       any = true;
     }
     return any;
+  }
+
+  // Sends one protocol message, splitting it across datagrams when needed.
+  bool send_udp_message(const platform::Endpoint& endpoint,
+                        const std::string& wire) {
+    const auto datagrams =
+        domain::fragment_datagram(wire, config.max_datagram_bytes);
+    if (datagrams.empty()) {
+      log_line(LogKind::kError, "UDP 消息无法在 " +
+                                    std::to_string(config.max_datagram_bytes) +
+                                    " B 上限内分片");
+      return false;
+    }
+    return send_udp_datagrams(endpoint, datagrams);
+  }
+
+  // Assigns an id, sends the first copy and remembers the datagrams for ARQ.
+  bool send_udp_reliable(const platform::Endpoint& endpoint,
+                         domain::Message message) {
+    if (!config.udp_reliable) {
+      return send_udp_message(endpoint, domain::encode_message(message));
+    }
+    message.message_id = next_udp_id++;
+    if (next_udp_id == 0) next_udp_id = 1;
+    const std::string wire = domain::encode_message(message);
+    auto datagrams = domain::fragment_datagram(wire, config.max_datagram_bytes);
+    if (datagrams.empty()) {
+      log_line(LogKind::kError, "UDP 消息无法在 " +
+                                    std::to_string(config.max_datagram_bytes) +
+                                    " B 上限内分片");
+      return false;
+    }
+    if (!send_udp_datagrams(endpoint, datagrams)) return false;
+    UdpPending pending;
+    pending.endpoint = endpoint;
+    pending.datagrams = std::move(datagrams);
+    pending.next_send_ms = now_ms() + config.udp_retransmit_ms;
+    udp_pending.emplace(message.message_id, std::move(pending));
+    dirty = true;
+    return true;
+  }
+
+  void send_udp_ack(const platform::Endpoint& endpoint, std::uint64_t id) {
+    domain::Message ack = make_message(domain::MessageKind::kUdpAck);
+    ack.message_id = id;
+    if (config.udp_require_token) {
+      if (configured_token().empty()) return;
+      ack.stamp_ms = wall_ms();
+      ack.response = udp_proof(ack.stamp_ms, ack.text);
+    }
+    (void)send_udp_message(endpoint, domain::encode_message(ack));
+  }
+
+  bool udp_seen(std::uint64_t id, std::int64_t now) {
+    const std::int64_t cutoff = now - config.udp_replay_window_ms;
+    while (!udp_seen_ids.empty() && udp_seen_ids.front().first < cutoff) {
+      udp_seen_ids.pop_front();
+    }
+    for (const auto& seen : udp_seen_ids) {
+      if (seen.second == id) return true;
+    }
+    udp_seen_ids.emplace_back(now, id);
+    if (udp_seen_ids.size() > 1024U) udp_seen_ids.pop_front();
+    return false;
+  }
+
+  void retry_udp(std::int64_t now) {
+    if (!config.udp_reliable) return;
+    for (auto it = udp_pending.begin(); it != udp_pending.end();) {
+      UdpPending& pending = it->second;
+      if (now < pending.next_send_ms) {
+        ++it;
+        continue;
+      }
+      if (pending.attempts >= std::max(1, config.udp_max_attempts)) {
+        log_line(LogKind::kError,
+                 "UDP 消息 " + std::to_string(it->first) + " 超过最大重传次数");
+        it = udp_pending.erase(it);
+        dirty = true;
+        continue;
+      }
+      ++pending.attempts;
+      ++udp_retransmits;
+      if (!send_udp_datagrams(pending.endpoint, pending.datagrams)) {
+        it = udp_pending.erase(it);
+        dirty = true;
+        continue;
+      }
+      log_line(LogKind::kInfo,
+               "UDP 重传 " + std::to_string(it->first) + " 第 " +
+                   std::to_string(pending.attempts) + " 次");
+      pending.next_send_ms = now + config.udp_retransmit_ms;
+      dirty = true;
+      ++it;
+    }
   }
 
   bool auth_locked(Peer& peer, std::int64_t now) const {
@@ -1381,6 +1487,9 @@ struct NetConsole::Impl {
       case domain::MessageKind::kFileCancel:
         handle_file_cancel(peer, message);
         break;
+      case domain::MessageKind::kUdpAck:
+        // Reliability acknowledgements belong to the UDP transport only.
+        break;
       case domain::MessageKind::kUnknown:
         log_line(LogKind::kError, "未知消息类型，已忽略：" +
                                       one_line(payload.substr(0, 48)));
@@ -1495,10 +1604,17 @@ struct NetConsole::Impl {
         payload = std::move(*completed);
       }
       auto decoded = domain::decode_message(payload);
-      if (decoded && config.udp_require_token) {
+      if (!decoded) {
+        log_line(LogKind::kInbound,
+                 platform::describe_endpoint(from) + " " +
+                     std::to_string(result.bytes) + "B: " +
+                     one_line(payload.substr(0, 160)));
+        continue;
+      }
+      const domain::Message& message = decoded.value();
+      const std::int64_t now = wall_ms();
+      if (config.udp_require_token) {
         const std::string token = configured_token();
-        const domain::Message& message = decoded.value();
-        const std::int64_t now = wall_ms();
         const std::int64_t window = config.udp_replay_window_ms;
         const bool stale =
             message.stamp_ms == 0 ||
@@ -1508,25 +1624,58 @@ struct NetConsole::Impl {
             token.empty() ||
             !foundation::constant_time_equal(
                 message.response, udp_proof(message.stamp_ms, message.text));
-        const bool replay =
-            std::any_of(udp_seen_proofs.begin(), udp_seen_proofs.end(),
-                        [&message](const auto& seen) {
-                          return seen.second == message.response;
-                        });
         while (!udp_seen_proofs.empty() &&
                udp_seen_proofs.front().first < now - window) {
           udp_seen_proofs.pop_front();
         }
-        if (stale || bad_mac || replay) {
+        if (stale || bad_mac) {
           log_line(LogKind::kError, platform::describe_endpoint(from) +
                                         " UDP 令牌不匹配，忽略");
           continue;
         }
-        udp_seen_proofs.emplace_back(now, message.response);
-        if (udp_seen_proofs.size() > 1024U) udp_seen_proofs.pop_front();
+        if (message.kind != domain::MessageKind::kUdpAck) {
+          const bool replay =
+              std::any_of(udp_seen_proofs.begin(), udp_seen_proofs.end(),
+                          [&message](const auto& seen) {
+                            return seen.second == message.response;
+                          });
+          if (replay) {
+            if (message.message_id != 0) {
+              // A retransmission is idempotent: acknowledge it again so the
+              // sender can stop retrying, but never deliver it twice.
+              send_udp_ack(from, message.message_id);
+            } else {
+              log_line(LogKind::kError, platform::describe_endpoint(from) +
+                                            " UDP 令牌不匹配，忽略");
+            }
+            continue;
+          }
+          udp_seen_proofs.emplace_back(now, message.response);
+          if (udp_seen_proofs.size() > 1024U) udp_seen_proofs.pop_front();
+        }
       }
-      if (decoded && decoded.value().kind != domain::MessageKind::kUnknown) {
-        const domain::Message& message = decoded.value();
+
+      if (message.kind == domain::MessageKind::kUdpAck) {
+        const auto pending = udp_pending.find(message.message_id);
+        if (pending != udp_pending.end()) {
+          udp_pending.erase(pending);
+          dirty = true;
+          log_line(LogKind::kInfo, platform::describe_endpoint(from) +
+                                       " UDP 确认 " +
+                                       std::to_string(message.message_id));
+        }
+        continue;
+      }
+
+      if (message.message_id != 0) {
+        if (udp_seen(message.message_id, now_ms())) {
+          send_udp_ack(from, message.message_id);
+          continue;
+        }
+        send_udp_ack(from, message.message_id);
+      }
+
+      if (message.kind != domain::MessageKind::kUnknown) {
         log_line(LogKind::kInbound, platform::describe_endpoint(from) + " " +
                                         to_string(message.kind) + ": " +
                                         one_line(message.text));
@@ -1666,6 +1815,7 @@ struct NetConsole::Impl {
     }
 
     reap_peers(now);
+    retry_udp(now);
 
     if (client_mode && peers.empty() && !connecting) {
       if (backoff.exhausted()) {
@@ -1715,6 +1865,9 @@ struct NetConsole::Impl {
     local_text.clear();
     has_udp_peer = false;
     udp_reassembler.clear();
+    udp_pending.clear();
+    udp_seen_ids.clear();
+    udp_retransmits = 0;
     while (!transfers.empty()) erase_transfer(transfers.front()->peer);
     dirty = true;
     kind.store(TransportKind::kNone);
@@ -2034,12 +2187,9 @@ foundation::Result<void> NetConsole::send_datagram(std::string host,
       message.stamp_ms = wall_ms();
       message.response = impl.udp_proof(message.stamp_ms, message.text);
     }
-    const std::string wire = domain::encode_message(message);
-    if (wire.empty()) {
-      impl.log_line(LogKind::kError, "UDP 消息编码失败");
+    if (!impl.send_udp_reliable(platform::Endpoint{host, port}, message)) {
       return;
     }
-    if (!impl.send_udp_message(platform::Endpoint{host, port}, wire)) return;
     impl.log_line(LogKind::kOutbound, "UDP -> " + host + ":" +
                                           std::to_string(port) + " " +
                                           one_line(text));
@@ -2081,8 +2231,7 @@ foundation::Result<void> NetConsole::send_text_to(std::size_t index,
         message.stamp_ms = wall_ms();
         message.response = impl.udp_proof(message.stamp_ms, message.text);
       }
-      const std::string wire = domain::encode_message(message);
-      if (impl.send_udp_message(impl.udp_peer, wire)) any = true;
+      if (impl.send_udp_reliable(impl.udp_peer, message)) any = true;
     }
     if (!any) {
       impl.log_line(LogKind::kError, "没有可发送的对端");

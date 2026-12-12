@@ -55,6 +55,9 @@ enum class MessageKind {
   kFileChunk,
   kFileAck,
   kFileCancel,
+  // UDP reliability acknowledgement. `message_id` names the message being
+  // acknowledged; the body is empty.
+  kUdpAck,
 };
 
 // Stable lowercase token used on the wire and in logs. Never localised.
@@ -88,6 +91,9 @@ struct Message {
   std::uint64_t file_size = 0;
   std::uint64_t file_offset = 0;
   std::string file_sha256;
+  // Reliable-UDP message id. Zero means the message is not acknowledged and
+  // may be retransmitted by legacy senders; kUdpAck stores the acked id here.
+  std::uint64_t message_id = 0;
   // body: chat line, notice, ping note, or raw bytes for file_chunk.
   std::string text;
 };

@@ -107,6 +107,7 @@ const char* to_string(MessageKind kind) noexcept {
     case MessageKind::kFileChunk:  return "file_chunk";
     case MessageKind::kFileAck:    return "file_ack";
     case MessageKind::kFileCancel: return "file_cancel";
+    case MessageKind::kUdpAck:     return "udp_ack";
   }
   return "unknown";
 }
@@ -125,6 +126,7 @@ MessageKind parse_message_kind(std::string_view token) noexcept {
   if (token == "file_chunk")  return MessageKind::kFileChunk;
   if (token == "file_ack")    return MessageKind::kFileAck;
   if (token == "file_cancel") return MessageKind::kFileCancel;
+  if (token == "udp_ack")     return MessageKind::kUdpAck;
   return MessageKind::kUnknown;
 }
 
@@ -222,6 +224,10 @@ std::string encode_message(const Message& message) {
     out += " sha=";
     out += escape_header_value(message.file_sha256);
   }
+  if (message.message_id != 0) {
+    out += " mid=";
+    out += std::to_string(message.message_id);
+  }
 
   out.push_back('\n');
   out += message.text;
@@ -306,6 +312,13 @@ foundation::Result<Message> decode_message(std::string_view wire) {
       }
     } else if (key == "sha") {
       message.file_sha256 = decoded;
+    } else if (key == "mid") {
+      if (!parse_uint64(decoded, &message.message_id)) {
+        return foundation::Error(foundation::ErrorCode::kFormat,
+                                 "decode_message: mid is not an unsigned "
+                                 "integer: '" +
+                                     decoded + "'");
+      }
     }
     // Unknown keys are ignored on purpose: a newer peer may add fields and an
     // older build must still understand the message.

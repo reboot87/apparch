@@ -46,6 +46,12 @@ struct NetConsoleConfig {
   // UDP datagrams carry the same handshake token. Receivers drop unmatched
   // datagrams unless this is disabled for an open test channel.
   bool udp_require_token = true;
+  // Reliable UDP: every application message carries an id, the receiver ACKs
+  // the complete message, and the sender retransmits until the ACK arrives.
+  // This is deliberately a small stop-and-wait ARQ, not congestion control.
+  bool udp_reliable = true;
+  std::int64_t udp_retransmit_ms = 500;
+  int udp_max_attempts = 5;
   // A configured token is never sent verbatim: TCP/pipe peers run a mutual
   // HMAC challenge-response, UDP messages carry a time-limited HMAC proof.
   // Too many failed proofs lock that peer out for auth_lock_ms.
@@ -157,6 +163,10 @@ struct NetView {
   std::uint64_t bytes_out = 0;
   std::uint64_t frames_in = 0;
   std::uint64_t frames_out = 0;
+  // Reliable UDP messages waiting for an ACK, and how many retransmissions
+  // have happened since the last transport start.
+  std::size_t udp_pending = 0;
+  std::uint64_t udp_retransmits = 0;
   std::vector<NetPeerInfo> peers;
   std::vector<NetTransferInfo> transfers;
   std::vector<NetLogLine> log;
