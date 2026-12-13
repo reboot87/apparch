@@ -5,8 +5,8 @@
 //   apparch_web                     http://127.0.0.1:<free port>/
 //   apparch_web --port 9000         fixed port
 //   apparch_web --config file.ini   enable the /api/config persistence
-//   apparch_web --host 0.0.0.0 --auth-token secret
-//                                   required for any non-loopback binding
+//   apparch_web --host 0.0.0.0 --auth-token secret --tls-pfx cert.p12
+//                                   non-loopback bindings require a token and TLS
 
 #include <chrono>
 #include <cstdio>
@@ -24,8 +24,9 @@ int usage() {
   std::printf(
       "用法:\n"
       "  apparch_web [--port N] [--host 127.0.0.1] [--config file.ini]\n"
-      "              [--auth-token token]\n"
-      "非回环 --host 必须提供 --auth-token。\n");
+      "              [--auth-token token] [--tls-cert cert.pem --tls-key key.pem]\n"
+      "              [--tls-pfx cert.p12 --tls-pfx-password pw]\n"
+      "非回环 --host 必须同时提供 --auth-token 和 TLS 证书。\n");
   return 2;
 }
 
@@ -54,6 +55,26 @@ int main(int argc, char** argv) {
       options.auth_token = args.text[++index];
       continue;
     }
+    if (arg == "--tls-cert" && index + 1U < args.size()) {
+      options.tls_cert_file = args.text[++index];
+      options.tls_enabled = true;
+      continue;
+    }
+    if (arg == "--tls-key" && index + 1U < args.size()) {
+      options.tls_key_file = args.text[++index];
+      options.tls_enabled = true;
+      continue;
+    }
+    if (arg == "--tls-pfx" && index + 1U < args.size()) {
+      options.tls_pfx_file = args.text[++index];
+      options.tls_enabled = true;
+      continue;
+    }
+    if (arg == "--tls-pfx-password" && index + 1U < args.size()) {
+      options.tls_pfx_password = args.text[++index];
+      options.tls_enabled = true;
+      continue;
+    }
     return usage();
   }
 
@@ -65,7 +86,10 @@ int main(int argc, char** argv) {
                  started.error().message.c_str());
     return 1;
   }
-  std::printf("apparch 网页控制台：http://%s:%u/\n", options.host.c_str(),
+  const std::string host =
+      options.host.empty() ? std::string("127.0.0.1") : options.host;
+  std::printf("apparch 网页控制台：%s://%s:%u/\n",
+              options.tls_enabled ? "https" : "http", host.c_str(),
               static_cast<unsigned>(server.port()));
   std::printf("按 Ctrl+C 退出。\n");
   std::fflush(stdout);

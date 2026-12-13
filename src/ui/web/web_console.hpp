@@ -23,9 +23,19 @@ struct WebConsoleOptions {
   std::string config_path;
   // Shared secret for /api/* requests. Loopback bindings may leave it empty
   // for zero-config local use; non-loopback bindings must provide one.
-  // Clients send it in the X-AppArch-Token header; the embedded page injects
-  // the same value so it keeps working without manual login.
+  // Clients send it in the X-AppArch-Token header; the embedded page asks for
+  // it and keeps it in sessionStorage.
   std::string auth_token;
+  // Optional HTTPS listener. A non-loopback binding must enable TLS; bind to
+  // loopback and use a reverse proxy or SSH tunnel when TLS is terminated
+  // elsewhere. PEM fields work with OpenSSL; PFX works with SChannel.
+  bool tls_enabled = false;
+  std::string tls_cert_file;
+  std::string tls_key_file;
+  std::string tls_certificate_pem;
+  std::string tls_private_key_pem;
+  std::string tls_pfx_file;
+  std::string tls_pfx_password;
 };
 
 class WebConsoleServer final {

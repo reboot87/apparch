@@ -18,6 +18,7 @@
 
 #include "foundation/text/json.hpp"
 #include "platform/socket.hpp"
+#include "platform/tls.hpp"
 
 namespace apparch::ui {
 
@@ -303,6 +304,8 @@ struct WebConsoleServer::Impl {
   int receive_timeout_ms = 250;
   std::string config_path;
   std::string auth_token;
+  bool tls_enabled = false;
+  platform::TlsOptions tls_options;
 
   struct SseClient {
     std::unique_ptr<platform::ByteChannel> channel;
@@ -592,7 +595,15 @@ struct WebConsoleServer::Impl {
           !accepted.connection) {
         continue;
       }
-      handle_client(std::move(accepted.connection));
+      std::unique_ptr<platform::ByteChannel> connection =
+          std::move(accepted.connection);
+      if (tls_enabled) {
+        auto wrapped =
+            platform::tls_wrap_server(std::move(connection), tls_options);
+        if (!wrapped) continue;
+        connection = std::move(wrapped).take();
+      }
+      handle_client(std::move(connection));
     }
   }
 };
@@ -610,6 +621,35 @@ Result<void> WebConsoleServer::start(const WebConsoleOptions& options) {
     return Error(ErrorCode::kInvalidArgument,
                  "start: non-loopback web console requires an auth token");
   }
+  if (!is_loopback_host(host) && !options.tls_enabled) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "start: non-loopback web console requires TLS");
+  }
+  if (options.tls_enabled) {
+    if (!platform::tls_available()) {
+      return Error(ErrorCode::kNotConfigured,
+                   "start: TLS backend is not configured");
+    }
+    const bool schannel =
+        std::string(platform::tls_backend_name()) == "schannel";
+    if (schannel) {
+      // SChannel imports a PKCS#12 blob; detached PEM keys cannot be loaded.
+      if (options.tls_pfx_file.empty()) {
+        return Error(ErrorCode::kInvalidArgument,
+                     "start: SChannel web console requires a PFX certificate");
+      }
+    } else {
+      const bool has_pem =
+          !options.tls_cert_file.empty() && !options.tls_key_file.empty();
+      const bool has_inline = !options.tls_certificate_pem.empty() &&
+                              !options.tls_private_key_pem.empty();
+      if (!has_pem && !has_inline) {
+        return Error(
+            ErrorCode::kInvalidArgument,
+            "start: TLS needs a certificate and private key (PEM)");
+      }
+    }
+  }
   auto listener = platform::TcpListener::bind({host, options.port});
   if (!listener) return listener.error();
   impl_->listener = std::move(listener).take();
@@ -617,6 +657,15 @@ Result<void> WebConsoleServer::start(const WebConsoleOptions& options) {
   impl_->receive_timeout_ms = options.receive_timeout_ms;
   impl_->config_path = options.config_path;
   impl_->auth_token = options.auth_token;
+  impl_->tls_enabled = options.tls_enabled;
+  impl_->tls_options = platform::TlsOptions{};
+  impl_->tls_options.verify_peer = false;
+  impl_->tls_options.cert_file = options.tls_cert_file;
+  impl_->tls_options.key_file = options.tls_key_file;
+  impl_->tls_options.certificate_pem = options.tls_certificate_pem;
+  impl_->tls_options.private_key_pem = options.tls_private_key_pem;
+  impl_->tls_options.certificate_pfx_file = options.tls_pfx_file;
+  impl_->tls_options.pfx_password = options.tls_pfx_password;
   impl_->running.store(true);
   impl_->worker = std::thread([this] { impl_->serve(); });
   impl_->event_worker = std::thread([this] { impl_->event_loop(); });
