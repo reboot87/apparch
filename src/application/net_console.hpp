@@ -15,9 +15,10 @@
 
 namespace apparch::application {
 
-// Which transport the console is currently driving. Exactly one transport is
-// active at a time: switching calls stop() first. The HTTP client is the
-// exception, it is a separate one-shot request and can run alongside anything.
+// Which transport the console is currently driving. Server transports can be
+// combined (TCP and UDP listeners may run side by side); a client transport
+// still replaces whatever was running. The HTTP client is the exception: it is
+// a separate one-shot request and can run alongside anything.
 enum class TransportKind {
   kNone = 0,
   kTcpServer,
@@ -91,6 +92,8 @@ struct NetConsoleSettings {
   std::string host;
   std::string port;
   std::string name;
+  // Comma-separated channel list, e.g. "lobby, ops". One string keeps the ini
+  // and the UI text field simple; split_channels() turns it into a list.
   std::string channel;
   std::string token;
   std::string http_method = "GET";
@@ -115,6 +118,10 @@ foundation::Result<NetConsoleSettings> load_net_console_settings(
     const std::filesystem::path& path);
 foundation::Result<void> save_net_console_settings(
     const std::filesystem::path& path, const NetConsoleSettings& settings);
+
+// Splits a comma-separated channel list into trimmed, non-empty, deduplicated
+// names. An empty result means "use the default channel", never "no channels".
+std::vector<std::string> split_channels(const std::string& text);
 
 // Colour class of a log line. The view maps these onto brushes; the console
 // never formats anything for display beyond the text itself.
@@ -162,7 +169,11 @@ struct NetView {
   // A client that lost its peer and is waiting for the backoff timer.
   bool reconnecting = false;
   std::string name;
-  std::string channel;
+  // Channels this console joined. A single-channel console keeps one entry,
+  // which is what set_channel() writes.
+  std::vector<std::string> channels;
+  // Comma-separated channels for compact display, e.g. "lobby, ops".
+  std::string channel_text;
   // Ready-to-display status line, e.g. "监听中 :9000" or "重连中 第 3 次".
   std::string status_text;
   std::string local_text;
@@ -195,6 +206,20 @@ struct NetView {
 //    "is this port free" is an immediate answer the caller needs.
 //  * The view handler runs on the console's own thread. A GUI must marshal it
 //    onto its message loop (PostMessage) before touching controls.
+//
+// Transport and channel model:
+//  * Server transports (TCP listener, pipe server, UDP socket) coexist; each
+//    has its own listener and its own local address. `NetView::transport`
+//    reports the primary one (TCP, then pipe, then UDP) so single-transport
+//    callers keep working, and the status line lists every live listener.
+//  * Client transports are exclusive: connect_tcp()/connect_pipe() close the
+//    listeners and any existing peers, because a client console has exactly
+//    one peer.
+//  * The channel list is a set of names, normalised on write. Outgoing frames
+//    carry the first channel; a peer counts as a local member when its room
+//    matches any entry. On a server the accepted room still comes from the
+//    client's hello, so a multi-channel console acts as a lobby selector
+//    rather than as a hard filter.
 class NetConsole final {
  public:
   using ViewHandler = std::function<void(const NetView&)>;
@@ -209,6 +234,11 @@ class NetConsole final {
   NetConsole& operator=(const NetConsole&) = delete;
 
   // --- transports ----------------------------------------------------------
+  // Server transports may be combined: listen_tcp() and bind_udp() can both
+  // run at once, and each new server listener adds to the set. Client
+  // transports (connect_tcp / connect_pipe) still replace everything, because
+  // a client console has exactly one peer.
+  //
   // Binds immediately and starts accepting on the I/O thread. An empty host
   // means IPv4 any; "::" asks for a dual-stack IPv6 listener.
   foundation::Result<void> listen_tcp(std::uint16_t port);
@@ -226,6 +256,10 @@ class NetConsole final {
   foundation::Result<void> send_datagram(std::string host,
                                          std::uint16_t port,
                                          std::string text);
+
+  // Stops only the transport of that kind, leaving the others running. Useful
+  // when TCP and UDP listeners are combined and one of them must go away.
+  void stop_transport(TransportKind kind);
 
   // --- messaging -----------------------------------------------------------
   // Sends a chat frame to every live peer. Queued, never blocks the caller.
@@ -262,7 +296,12 @@ class NetConsole final {
   // clean slate. Changing the backoff policy resets the failure counter.
   void configure(NetConsoleConfig config);
   void set_name(std::string name);
+  // Replaces the channel list with this single channel. Servers accept any
+  // channel a client asks for; clients ask to join this one.
   void set_channel(std::string channel);
+  // Replaces the channel list. A client joins all of them; a server accepts
+  // peers on any channel. An empty list falls back to "lobby".
+  void set_channels(std::vector<std::string> channels);
   // Shared secret sent in the handshake. An empty token disables the check;
   // both peers must be configured with the same value to talk to each other.
   void set_token(std::string token);

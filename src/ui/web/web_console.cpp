@@ -63,7 +63,16 @@ JsonValue view_json(const application::NetView& view) {
   root.set("connected", view.connected);
   root.set("reconnecting", view.reconnecting);
   root.set("name", view.name);
-  root.set("channel", view.channel);
+  // `channel` stays the primary channel so older pages keep working; the full
+  // list is exposed as `channels` plus a display-ready `channel_text`.
+  root.set("channel", view.channels.empty() ? std::string()
+                                            : view.channels.front());
+  JsonValue channels = JsonValue::array();
+  for (const std::string& channel : view.channels) {
+    channels.push_back(JsonValue(channel));
+  }
+  root.set("channels", std::move(channels));
+  root.set("channel_text", view.channel_text);
   root.set("status", view.status_text);
   root.set("local", view.local_text);
   root.set("rtt", view.rtt_text);
@@ -125,6 +134,13 @@ JsonValue settings_json(const application::NetConsoleSettings& settings) {
   root.set("port", settings.port);
   root.set("name", settings.name);
   root.set("channel", settings.channel);
+  // The settings field is one comma-separated string; echo both shapes so the
+  // page can bind either a text input or a chip list.
+  JsonValue channels = JsonValue::array();
+  for (const std::string& channel : application::split_channels(settings.channel)) {
+    channels.push_back(JsonValue(channel));
+  }
+  root.set("channels", std::move(channels));
   root.set("token", settings.token);
   root.set("http_method", settings.http_method);
   root.set("http_url", settings.http_url);
@@ -369,7 +385,7 @@ struct WebConsoleServer::Impl {
     config.tls_pfx_file = settings.tls_pfx_file;
     console.configure(config);
     console.set_name(settings.name);
-    console.set_channel(settings.channel);
+    console.set_channels(application::split_channels(settings.channel));
     console.set_token(settings.token);
   }
 
@@ -603,7 +619,13 @@ struct WebConsoleServer::Impl {
         if (!wrapped) continue;
         connection = std::move(wrapped).take();
       }
-      handle_client(std::move(connection));
+      // A malformed request must not take the whole console down: this thread
+      // is the only acceptor, so an escaping exception would silently stop
+      // serving.
+      try {
+        handle_client(std::move(connection));
+      } catch (...) {
+      }
     }
   }
 };

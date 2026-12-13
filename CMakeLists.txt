@@ -152,6 +152,7 @@ add_executable(apparch_tests
   tests/test_platform.cpp
   tests/test_media_player.cpp
   tests/test_net.cpp
+  tests/test_net_multi.cpp
   tests/test_web_ui.cpp)
 target_include_directories(apparch_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests")
 target_link_libraries(apparch_tests PRIVATE apparch_ui apparch_application apparch_foundation)

@@ -484,9 +484,9 @@ void apply_view(ViewState& state, const application::NetView& view) {
   if (!view.name.empty()) {
     status += L"  身份 ";
     status += widen(view.name);
-    if (!view.channel.empty()) {
+    if (!view.channel_text.empty()) {
       status += L"@";
-      status += widen(view.channel);
+      status += widen(view.channel_text);
     }
   }
   if (!view.error.empty()) {
@@ -953,7 +953,9 @@ void do_start(ViewState& state) {
   state.console->configure(config);
 
   state.console->set_name(narrow(get_text(state.name)));
-  state.console->set_channel(narrow(get_text(state.channel)));
+  // The edit box accepts a comma-separated list, so "lobby, ops" joins both.
+  state.console->set_channels(
+      application::split_channels(narrow(get_text(state.channel))));
   state.console->set_token(narrow(get_text(state.token)));
 
   foundation::Result<void> started = foundation::Error(

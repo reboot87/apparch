@@ -84,6 +84,24 @@ std::string one_line(std::string text) {
 
 constexpr std::size_t kMaxLogLines = 300;
 constexpr int kConnectTimeoutMs = 3000;
+// The console is always listening on at least one channel, so a peer that does
+// not ask for one lands here.
+constexpr const char* kDefaultChannel = "lobby";
+
+std::string trim_copy(const std::string& text) {
+  std::size_t begin = 0;
+  std::size_t end = text.size();
+  while (begin < end &&
+         (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r' ||
+          text[begin] == '\n')) {
+    ++begin;
+  }
+  while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' ||
+                         text[end - 1] == '\r' || text[end - 1] == '\n')) {
+    --end;
+  }
+  return text.substr(begin, end - begin);
+}
 
 std::string local_endpoint_text(const std::string& host, std::uint16_t port) {
   if (host.empty()) return ":" + std::to_string(port);
@@ -261,7 +279,9 @@ struct NetConsole::Impl {
   std::int64_t last_publish_ms = 0;
   std::string last_error;
   std::string display_name = "console";
-  std::string display_channel = "lobby";
+  // Channels this console joined. Always non-empty; guarded by `mutex`
+  // because the view thread can replace the list at any time.
+  std::vector<std::string> display_channels{"lobby"};
   // Shared secret. Guarded by `mutex` because the view thread can update it
   // while the I/O thread is composing handshakes.
   std::string access_token;
@@ -298,6 +318,12 @@ struct NetConsole::Impl {
   std::string target_host;
   std::uint16_t target_port = 0;
   std::string target_pipe;
+  // Per-listener local addresses, so a combined console can show each one.
+  // `local_text` is the aggregated value for views that show a single address;
+  // it is the TCP listener when there is one, else pipe, else UDP.
+  std::string tcp_local_text;
+  std::string pipe_local_text;
+  std::string udp_local_text;
   std::string local_text;
   std::uint64_t bytes_in = 0;
   std::uint64_t bytes_out = 0;
@@ -383,14 +409,19 @@ struct NetConsole::Impl {
   }
 
   // ---- view --------------------------------------------------------------
-  // Called on the I/O thread only, with `mutex` held.
 
+  // Called on the I/O thread only. `publish()` already holds `mutex` when it
+  // builds the view, and `std::mutex` is not recursive, so this function must
+  // never lock it again; every field it reads is I/O-thread state.
   NetView build_view() const {
     NetView view;
     view.transport = kind.load();
     view.name = display_name;
-    view.channel = display_channel;
-    view.local_text = local_text;
+    view.channels = display_channels;
+    view.channel_text = join_channels(view.channels);
+    view.local_text = !tcp_local_text.empty()   ? tcp_local_text
+                      : !pipe_local_text.empty() ? pipe_local_text
+                                                 : udp_local_text;
     view.bytes_in = bytes_in;
     view.bytes_out = bytes_out;
     view.frames_in = frames_in;
@@ -403,7 +434,8 @@ struct NetConsole::Impl {
       view.http_busy = http_inflight > 0;
       view.http_status_text = http_status_text;
     }
-    view.listening = (tcp_listener != nullptr) || (pipe_server != nullptr);
+    view.listening = (tcp_listener != nullptr) || (pipe_server != nullptr) ||
+                     (udp_socket != nullptr);
     view.reconnecting = reconnecting;
 
     for (const auto& peer : peers) {
@@ -442,11 +474,26 @@ struct NetConsole::Impl {
         view.status_text = "未连接";
         break;
       case TransportKind::kTcpServer:
-        view.status_text = tcp_listener ? "监听中 " + local_text : "已停止";
-        break;
       case TransportKind::kPipeServer:
-        view.status_text = pipe_server ? "管道服务 " + local_text : "已停止";
+      case TransportKind::kUdp: {
+        // Server transports can run together, so the status line lists every
+        // listener that is currently up instead of one.
+        std::string text;
+        if (tcp_listener) text += "监听中 " + tcp_local_text;
+        if (pipe_server) {
+          if (!text.empty()) text += " · ";
+          text += "管道服务 " + pipe_local_text;
+        }
+        if (udp_socket) {
+          if (!text.empty()) text += " · ";
+          text += "UDP " + udp_local_text;
+          if (!udp_pending.empty()) {
+            text += " 待确认 " + std::to_string(udp_pending.size());
+          }
+        }
+        view.status_text = text.empty() ? "已停止" : text;
         break;
+      }
       case TransportKind::kTcpClient:
         if (!peers.empty()) {
           view.status_text = "已连接 " + peers.front()->address;
@@ -468,16 +515,11 @@ struct NetConsole::Impl {
           view.status_text = "连接中 pipe:" + target_pipe;
         }
         break;
-      case TransportKind::kUdp:
-        view.status_text = udp_socket ? "UDP 绑定 " + local_text : "已停止";
-        if (udp_socket && !udp_pending.empty()) {
-          view.status_text += " · 待确认 " + std::to_string(udp_pending.size());
-        }
-        break;
     }
 
     if ((view.transport == TransportKind::kTcpServer ||
-         view.transport == TransportKind::kPipeServer) &&
+         view.transport == TransportKind::kPipeServer ||
+         view.transport == TransportKind::kUdp) &&
         !peers.empty()) {
       std::string members;
       int shown = 0;
@@ -536,11 +578,59 @@ struct NetConsole::Impl {
     return access_token;
   }
 
+  // ---- channels -----------------------------------------------------------
+  // Guarded by `mutex`. The list is normalised on write (trimmed, no empty
+  // entries, no duplicates) and never empty.
+
+  static std::string join_channels(const std::vector<std::string>& channels) {
+    std::string text;
+    for (const std::string& channel : channels) {
+      if (!text.empty()) text += ", ";
+      text += channel;
+    }
+    return text;
+  }
+
+  std::vector<std::string> channels() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return display_channels;
+  }
+
+  // First channel, used where the protocol carries exactly one: the hello a
+  // client sends and the hello a server records for a peer.
+  std::string primary_channel() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return display_channels.front();
+  }
+
+  std::string channel_text() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return join_channels(display_channels);
+  }
+
+  // A peer counts as a member of the local channels when its room matches any
+  // of them. Servers keep one room per peer, so a client joining several
+  // channels is represented by one room; matching is what keeps both sides
+  // consistent.
+  static bool room_matches(const std::vector<std::string>& channels,
+                           const std::string& room) {
+    return std::any_of(channels.begin(), channels.end(),
+                       [&room](const std::string& channel) {
+                         return channel == room;
+                       });
+  }
+
+  bool peer_in_local_channels(const Peer& peer) const {
+    if (peer.room.empty()) return true;
+    const std::vector<std::string> local = channels();
+    return room_matches(local, peer.room);
+  }
+
   domain::Message make_message(domain::MessageKind message_kind) const {
     domain::Message message;
     message.kind = message_kind;
     message.name = display_name;
-    message.channel = display_channel;
+    message.channel = primary_channel();
     message.stamp_ms = wall_ms();
     // The shared secret is never sent verbatim. Handshake messages carry
     // random challenges plus HMAC responses instead; see handle_message().
@@ -1081,7 +1171,7 @@ struct NetConsole::Impl {
       if (peer_index != NetConsole::kAllPeers && index != peer_index) continue;
       auto& peer = peers[index];
       if (!peer->handshaked) continue;
-      if (!peer->room.empty() && peer->room != display_channel) continue;
+      if (!peer_in_local_channels(*peer)) continue;
       const std::string key = transfer_key(*peer, id);
       erase_transfer(key);
 
@@ -1330,8 +1420,8 @@ struct NetConsole::Impl {
           peer.dead = true;
           break;
         }
-        peer.room =
-            message.channel.empty() ? display_channel : message.channel;
+        peer.room = message.channel.empty() ? primary_channel()
+                                            : message.channel;
         peer.name = unique_name(message.name.empty() ? peer.address
                                                      : message.name,
                                 peer.room, &peer);
@@ -1833,33 +1923,39 @@ struct NetConsole::Impl {
     }
   }
 
-  void teardown() {
+  // Recomputes the aggregated transport kind from whatever is still open.
+  // Server transports may coexist; the client transports are exclusive, so a
+  // live TCP listener plus a live pipe server reports kTcpServer, and a
+  // listener-only console falls back to kUdp when only UDP is bound.
+  void refresh_kind() {
+    if (tcp_listener) {
+      kind.store(TransportKind::kTcpServer);
+    } else if (pipe_server) {
+      kind.store(TransportKind::kPipeServer);
+    } else if (udp_socket) {
+      kind.store(TransportKind::kUdp);
+    } else if (client_mode) {
+      kind.store(pipe_client_mode ? TransportKind::kPipeClient
+                                  : TransportKind::kTcpClient);
+    } else {
+      kind.store(TransportKind::kNone);
+    }
+  }
+
+  // Drops every connected peer but leaves the listeners alone. Used when the
+  // console stops, when it switches to a client transport, and when a client
+  // link is replaced.
+  void drop_connections() {
     clear_pending_connect();
     if (reactor) {
-      if (listener_token != 0) reactor->unwatch(listener_token);
-      if (udp_token != 0) reactor->unwatch(udp_token);
       for (auto& peer : peers) {
         if (peer->token != 0) reactor->unwatch(peer->token);
       }
     }
-    listener_token = 0;
-    udp_token = 0;
     for (auto& peer : peers) {
       if (peer->channel) peer->channel->close();
     }
     peers.clear();
-    if (tcp_listener) {
-      tcp_listener->close();
-      tcp_listener.reset();
-    }
-    if (pipe_server) {
-      pipe_server->close();
-      pipe_server.reset();
-    }
-    if (udp_socket) {
-      udp_socket->close();
-      udp_socket.reset();
-    }
     client_mode = false;
     pipe_client_mode = false;
     reconnecting = false;
@@ -1867,15 +1963,126 @@ struct NetConsole::Impl {
     next_accept_ms = 0;
     backoff.reset();
     next_attempt_ms = 0;
-    local_text.clear();
     has_udp_peer = false;
+    udp_peer = platform::Endpoint{};
     udp_reassembler.clear();
     udp_pending.clear();
     udp_seen_ids.clear();
     udp_retransmits = 0;
     while (!transfers.empty()) erase_transfer(transfers.front()->peer);
+  }
+
+  void close_tcp_listener() {
+    if (reactor && listener_token != 0) reactor->unwatch(listener_token);
+    listener_token = 0;
+    if (tcp_listener) {
+      tcp_listener->close();
+      tcp_listener.reset();
+    }
+    tcp_local_text.clear();
+  }
+
+  void close_pipe_server() {
+    if (pipe_server) {
+      pipe_server->close();
+      pipe_server.reset();
+    }
+    pipe_local_text.clear();
+  }
+
+  void close_udp_socket() {
+    if (reactor && udp_token != 0) reactor->unwatch(udp_token);
+    udp_token = 0;
+    if (udp_socket) {
+      udp_socket->close();
+      udp_socket.reset();
+    }
+    udp_local_text.clear();
+    has_udp_peer = false;
+    udp_peer = platform::Endpoint{};
+    udp_reassembler.clear();
+    udp_pending.clear();
+    udp_seen_ids.clear();
+    udp_retransmits = 0;
+  }
+
+  // Full stop: connections, listeners and client state. Channel selection
+  // survives, because it describes the user's intent rather than a transport.
+  void teardown() {
+    drop_connections();
+    close_tcp_listener();
+    close_pipe_server();
+    close_udp_socket();
+    local_text.clear();
     dirty = true;
     kind.store(TransportKind::kNone);
+  }
+
+  // Stops one server transport, keeping the others up.
+  void stop_server_transport(TransportKind target) {
+    switch (target) {
+      case TransportKind::kTcpServer:
+        close_tcp_listener();
+        break;
+      case TransportKind::kPipeServer:
+        close_pipe_server();
+        break;
+      case TransportKind::kUdp:
+        close_udp_socket();
+        break;
+      default:
+        return;
+    }
+    refresh_kind();
+    if (kind.load() == TransportKind::kNone) {
+      // Nothing left to talk to: drop the peers and the client state too.
+      drop_connections();
+    }
+    dirty = true;
+  }
+
+  // Before starting any server transport, drop a live client link if there is
+  // one: a client console has a single peer and cannot also listen. Server
+  // transports otherwise coexist, so peers already connected through another
+  // listener must survive. Keeping this rule in one place is what makes
+  // listen_tcp / listen_pipe / bind_udp behave consistently.
+  void prepare_server_transport() {
+    if (client_mode || pipe_client_mode) drop_connections();
+  }
+
+  // Switches to a client transport. Listeners cannot serve a client link at
+  // the same time, so they are closed; a client link is exclusive by design.
+  void enter_client_mode(TransportKind target) {
+    drop_connections();
+    close_tcp_listener();
+    close_pipe_server();
+    close_udp_socket();
+    client_mode = true;
+    pipe_client_mode = target == TransportKind::kPipeClient;
+    kind.store(target);
+    dirty = true;
+  }
+
+  // Normalises the channel list: trimmed, no empties, no duplicates, and never
+  // empty (falls back to the default lobby).
+  void set_display_channels(std::vector<std::string> channels) {
+    std::vector<std::string> normalised;
+    for (std::string& channel : channels) {
+      std::string trimmed = trim_copy(channel);
+      if (trimmed.empty()) continue;
+      if (std::find(normalised.begin(), normalised.end(), trimmed) !=
+          normalised.end()) {
+        continue;
+      }
+      normalised.push_back(std::move(trimmed));
+    }
+    if (normalised.empty()) normalised.push_back(kDefaultChannel);
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      display_channels = std::move(normalised);
+      dirty = true;
+    }
+    wakeup.notify_one();
   }
 
   void run() {
@@ -2064,12 +2271,16 @@ foundation::Result<void> NetConsole::listen_tcp(std::string host,
   Impl& impl = *impl_;
   impl.post([&impl, listener = std::move(listener), actual,
              host = std::move(host)]() mutable {
-    impl.teardown();
-    impl.kind.store(TransportKind::kTcpServer);
+    // Server transports coexist: only the TCP listener is replaced here, and
+    // peers on other listeners survive. A client link is the one exception.
+    impl.prepare_server_transport();
+    impl.close_tcp_listener();
     impl.tcp_listener = std::move(listener);
+    impl.tcp_local_text = local_endpoint_text(host, actual);
     impl.watch_listener();
-    impl.local_text = local_endpoint_text(host, actual);
-    impl.log_line(LogKind::kInfo, "TCP 监听 " + impl.local_text);
+    impl.refresh_kind();
+    impl.dirty = true;
+    impl.log_line(LogKind::kInfo, "TCP 监听 " + impl.tcp_local_text);
   });
   return {};
 }
@@ -2085,11 +2296,13 @@ foundation::Result<void> NetConsole::listen_pipe(std::string name) {
   std::unique_ptr<platform::PipeServer> server = std::move(bound).take();
   Impl& impl = *impl_;
   impl.post([&impl, server = std::move(server), name]() mutable {
-    impl.teardown();
-    impl.kind.store(TransportKind::kPipeServer);
+    impl.prepare_server_transport();
+    impl.close_pipe_server();
     impl.pipe_server = std::move(server);
-    impl.local_text = "pipe:" + name;
-    impl.log_line(LogKind::kInfo, "管道服务 " + impl.local_text);
+    impl.pipe_local_text = "pipe:" + name;
+    impl.refresh_kind();
+    impl.dirty = true;
+    impl.log_line(LogKind::kInfo, "管道服务 " + impl.pipe_local_text);
   });
   return {};
 }
@@ -2108,12 +2321,16 @@ foundation::Result<void> NetConsole::bind_udp(std::string host,
   Impl& impl = *impl_;
   impl.post([&impl, socket = std::move(socket), actual,
              host = std::move(host)]() mutable {
-    impl.teardown();
-    impl.kind.store(TransportKind::kUdp);
+    // Rebinding UDP replaces the socket but keeps any TCP/pipe listener and
+    // its peers up; only a client link is dropped on the way to server mode.
+    impl.prepare_server_transport();
+    impl.close_udp_socket();
     impl.udp_socket = std::move(socket);
+    impl.udp_local_text = local_endpoint_text(host, actual);
     impl.watch_udp();
-    impl.local_text = local_endpoint_text(host, actual);
-    impl.log_line(LogKind::kInfo, "UDP 绑定 " + impl.local_text);
+    impl.refresh_kind();
+    impl.dirty = true;
+    impl.log_line(LogKind::kInfo, "UDP 绑定 " + impl.udp_local_text);
   });
   return {};
 }
@@ -2130,10 +2347,7 @@ foundation::Result<void> NetConsole::connect_tcp(std::string host,
   }
   Impl& impl = *impl_;
   impl.post([&impl, host, port] {
-    impl.teardown();
-    impl.kind.store(TransportKind::kTcpClient);
-    impl.client_mode = true;
-    impl.pipe_client_mode = false;
+    impl.enter_client_mode(TransportKind::kTcpClient);
     impl.target_host = host;
     impl.target_port = port;
     impl.backoff.reset();
@@ -2152,10 +2366,7 @@ foundation::Result<void> NetConsole::connect_pipe(std::string name) {
   }
   Impl& impl = *impl_;
   impl.post([&impl, name] {
-    impl.teardown();
-    impl.kind.store(TransportKind::kPipeClient);
-    impl.client_mode = true;
-    impl.pipe_client_mode = true;
+    impl.enter_client_mode(TransportKind::kPipeClient);
     impl.target_pipe = name;
     impl.backoff.reset();
     impl.next_attempt_ms = 0;
@@ -2216,7 +2427,7 @@ foundation::Result<void> NetConsole::send_text_to(std::size_t index,
   impl.post([&impl, index, text = std::move(text)]() mutable {
     domain::Message message = impl.make_message(domain::MessageKind::kChat);
     message.text = text;
-    message.channel = impl.display_channel;
+    message.channel = impl.primary_channel();
 
     bool any = false;
     for (std::size_t peer_index = 0; peer_index < impl.peers.size();
@@ -2224,7 +2435,7 @@ foundation::Result<void> NetConsole::send_text_to(std::size_t index,
       if (index != kAllPeers && index != peer_index) continue;
       auto& peer = impl.peers[peer_index];
       if (!peer->handshaked) continue;
-      if (!peer->room.empty() && peer->room != impl.display_channel) continue;
+      if (!impl.peer_in_local_channels(*peer)) continue;
       if (impl.send_message(*peer, message)) any = true;
     }
     if (index == kAllPeers && impl.udp_socket && impl.has_udp_peer) {
@@ -2359,11 +2570,24 @@ void NetConsole::set_name(std::string name) {
 }
 
 void NetConsole::set_channel(std::string channel) {
+  // A single channel is just the one-element case of the channel list.
+  set_channels({std::move(channel)});
+}
+
+void NetConsole::set_channels(std::vector<std::string> channels) {
+  impl_->set_display_channels(std::move(channels));
+}
+
+void NetConsole::stop_transport(TransportKind target) {
   Impl& impl = *impl_;
-  impl.post([&impl, channel = std::move(channel)]() mutable {
-    impl.display_channel = channel;
-    impl.dirty = true;
-  });
+  impl.post([&impl, target] {
+    const TransportKind before = impl.kind.load();
+    impl.stop_server_transport(target);
+    if (before != impl.kind.load()) {
+      impl.log_line(LogKind::kInfo,
+                    std::string("已停止 ") + to_string(target) + "，当前 " +
+                        to_string(impl.kind.load()));
+    }  });
 }
 
 void NetConsole::configure(NetConsoleConfig config) {

@@ -1,8 +1,10 @@
 #include "application/net_console.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "foundation/system/config.hpp"
 #include "platform/secret_store.hpp"
@@ -62,6 +64,31 @@ foundation::Error with_context(const char* function, foundation::Error error) {
 }
 
 }  // namespace
+
+std::vector<std::string> split_channels(const std::string& text) {
+  std::vector<std::string> channels;
+  std::size_t start = 0;
+  while (start <= text.size()) {
+    std::size_t comma = text.find(',', start);
+    if (comma == std::string::npos) comma = text.size();
+    std::string name = text.substr(start, comma - start);
+    // Trim so "lobby, ops" yields two clean names, not " ops".
+    std::size_t begin = 0;
+    std::size_t end = name.size();
+    while (begin < end && (name[begin] == ' ' || name[begin] == '\t')) ++begin;
+    while (end > begin && (name[end - 1] == ' ' || name[end - 1] == '\t')) {
+      --end;
+    }
+    name = name.substr(begin, end - begin);
+    if (!name.empty() &&
+        std::find(channels.begin(), channels.end(), name) == channels.end()) {
+      channels.push_back(std::move(name));
+    }
+    if (comma == text.size()) break;
+    start = comma + 1;
+  }
+  return channels;
+}
 
 foundation::Result<NetConsoleSettings> load_net_console_settings(
     const std::filesystem::path& path) {
