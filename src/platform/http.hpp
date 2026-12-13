@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "foundation/core/result.hpp"
+#include "platform/tls.hpp"
 
 namespace apparch::platform {
 
@@ -60,6 +61,11 @@ struct HttpRequest {
   std::string tls_key_file;
   std::string tls_certificate_pfx;
   std::string tls_pfx_password;
+  // Optional peer identity pins and revocation policy for https:// requests.
+  std::vector<std::string> tls_pinned_certificate_sha256;
+  std::vector<std::string> tls_pinned_public_key_sha256;
+  std::string tls_crl_file;
+  TlsRevocationPolicy tls_revocation_policy = TlsRevocationPolicy::kOff;
   std::vector<HttpHeader> headers;
   std::string body;
   // multipart/form-data parts. When either vector is non-empty, HttpSession

@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "foundation/core/result.hpp"
 #include "platform/socket.hpp"
@@ -13,6 +14,12 @@
 namespace apparch::platform {
 
 enum class TlsMode { kClient, kServer };
+
+// Revocation handling for the verified peer chain. kBestEffort accepts a
+// peer when CRL/OCSP information is unavailable; kRequired rejects it. Pin
+// checks are independent of this policy and still apply when verify_peer is
+// disabled for a self-signed fixture.
+enum class TlsRevocationPolicy { kOff, kBestEffort, kRequired };
 
 // Opaque session state carried between handshakes. SChannel keeps its cache
 // inside the OS, so `ticket` is empty for that backend and resumption happens
@@ -52,6 +59,16 @@ struct TlsOptions {
   std::string certificate_pfx;
   std::string certificate_pfx_file;
   std::string pfx_password;
+  // Lower-case SHA-256 hex pins for the peer leaf. Certificate pins hash the
+  // DER certificate; public-key pins hash DER SubjectPublicKeyInfo, so a
+  // renewal with the same key keeps working. Colons and dashes are ignored.
+  std::vector<std::string> pinned_certificate_sha256;
+  std::vector<std::string> pinned_public_key_sha256;
+  // PEM CRL file loaded into the OpenSSL verify store. SChannel uses the
+  // Windows cache/AIA instead. OpenSSL also requests OCSP stapling when the
+  // policy is not kOff; a missing staple is accepted only in kBestEffort.
+  std::string crl_file;
+  TlsRevocationPolicy revocation_policy = TlsRevocationPolicy::kOff;
   // Session exported by tls_export_session(). OpenSSL loads it before the
   // handshake; SChannel ignores it and resumes from its own cache.
   std::string resume_session;

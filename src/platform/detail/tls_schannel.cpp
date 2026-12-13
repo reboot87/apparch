@@ -24,6 +24,9 @@
 #include <utility>
 #include <vector>
 
+#include "foundation/text/checksum.hpp"
+#include "platform/detail/tls_policy.hpp"
+
 namespace apparch::platform {
 namespace {
 
@@ -130,6 +133,9 @@ class TlsChannelImpl final : public TlsChannel {
   Result<void> handshake(const TlsOptions& options) {
     verify_peer_ = options.verify_peer;
     request_client_cert_ = options.request_client_cert;
+    pinned_certificate_ = options.pinned_certificate_sha256;
+    pinned_public_key_ = options.pinned_public_key_sha256;
+    revocation_policy_ = options.revocation_policy;
     const bool has_client_pfx =
         !options.certificate_pfx.empty() ||
         !options.certificate_pfx_file.empty();
@@ -232,6 +238,8 @@ class TlsChannelImpl final : public TlsChannel {
         inbound_cipher_ = input;
         auto sizes = ensure_stream_sizes();
         if (!sizes) return sizes.error();
+        auto pins = verify_pins();
+        if (!pins) return pins.error();
         return {};
       }
       if (status == SEC_I_CONTINUE_NEEDED || status == SEC_I_COMPLETE_NEEDED ||
@@ -427,6 +435,60 @@ class TlsChannelImpl final : public TlsChannel {
     return {};
   }
 
+  Result<void> verify_pins() {
+    if (pinned_certificate_.empty() && pinned_public_key_.empty()) return {};
+
+    PCCERT_CONTEXT certificate = nullptr;
+    const SECURITY_STATUS status = ::QueryContextAttributes(
+        &context_, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &certificate);
+    if (status != SEC_E_OK || certificate == nullptr) {
+      return Error(ErrorCode::kExternal,
+                   "TLS pin check failed: peer sent no certificate");
+    }
+    Result<void> result{};
+    if (!pinned_certificate_.empty()) {
+      const std::string der(
+          reinterpret_cast<const char*>(certificate->pbCertEncoded),
+          certificate->cbCertEncoded);
+      if (!detail::pin_matches(foundation::sha256_hex(der),
+                               pinned_certificate_)) {
+        result = Error(ErrorCode::kExternal,
+                       "TLS pin check failed: leaf certificate mismatch");
+      }
+    }
+    if (!result.ok() || pinned_public_key_.empty()) {
+      ::CertFreeCertificateContext(certificate);
+      return result;
+    }
+
+    DWORD spki_size = 0U;
+    const CERT_PUBLIC_KEY_INFO* info =
+        &certificate->pCertInfo->SubjectPublicKeyInfo;
+    if (!::CryptEncodeObject(X509_ASN_ENCODING, X509_PUBLIC_KEY_INFO, info,
+                             nullptr, &spki_size) ||
+        spki_size == 0U) {
+      result = Error(ErrorCode::kExternal,
+                     "TLS pin check failed: public key encoding failed");
+    } else {
+      std::vector<BYTE> der(spki_size);
+      if (!::CryptEncodeObject(X509_ASN_ENCODING, X509_PUBLIC_KEY_INFO, info,
+                               der.data(), &spki_size)) {
+        result = Error(ErrorCode::kExternal,
+                       "TLS pin check failed: public key encoding failed");
+      } else {
+        const std::string encoded(
+            reinterpret_cast<const char*>(der.data()), spki_size);
+        if (!detail::pin_matches(foundation::sha256_hex(encoded),
+                                 pinned_public_key_)) {
+          result = Error(ErrorCode::kExternal,
+                         "TLS pin check failed: public key mismatch");
+        }
+      }
+    }
+    ::CertFreeCertificateContext(certificate);
+    return result;
+  }
+
   Result<void> acquire_credentials(const TlsOptions& options, bool need_cert) {
     if (need_cert) {
       auto pfx = read_pfx(options);
@@ -515,6 +577,13 @@ class TlsChannelImpl final : public TlsChannel {
     cred.grbitEnabledProtocols =
         client_ ? SP_PROT_TLS1_2_CLIENT : SP_PROT_TLS1_2_SERVER;
     cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS;
+    if (revocation_policy_ == TlsRevocationPolicy::kBestEffort) {
+      cred.dwFlags |= SCH_CRED_REVOCATION_CHECK_END_CERT |
+                      SCH_CRED_IGNORE_NO_REVOCATION_CHECK |
+                      SCH_CRED_IGNORE_REVOCATION_OFFLINE;
+    } else if (revocation_policy_ == TlsRevocationPolicy::kRequired) {
+      cred.dwFlags |= SCH_CRED_REVOCATION_CHECK_CHAIN;
+    }
     if (!verify_peer_ && (client_ || request_client_cert_)) {
       // Self-signed fixtures are the only reason to skip SChannel's default
       // chain verification. A server that asks for a client certificate needs
@@ -693,6 +762,9 @@ class TlsChannelImpl final : public TlsChannel {
   bool client_ = false;
   bool verify_peer_ = true;
   bool request_client_cert_ = false;
+  TlsRevocationPolicy revocation_policy_ = TlsRevocationPolicy::kOff;
+  std::vector<std::string> pinned_certificate_;
+  std::vector<std::string> pinned_public_key_;
   bool closed_ = false;
   bool context_valid_ = false;
   bool credential_valid_ = false;
@@ -727,7 +799,22 @@ Result<std::unique_ptr<TlsChannel>> tls_wrap(
   if (!transport) {
     return Error(ErrorCode::kInvalidArgument, "tls_wrap: no transport");
   }
+  if (!detail::valid_pins(options.pinned_certificate_sha256) ||
+      !detail::valid_pins(options.pinned_public_key_sha256)) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "tls_wrap: pin must be a 64-digit SHA-256 hex string");
+  }
   const bool client = mode == TlsMode::kClient;
+  if (options.revocation_policy == TlsRevocationPolicy::kRequired &&
+      !options.verify_peer) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "tls_wrap: revocation checking requires verify_peer");
+  }
+  if (options.revocation_policy != TlsRevocationPolicy::kOff && !client &&
+      !options.request_client_cert) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "tls_wrap: server revocation policy requires mTLS");
+  }
   const std::string server_name =
       target_name(options.server_name, transport->peer_text());
   auto channel = std::unique_ptr<TlsChannelImpl>(

@@ -220,6 +220,7 @@ apparch_plugin_entry(void) {
 
 | 能力 | 位置 | 说明 |
 |---|---|---|
+| TLS 通道 | `src/platform/tls.hpp` | 端口式 API，公共头不暴露 OpenSSL/SChannel 类型；`APPARCH_TLS_BACKEND` 切换后端。支持 mTLS、会话恢复、证书/公钥 SHA-256 pin、CRL/OCSP 吊销策略；SChannel 使用 PFX 与系统吊销缓存，OpenSSL 使用 PEM、`crl_file` 与 OCSP staple，不主动访问 CDP/OCSP 服务器 |
 | HTTP 客户端 | `src/platform/http.hpp` | HTTP/1.1 会话：重定向、Cookie、gzip/deflate、keep-alive、代理、可选 HTTPS 与 mTLS 客户端证书；`multipart/form-data` 表单字段与二进制文件（自动生成 Boundary，`encode_multipart_form` / `decode_multipart_form` 可独立使用）；`Range` 请求与 206 响应；`HttpFormFile::path` 通过 `HttpSession` 流式上传文件，独立编码函数仍是全内存语义。放在 platform 是因为它依赖 socket/DNS/TLS；TLS 后端不可用时 `https://` 明确失败，不降级成明文 |
 | 密钥保护 | `src/platform/secret_store.hpp` | Windows 用 DPAPI 保护小密钥并输出可写进 ini 的 base64；无系统密钥库的平台返回 `kUnsupported`，调用方不得落盘明文 |
 

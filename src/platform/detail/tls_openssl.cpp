@@ -4,6 +4,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/ocsp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/opensslv.h>
@@ -18,6 +19,8 @@
 #include <utility>
 
 #include "foundation/core/result.hpp"
+#include "foundation/text/checksum.hpp"
+#include "platform/detail/tls_policy.hpp"
 
 namespace apparch::platform {
 namespace {
@@ -114,6 +117,152 @@ std::string ssl_error_text() {
 // When a server asks for a client certificate but the chain check is disabled
 // for a local fixture, OpenSSL still needs a callback that accepts the cert.
 int accept_all_certificates(int, X509_STORE_CTX*) { return 1; }
+
+int policy_ex_index() {
+  static const int index =
+      SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+  return index;
+}
+
+bool crl_unavailable(int error) {
+  return error == X509_V_ERR_UNABLE_TO_GET_CRL ||
+         error == X509_V_ERR_UNABLE_TO_GET_CRL_ISSUER ||
+         error == X509_V_ERR_CRL_HAS_EXPIRED ||
+         error == X509_V_ERR_CRL_NOT_YET_VALID;
+}
+
+int revocation_verify_callback(int ok, X509_STORE_CTX* store) {
+  if (ok != 0) return 1;
+  const auto* ssl = static_cast<const SSL*>(X509_STORE_CTX_get_ex_data(
+      store, SSL_get_ex_data_X509_STORE_CTX_idx()));
+  auto* policy = static_cast<TlsRevocationPolicy*>(
+      SSL_get_ex_data(ssl, policy_ex_index()));
+  const int error = X509_STORE_CTX_get_error(store);
+  if (policy != nullptr && *policy == TlsRevocationPolicy::kBestEffort &&
+      crl_unavailable(error)) {
+    X509_STORE_CTX_set_error(store, X509_V_OK);
+    return 1;
+  }
+  return 0;
+}
+
+X509* peer_certificate(SSL* ssl) {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+  return SSL_get1_peer_certificate(ssl);
+#else
+  return SSL_get_peer_certificate(ssl);
+#endif
+}
+
+bool stapled_ocsp_is_good(SSL* ssl, OCSP_RESPONSE* response) {
+  if (OCSP_response_status(response) != OCSP_RESPONSE_STATUS_SUCCESSFUL) {
+    return false;
+  }
+  OCSP_BASICRESP* basic = OCSP_response_get1_basic(response);
+  if (basic == nullptr) return false;
+
+  bool good = false;
+  X509* certificate = peer_certificate(ssl);
+  STACK_OF(X509)* chain = SSL_get_peer_cert_chain(ssl);
+  X509* issuer = chain != nullptr && sk_X509_num(chain) > 0
+                     ? sk_X509_value(chain, 0)
+                     : certificate;
+  OCSP_CERTID* id = certificate != nullptr && issuer != nullptr
+                        ? OCSP_cert_to_id(nullptr, certificate, issuer)
+                        : nullptr;
+  if (id != nullptr &&
+      OCSP_basic_verify(basic, chain,
+                        SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl)), 0) == 1) {
+    int status = -1;
+    int reason = -1;
+    ASN1_TIME* this_update = nullptr;
+    ASN1_TIME* next_update = nullptr;
+    good = OCSP_resp_find_status(basic, id, &status, &reason, &this_update,
+                                  &next_update, nullptr) == 1 &&
+           status == V_OCSP_CERTSTATUS_GOOD;
+  }
+  if (id != nullptr) OCSP_CERTID_free(id);
+  if (certificate != nullptr) X509_free(certificate);
+  OCSP_BASICRESP_free(basic);
+  return good;
+}
+
+int stapled_ocsp_callback(SSL* ssl, void*) {
+  auto* policy =
+      static_cast<TlsRevocationPolicy*>(SSL_get_ex_data(ssl, policy_ex_index()));
+  if (policy == nullptr || *policy == TlsRevocationPolicy::kOff) return 1;
+  const unsigned char* encoded = nullptr;
+  const long size = SSL_get_tlsext_status_ocsp_resp(ssl, &encoded);
+  if (size <= 0 || encoded == nullptr) {
+    return *policy == TlsRevocationPolicy::kBestEffort ? 1 : 0;
+  }
+  const unsigned char* cursor = encoded;
+  OCSP_RESPONSE* response = d2i_OCSP_RESPONSE(nullptr, &cursor, size);
+  if (response == nullptr) return 0;
+  const bool good = stapled_ocsp_is_good(ssl, response);
+  OCSP_RESPONSE_free(response);
+  return good ? 1 : 0;
+}
+
+Result<void> check_peer_pins(SSL* ssl, const TlsOptions& options) {
+  if (options.pinned_certificate_sha256.empty() &&
+      options.pinned_public_key_sha256.empty()) {
+    return {};
+  }
+  X509* certificate = peer_certificate(ssl);
+  if (certificate == nullptr) {
+    return Error(ErrorCode::kExternal,
+                 "TLS pin check failed: peer sent no certificate");
+  }
+  std::string hex;
+  if (!options.pinned_certificate_sha256.empty()) {
+    unsigned char* der = nullptr;
+    const int size = i2d_X509(certificate, &der);
+    if (size <= 0 || der == nullptr) {
+      if (der != nullptr) OPENSSL_free(der);
+      X509_free(certificate);
+      return Error(ErrorCode::kExternal,
+                   "TLS pin check failed: peer certificate encoding failed");
+    }
+    hex = foundation::sha256_hex(
+        std::string_view(reinterpret_cast<const char*>(der),
+                         static_cast<std::size_t>(size)));
+    OPENSSL_free(der);
+    if (!detail::pin_matches(hex, options.pinned_certificate_sha256)) {
+      X509_free(certificate);
+      return Error(ErrorCode::kExternal,
+                   "TLS pin check failed: leaf certificate mismatch");
+    }
+  }
+  if (!options.pinned_public_key_sha256.empty()) {
+    EVP_PKEY* key = X509_get_pubkey(certificate);
+    if (key == nullptr) {
+      X509_free(certificate);
+      return Error(ErrorCode::kExternal,
+                   "TLS pin check failed: peer public key is unavailable");
+    }
+    unsigned char* der = nullptr;
+    const int size = i2d_PUBKEY(key, &der);
+    EVP_PKEY_free(key);
+    if (size <= 0 || der == nullptr) {
+      if (der != nullptr) OPENSSL_free(der);
+      X509_free(certificate);
+      return Error(ErrorCode::kExternal,
+                   "TLS pin check failed: public key encoding failed");
+    }
+    hex = foundation::sha256_hex(
+        std::string_view(reinterpret_cast<const char*>(der),
+                         static_cast<std::size_t>(size)));
+    OPENSSL_free(der);
+    if (!detail::pin_matches(hex, options.pinned_public_key_sha256)) {
+      X509_free(certificate);
+      return Error(ErrorCode::kExternal,
+                   "TLS pin check failed: public key mismatch");
+    }
+  }
+  X509_free(certificate);
+  return {};
+}
 
 bool load_certificate(SSL_CTX* context, const TlsOptions& options) {
   if (!options.cert_file.empty()) {
@@ -322,6 +471,7 @@ class TlsChannelImpl final : public TlsChannel {
 
   BioState& state() noexcept { return *state_; }
   ByteChannel* transport_raw() noexcept { return transport_.get(); }
+  TlsRevocationPolicy& revocation_policy() noexcept { return revocation_policy_; }
 
  private:
   bool retryable() const {
@@ -339,6 +489,7 @@ class TlsChannelImpl final : public TlsChannel {
   // Heap-owned because OpenSSL's BIO destroy callback frees it.
   BioState* state_ = new BioState;
   bool handshake_done_ = false;
+  TlsRevocationPolicy revocation_policy_ = TlsRevocationPolicy::kOff;
 };
 
 Result<std::unique_ptr<TlsChannel>> wrap_impl(
@@ -347,6 +498,22 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
   if (!transport) {
     return Error(ErrorCode::kInvalidArgument, "tls_wrap: no transport");
   }
+  if (!detail::valid_pins(options.pinned_certificate_sha256) ||
+      !detail::valid_pins(options.pinned_public_key_sha256)) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "tls_wrap: pin must be a 64-digit SHA-256 hex string");
+  }
+  const bool client = mode == TlsMode::kClient;
+  if (options.revocation_policy == TlsRevocationPolicy::kRequired &&
+      !options.verify_peer) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "tls_wrap: revocation checking requires verify_peer");
+  }
+  if (options.revocation_policy != TlsRevocationPolicy::kOff && !client &&
+      !options.request_client_cert) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "tls_wrap: server revocation policy requires mTLS");
+  }
   if (mode == TlsMode::kServer &&
       ((options.cert_file.empty() && options.certificate_pem.empty()) ||
        (options.key_file.empty() && options.private_key_pem.empty()))) {
@@ -354,7 +521,6 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
                  "tls_wrap: server mode needs cert_file and key_file");
   }
 
-  const bool client = mode == TlsMode::kClient;
   SSL_CTX* context = nullptr;
   bool owns_context = true;
   std::shared_ptr<void> keepalive;
@@ -470,6 +636,34 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
   BIO_set_init(bio, 1);
   SSL_set_bio(ssl, bio, bio);
 
+  channel->revocation_policy() = options.revocation_policy;
+  if (options.revocation_policy != TlsRevocationPolicy::kOff) {
+    SSL_set_ex_data(ssl, policy_ex_index(), &channel->revocation_policy());
+    const int flags =
+        options.revocation_policy == TlsRevocationPolicy::kRequired
+            ? X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL
+            : X509_V_FLAG_CRL_CHECK;
+    X509_VERIFY_PARAM_set_flags(SSL_get0_param(ssl), flags);
+    if (!options.crl_file.empty() &&
+        X509_STORE_load_locations(SSL_CTX_get_cert_store(context),
+                                  options.crl_file.c_str(), nullptr) != 1) {
+      return Error(ErrorCode::kInvalidArgument,
+                   "TLS CRL file failed: " + ssl_error_text());
+    }
+    if (options.verify_peer &&
+        (client || options.request_client_cert)) {
+      SSL_set_verify(
+          ssl,
+          client ? SSL_VERIFY_PEER
+                 : SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+          revocation_verify_callback);
+    }
+    if (client) {
+      SSL_set_tlsext_status_type(ssl, TLSEXT_STATUSTYPE_ocsp);
+      SSL_CTX_set_tlsext_status_cb(context, stapled_ocsp_callback);
+    }
+  }
+
   if (client && !options.resume_session.empty()) {
     const unsigned char* encoded = reinterpret_cast<const unsigned char*>(
         options.resume_session.data());
@@ -517,6 +711,8 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
     return Error(ErrorCode::kExternal,
                  "TLS handshake failed: " + ssl_error_text());
   }
+  auto pins = check_peer_pins(ssl, options);
+  if (!pins) return pins.error();
   channel->mark_handshake_done();
   return std::unique_ptr<TlsChannel>(std::move(channel));
 }

@@ -1091,11 +1091,25 @@ struct HttpSession::Impl {
     } else {
       identity = "file:" + request.tls_cert_file + ":" + request.tls_key_file;
     }
-    return std::string(tls ? "https:" : "http:") + endpoint.host + ":" +
-           std::to_string(endpoint.port) +
-           (request.tls_verify_peer ? ":v" : ":i") +
-           (request.tls_ca_file.empty() ? "" : ":" + request.tls_ca_file) +
-           (tls ? ":" + identity : "");
+    std::string key = std::string(tls ? "https:" : "http:") + endpoint.host +
+                      ":" + std::to_string(endpoint.port) +
+                      (request.tls_verify_peer ? ":v" : ":i") +
+                      (request.tls_ca_file.empty()
+                           ? ""
+                           : ":" + request.tls_ca_file) +
+                      (tls ? ":" + identity : "");
+    if (tls) {
+      for (const std::string& pin : request.tls_pinned_certificate_sha256) {
+        key += ":cert=" + pin;
+      }
+      for (const std::string& pin : request.tls_pinned_public_key_sha256) {
+        key += ":spki=" + pin;
+      }
+      key += ":crl=" + request.tls_crl_file;
+      key += ":rev=" + std::to_string(static_cast<int>(
+                           request.tls_revocation_policy));
+    }
+    return key;
   }
 
   Result<std::unique_ptr<ByteChannel>> acquire(
@@ -1126,6 +1140,11 @@ struct HttpSession::Impl {
     options.key_file = request.tls_key_file;
     options.certificate_pfx = request.tls_certificate_pfx;
     options.pfx_password = request.tls_pfx_password;
+    options.pinned_certificate_sha256 =
+        request.tls_pinned_certificate_sha256;
+    options.pinned_public_key_sha256 = request.tls_pinned_public_key_sha256;
+    options.crl_file = request.tls_crl_file;
+    options.revocation_policy = request.tls_revocation_policy;
     options.handshake_timeout_ms = timeout_ms;
     auto wrapped = tls_wrap_client(std::move(connected).take(), options);
     if (!wrapped) return wrapped.error();

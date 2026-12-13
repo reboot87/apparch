@@ -598,6 +598,91 @@ APPARCH_TEST_CASE("http proxy sends the request in absolute form") {
   proxy.stop();
 }
 
+namespace {
+
+TlsOptions tls_test_server_options() {
+  TlsOptions options;
+  if (std::string(tls_backend_name()) == "schannel") {
+    if (!foundation::base64_decode(kTlsTestPfxBase64,
+                                   options.certificate_pfx)) {
+      options.certificate_pfx.clear();
+    }
+  } else {
+    options.certificate_pem = kTlsTestCertificate;
+    options.private_key_pem = kTlsTestPrivateKey;
+  }
+  return options;
+}
+
+bool tls_handshake_roundtrip(const TlsOptions& client_options) {
+  if (!tls_available()) return true;
+  auto listener = TcpListener::bind({"127.0.0.1", 0});
+  if (!listener.ok()) return false;
+  const std::uint16_t port = listener.value()->port();
+  auto tcp_listener = std::move(listener).take();
+
+  std::promise<bool> server_done;
+  auto server_result = server_done.get_future();
+  std::thread server([tcp_listener = std::move(tcp_listener), &server_done]()
+                         mutable {
+                           auto accepted = tcp_listener->accept(5000);
+                           if (accepted.status != AcceptStatus::kAccepted ||
+                               !accepted.connection) {
+                             server_done.set_value(false);
+                             return;
+                           }
+                           auto tls = tls_wrap_server(
+                               std::move(accepted.connection),
+                               tls_test_server_options());
+                           if (!tls) {
+                             server_done.set_value(false);
+                             return;
+                           }
+                           char buffer[16] = {};
+                           const auto read = tls.value()->receive(
+                               buffer, sizeof(buffer), 1500);
+                           const bool okay =
+                               read.status == IoStatus::kOk &&
+                               std::string(buffer, read.bytes) == "ping" &&
+                               tls.value()->send("pong", 4).ok();
+                           server_done.set_value(okay);
+                         });
+
+  auto connection = tcp_connect({"127.0.0.1", port}, 5000);
+  bool client_ok = false;
+  if (connection.ok()) {
+    TlsOptions options = client_options;
+    if (options.server_name.empty()) options.server_name = "localhost";
+    auto tls = tls_wrap_client(std::move(connection).take(), options);
+    if (tls.ok()) {
+      client_ok = tls.value()->send("ping", 4).ok();
+      char buffer[16] = {};
+      const auto read = tls.value()->receive(buffer, sizeof(buffer), 1500);
+      client_ok = client_ok && read.status == IoStatus::kOk &&
+                  std::string(buffer, read.bytes) == "pong";
+      tls.value()->close();
+    }
+  }
+  const bool server_ok =
+      server_result.wait_for(std::chrono::seconds(8)) ==
+          std::future_status::ready &&
+      server_result.get();
+  server.join();
+  return client_ok && server_ok;
+}
+
+bool tls_client_config_rejected(const TlsOptions& client_options) {
+  auto listener = TcpListener::bind({"127.0.0.1", 0});
+  if (!listener.ok()) return false;
+  const std::uint16_t port = listener.value()->port();
+  auto connection = tcp_connect({"127.0.0.1", port}, 2000);
+  if (!connection.ok()) return false;
+  auto tls = tls_wrap_client(std::move(connection).take(), client_options);
+  return !tls.ok();
+}
+
+}  // namespace
+
 APPARCH_TEST_CASE("tls wraps a loopback tcp channel with a real handshake") {
   if (!platform::tls_available()) return;  // null backend builds stay offline
 
@@ -668,6 +753,46 @@ APPARCH_TEST_CASE("tls wraps a loopback tcp channel with a real handshake") {
   server.join();
   APPARCH_CHECK(client_ok);
   APPARCH_CHECK(server_ok);
+}
+
+APPARCH_TEST_CASE("tls pinning accepts matching leaf and public key digests") {
+  if (!tls_available()) return;
+  constexpr const char* kCertificatePin =
+      "930e16f005b2adf642e7366b565f6e1b3cd55ad30e4bed1b12eb898e2966407d";
+  constexpr const char* kPublicKeyPin =
+      "7b58bf1ad89b7a4ba55979b8728da074b210d4c1b826a777f6f4e35ada060350";
+
+  TlsOptions options;
+  options.verify_peer = false;  // pin itself authenticates the fixture
+  options.pinned_certificate_sha256 = {kCertificatePin};
+  options.pinned_public_key_sha256 = {kPublicKeyPin};
+  APPARCH_CHECK(tls_handshake_roundtrip(options));
+
+  options.pinned_certificate_sha256 = {
+      "0000000000000000000000000000000000000000000000000000000000000000"};
+  APPARCH_CHECK(!tls_handshake_roundtrip(options));
+}
+
+APPARCH_TEST_CASE("tls revocation policy distinguishes best effort from required") {
+  if (!tls_available()) return;
+
+  // The in-memory CA fixture is trusted by OpenSSL but SChannel expects a
+  // system root store. On SChannel, verify with pin/manual mode instead; the
+  // configuration-error check below still covers kRequired.
+  const bool schannel = std::string(tls_backend_name()) == "schannel";
+  TlsOptions options;
+  options.verify_peer = !schannel;
+  if (!schannel) options.ca_certificate_pem = kTlsTestCertificate;
+  options.revocation_policy = TlsRevocationPolicy::kBestEffort;
+  APPARCH_CHECK(tls_handshake_roundtrip(options));
+
+  if (!schannel) {
+    options.revocation_policy = TlsRevocationPolicy::kRequired;
+    APPARCH_CHECK(!tls_handshake_roundtrip(options));
+  }
+
+  options.verify_peer = false;
+  APPARCH_CHECK(tls_client_config_rejected(options));
 }
 
 APPARCH_TEST_CASE("tls session resumption exports and reuses a session") {

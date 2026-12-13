@@ -11,6 +11,7 @@
 #include "domain/net/protocol.hpp"
 #include "foundation/core/result.hpp"
 #include "foundation/diagnostics/log.hpp"
+#include "platform/tls.hpp"
 
 namespace apparch::application {
 
@@ -70,6 +71,13 @@ struct NetConsoleConfig {
   // These map to TlsOptions::certificate_pfx_file / pfx_password.
   std::string tls_pfx_file;
   std::string tls_pfx_password;
+  // Optional certificate identity pins and revocation policy for the peer. Empty pins
+  // disable pinning; kOff preserves the previous verification behaviour.
+  std::vector<std::string> tls_pinned_certificate_sha256;
+  std::vector<std::string> tls_pinned_public_key_sha256;
+  std::string tls_crl_file;
+  platform::TlsRevocationPolicy tls_revocation_policy =
+      platform::TlsRevocationPolicy::kOff;
   std::int64_t heartbeat_interval_ms = 1000;
   int heartbeat_missed_limit = 5;
   domain::BackoffPolicy backoff{};

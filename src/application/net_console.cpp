@@ -765,6 +765,11 @@ struct NetConsole::Impl {
       options.key_file = config.tls_key_file;
       options.certificate_pfx_file = config.tls_pfx_file;
       options.pfx_password = config.tls_pfx_password;
+      options.pinned_certificate_sha256 =
+          config.tls_pinned_certificate_sha256;
+      options.pinned_public_key_sha256 = config.tls_pinned_public_key_sha256;
+      options.crl_file = config.tls_crl_file;
+      options.revocation_policy = config.tls_revocation_policy;
       auto wrapped =
           (client_mode || pipe_client_mode)
               ? platform::tls_wrap_client(std::move(channel), options)
