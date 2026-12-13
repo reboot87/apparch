@@ -118,6 +118,39 @@ void set_non_blocking(SocketHandle handle) noexcept {
 #endif
 }
 
+// POSIX send() raises SIGPIPE when the peer has gone away, which kills the
+// whole process by default. A closed peer is a normal, reportable I/O error
+// here, so writes are made signal-safe. Linux/BSD accept MSG_NOSIGNAL per
+// call; Apple platforms lack it and need SO_NOSIGPIPE on the socket instead.
+#if !defined(_WIN32)
+constexpr int kSendFlags =
+#if defined(MSG_NOSIGNAL)
+    MSG_NOSIGNAL;
+#else
+    0;
+#endif
+#endif
+
+// Flags for one send()/sendto() call. Windows has no SIGPIPE at all.
+constexpr int send_flags() noexcept {
+#if defined(_WIN32)
+  return 0;
+#else
+  return kSendFlags;
+#endif
+}
+
+// Apple platforms reject MSG_NOSIGNAL, so they need the per-socket option.
+void set_no_sigpipe(SocketHandle handle) noexcept {
+#if !defined(_WIN32) && defined(SO_NOSIGPIPE)
+  int on = 1;
+  ::setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE,
+               reinterpret_cast<const char*>(&on), sizeof(on));
+#else
+  (void)handle;
+#endif
+}
+
 void set_no_delay(SocketHandle handle) noexcept {
   int on = 1;
   ::setsockopt(handle, IPPROTO_TCP, TCP_NODELAY,
@@ -248,6 +281,7 @@ class SocketStream {
  public:
   explicit SocketStream(SocketHandle handle) : handle_(handle) {
     set_non_blocking(handle_);
+    set_no_sigpipe(handle_);
   }
 
   ~SocketStream() { close(); }
@@ -264,8 +298,8 @@ class SocketStream {
     std::size_t sent = 0;
     while (sent < size) {
       const std::size_t chunk = std::min<std::size_t>(size - sent, 1U << 20U);
-      const int written =
-          ::send(handle_, bytes + sent, static_cast<int>(chunk), 0);
+      const int written = ::send(handle_, bytes + sent,
+                                 static_cast<int>(chunk), send_flags());
       if (written > 0) {
         sent += static_cast<std::size_t>(written);
         continue;
@@ -286,7 +320,7 @@ class SocketStream {
     const std::size_t bounded = std::min<std::size_t>(
         size, static_cast<std::size_t>(std::numeric_limits<int>::max()));
     const int written = ::send(handle_, static_cast<const char*>(data),
-                               static_cast<int>(bounded), 0);
+                               static_cast<int>(bounded), send_flags());
     if (written > 0) return {IoStatus::kOk, static_cast<std::size_t>(written)};
     const int code = socket_error();
     if (error_would_block(code) || error_interrupted(code)) {
@@ -358,6 +392,7 @@ class TcpConnectionImpl final : public TcpConnection {
       local_ = endpoint_of(storage, length);
     }
     set_no_delay(handle);
+    set_no_sigpipe(handle);
   }
 
   Result<std::size_t> send(const void* data, std::size_t size) override {
@@ -470,7 +505,7 @@ class UdpSocketImpl final : public UdpSocket {
     if (!address.ok()) return address.error();
     const int sent =
         ::sendto(handle_, static_cast<const char*>(data),
-                 static_cast<int>(size), 0,
+                 static_cast<int>(size), send_flags(),
                  reinterpret_cast<const sockaddr*>(&address.value()), length);
     if (sent < 0) {
       return Error(ErrorCode::kIo, std::string(__func__) + ": cannot send to " +
@@ -967,6 +1002,7 @@ Result<std::unique_ptr<ByteChannel>> connect_pipe(std::string_view name,
                  std::string(__func__) + ": cannot connect to " + path);
   }
   set_no_delay(handle);
+  set_no_sigpipe(handle);
   return std::unique_ptr<ByteChannel>(
       new PipeChannelImpl(handle, "pipe:" + std::string(name)));
 }
@@ -1138,6 +1174,7 @@ class AsyncTcpConnectImpl final : public AsyncTcpConnect {
       handle_ = ::socket(address.storage.ss_family, SOCK_STREAM, IPPROTO_TCP);
       if (handle_ == kInvalidSocket) continue;
       set_non_blocking(handle_);
+      set_no_sigpipe(handle_);
       const int rc = ::connect(
           handle_, reinterpret_cast<const sockaddr*>(&address.storage),
           address.length);
@@ -1468,6 +1505,7 @@ Result<std::unique_ptr<TcpListener>> TcpListener::bind(const Endpoint& endpoint,
                  std::string(__func__) + ": cannot read bound port");
   }
   set_non_blocking(handle);
+  set_no_sigpipe(handle);
   return std::unique_ptr<TcpListener>(
       new TcpListenerImpl(handle, port_of(bound)));
 }
@@ -1502,6 +1540,7 @@ Result<std::unique_ptr<UdpSocket>> UdpSocket::bind(const Endpoint& endpoint) {
                  std::string(__func__) + ": cannot read bound port");
   }
   set_non_blocking(handle);
+  set_no_sigpipe(handle);
   return std::unique_ptr<UdpSocket>(new UdpSocketImpl(handle, port_of(bound)));
 }
 
@@ -1532,6 +1571,7 @@ Result<std::unique_ptr<TcpConnection>> tcp_connect(const Endpoint& endpoint,
     // Non-blocking connect plus select, so a black-holed host fails inside the
     // caller's budget instead of hanging on the OS timeout.
     set_non_blocking(handle);
+    set_no_sigpipe(handle);
     const int rc =
         ::connect(handle,
                   reinterpret_cast<const sockaddr*>(&candidate.storage),
@@ -1606,6 +1646,7 @@ Result<std::unique_ptr<PipeServer>> PipeServer::listen(std::string_view name) {
   // local users cannot connect to a diagnostic console by default.
   ::chmod(path.c_str(), 0600);
   set_non_blocking(handle);
+  set_no_sigpipe(handle);
   return std::unique_ptr<PipeServer>(new PipeServerImpl(handle, path));
 #endif
 }

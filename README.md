@@ -100,6 +100,7 @@ ctest --test-dir <build-dir> --output-on-failure
 - 媒体解码/输出仅 Windows（Media Foundation + WASAPI），无字幕、无播放列表、无网络流；硬解仅 DXVA。
 - 文件监控在 macOS 上返回 `kUnsupported`。
 - Windows 使用原生 SChannel（PFX/PKCS#12 证书 + 密码，`ca_file` 由系统信任库代替；`ca_certificate_pem` 可作为进程内信任根）；非 Windows 使用 OpenSSL（PEM 或 PEM 内存块）。两种后端都支持服务端请求客户端证书的 mTLS；SChannel 客户端证书必须是 PKCS#12，OpenSSL 使用 PEM。`TlsOptions` 支持叶证书 DER SHA-256 pin 与 DER SubjectPublicKeyInfo SHA-256 pin（在 `verify_peer=false` 时仍生效）；吊销策略为 `kOff`/`kBestEffort`/`kRequired`：SChannel 使用系统 CRL/OCSP 并区分是否忽略“无吊销信息/离线”，OpenSSL 只检查通过 `crl_file` 载入的本地 CRL 和 OCSP staple，不主动访问 CDP/OCSP 响应服务器。仍不支持证书自动选择策略、TLS 重协商与 ALPN。会话恢复由 `tls_export_session` / `TlsOptions::resume_session` 驱动，OpenSSL 用共享上下文保存服务端 ticket key 并可在测试中断言复用；SChannel 的缓存由系统策略（如 `ServerCacheTime`）管理，`tls_session_resumed` 报告实际是否复用，短生命周期进程不保证命中。
+- 对端关闭后继续写入是正常的 I/O 错误，不会终止进程：POSIX 发送使用 `MSG_NOSIGNAL`，Apple 平台另设 `SO_NOSIGPIPE`；调用方按 `kIo`/`kClosed` 处理即可。
 - PFX 密码在 Windows 通过 DPAPI 加密后写入配置；没有系统密钥库的其他平台不持久化密码。旧配置中的明文密码会在下次保存时移除。
 - HTTP 客户端是 HTTP/1.1 会话模型，支持 `multipart/form-data`（文本字段 + 二进制文件，自动生成 Boundary，也提供独立的编解码 API）、`Range` 请求与 206 响应，以及通过 `HttpFormFile::path` 从磁盘流式上传文件；独立编码函数 `encode_multipart_form` 仍是全内存语义。不含 HTTP/2、SOCKS 代理或响应体流式读取。HTTP/2 暂不实现：当前 TLS 后端没有 ALPN，仓库和本地工具链也没有可用的 HPACK/HTTP2 依赖，HTTPS 场景无法协商 h2，明文 h2c 只能与自建端点互通，做半成品没有实际价值。
 - UDP 默认单报文上限 1200 字节，超长消息自动分片并按消息摘要重组（乱序、重复与畸形片段可安全处理）。应用消息默认启用 stop-and-wait ARQ：消息 id、接收端 ACK、超时重传和重复消息过滤；两端都支持 ARQ 才生效，旧端会忽略 `mid`/`udp_ack` 并可能重复收到重传。没有拥塞控制，超过最大重传次数后报错。可靠文件传输仍走 TCP 或命名管道，接收方可从已有 `.part` 前缀续传，最终仍以 SHA-256 校验。
