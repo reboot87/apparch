@@ -1,0 +1,101 @@
+#pragma once
+
+// Best-effort NAT traversal and LAN/UDP service discovery.
+//
+// STUN Binding discovery follows RFC 5389 for IPv4/IPv6 MAPPED-ADDRESS and
+// XOR-MAPPED-ADDRESS. UDP hole punching only sends keep-alives to a peer's
+// observed endpoint; it cannot defeat symmetric NAT and never relays traffic.
+// Service discovery is a small authenticated-by-network-scope UDP announcement
+// protocol: it has no encryption or signing, so callers must restrict it to a
+// trusted LAN/VPN or their own overlay.
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "foundation/core/result.hpp"
+#include "platform/socket.hpp"
+
+namespace apparch::platform {
+
+struct NatBinding {
+  // Local socket port used for the Binding request; host is the bind address.
+  Endpoint local;
+  // Public mapping reported by the STUN server.
+  Endpoint public_endpoint;
+};
+
+// Sends one STUN Binding request and returns the first mapped address. The
+// timeout bounds the whole exchange, including retransmission-free waiting.
+foundation::Result<NatBinding> discover_nat_binding(
+    const Endpoint& stun_server, int timeout_ms);
+
+// Sends small UDP keep-alives to `peer` for roughly `duration_ms`, receiving
+// and discarding anything that arrives so the local NAT mapping stays warm.
+// The caller must already know the peer's observed endpoint (for example from
+// service attributes populated by discover_nat_binding()).
+foundation::Result<void> punch_udp_endpoint(UdpSocket& socket,
+                                            const Endpoint& peer,
+                                            int duration_ms);
+
+struct ServiceAttribute {
+  std::string key;
+  std::string value;
+};
+
+struct ServiceInfo {
+  std::string service;   // e.g. "_apparch-net._udp"
+  std::string instance;  // stable id for one publisher
+  Endpoint endpoint;     // where peers should connect
+  std::vector<ServiceAttribute> attributes;
+  std::int64_t expires_at_ms = 0;  // steady-clock deadline, 0 = unknown
+};
+
+// Encodes/decodes one discovery datagram. Exposed for tests and for callers
+// that want to carry announcements over another transport.
+std::string encode_service_announcement(const ServiceInfo& info,
+                                        int ttl_seconds);
+foundation::Result<ServiceInfo> decode_service_announcement(
+    std::string_view datagram);
+
+class ServiceDiscovery final {
+ public:
+  ServiceDiscovery();
+  ~ServiceDiscovery();
+
+  ServiceDiscovery(const ServiceDiscovery&) = delete;
+  ServiceDiscovery& operator=(const ServiceDiscovery&) = delete;
+  ServiceDiscovery(ServiceDiscovery&&) noexcept;
+  ServiceDiscovery& operator=(ServiceDiscovery&&) noexcept;
+
+  // Binds one UDP socket for sending and receiving announcements. Targets can
+  // be unicast peers or the subnet broadcast address; the socket enables
+  // SO_BROADCAST so broadcast targets work on all supported platforms.
+  static foundation::Result<ServiceDiscovery> create(
+      const Endpoint& bind, std::vector<Endpoint> targets = {});
+
+  void set_targets(std::vector<Endpoint> targets);
+  const std::vector<Endpoint>& targets() const;
+  std::uint16_t port() const noexcept;
+
+  // Publishes one announcement to every target. `ttl_seconds` is carried in
+  // the datagram and used by receivers to expire stale entries.
+  foundation::Result<void> announce(const ServiceInfo& info, int ttl_seconds);
+
+  // Reads available datagrams until `timeout_ms` elapses. Malformed or
+  // already-expired datagrams are ignored rather than failing the poll.
+  foundation::Result<std::size_t> poll(int timeout_ms);
+
+  // Removes expired entries. A service filter of empty string returns all.
+  void expire();
+  std::vector<ServiceInfo> services(std::string_view service = {}) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace apparch::platform

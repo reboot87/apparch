@@ -44,6 +44,7 @@ endif()
 add_library(apparch_platform STATIC
   file_kv_store.cpp
   store_factory.cpp
+  discovery.cpp
   http.cpp
   proxy.cpp
   socket.cpp

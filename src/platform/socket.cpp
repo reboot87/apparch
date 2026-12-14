@@ -157,6 +157,12 @@ void set_no_delay(SocketHandle handle) noexcept {
                reinterpret_cast<const char*>(&on), sizeof(on));
 }
 
+void set_broadcast(SocketHandle handle) noexcept {
+  int on = 1;
+  ::setsockopt(handle, SOL_SOCKET, SO_BROADCAST,
+               reinterpret_cast<const char*>(&on), sizeof(on));
+}
+
 void set_dual_stack(SocketHandle handle, int family) noexcept {
   if (family != AF_INET6) return;
   int off = 0;
@@ -1523,6 +1529,7 @@ Result<std::unique_ptr<UdpSocket>> UdpSocket::bind(const Endpoint& endpoint) {
                  std::string(__func__) + ": cannot create socket");
   }
   set_bind_reuse(handle);
+  set_broadcast(handle);
   set_dual_stack(handle,
                  reinterpret_cast<const sockaddr*>(&address.value())->sa_family);
   if (::bind(handle, reinterpret_cast<const sockaddr*>(&address.value()),
