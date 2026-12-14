@@ -49,8 +49,11 @@ std::optional<int> parse_positive_int(std::string_view text) {
   for (const char ch : text) {
     if (ch < '0' || ch > '9') return std::nullopt;
   }
+  // Keep the buffer alive until `end` is inspected: a temporary std::string
+  // would be destroyed before `*end` is read (stack-use-after-scope).
+  const std::string buffer(text);
   char* end = nullptr;
-  const long value = std::strtol(std::string(text).c_str(), &end, 10);
+  const long value = std::strtol(buffer.c_str(), &end, 10);
   if (end == nullptr || *end != '\0' || value <= 0 ||
       value > kMaxPbkdf2Iterations) {
     return std::nullopt;
@@ -231,7 +234,8 @@ bool verify_password(std::string_view password, std::string_view encoded) {
   std::string presented_lower;
   presented_lower.reserve(digest_hex.size());
   for (const char ch : digest_hex) {
-    presented_lower.push_back(static_cast<char>(std::tolower(ch)));
+    presented_lower.push_back(static_cast<char>(
+        std::tolower(static_cast<unsigned char>(ch))));
   }
   return foundation::constant_time_equal(
       std::string_view(expected_hex, sizeof(expected_hex)), presented_lower);
