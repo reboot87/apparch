@@ -5,10 +5,13 @@
 //   apparch_web                     http://127.0.0.1:<free port>/
 //   apparch_web --port 9000         fixed port
 //   apparch_web --config file.ini   enable the /api/config persistence
+//   apparch_web --auth-users users.ini
+//                                   per-user login with roles and permissions
 //   apparch_web --host 0.0.0.0 --auth-token secret --tls-pfx cert.p12
-//                                   non-loopback bindings require a token and TLS
+//                                   non-loopback bindings require auth and TLS
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -24,9 +27,12 @@ int usage() {
   std::printf(
       "用法:\n"
       "  apparch_web [--port N] [--host 127.0.0.1] [--config file.ini]\n"
-      "              [--auth-token token] [--tls-cert cert.pem --tls-key key.pem]\n"
+      "              [--auth-token token] [--auth-users users.ini\n"
+      "               --session-hours N]\n"
+      "              [--tls-cert cert.pem --tls-key key.pem]\n"
       "              [--tls-pfx cert.p12 --tls-pfx-password pw]\n"
-      "非回环 --host 必须同时提供 --auth-token 和 TLS 证书。\n");
+      "非回环 --host 必须提供 --auth-token 或 --auth-users，以及 TLS 证书。\n"
+      "用户库只存 PBKDF2 摘要；初始管理员需先用配置工具或 ini 文件创建。\n");
   return 2;
 }
 
@@ -53,6 +59,17 @@ int main(int argc, char** argv) {
     }
     if (arg == "--auth-token" && index + 1U < args.size()) {
       options.auth_token = args.text[++index];
+      continue;
+    }
+    if (arg == "--auth-users" && index + 1U < args.size()) {
+      options.auth_users_path = args.text[++index];
+      continue;
+    }
+    if (arg == "--session-hours" && index + 1U < args.size()) {
+      options.session_ttl_seconds =
+          static_cast<std::int64_t>(std::strtoll(args.text[++index].c_str(),
+                                                 nullptr, 10)) *
+          60 * 60;
       continue;
     }
     if (arg == "--tls-cert" && index + 1U < args.size()) {

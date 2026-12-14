@@ -211,15 +211,22 @@ button{background:#2f6fed;color:#fff;border:0;padding:5px 12px;margin:2px;cursor
 table{border-collapse:collapse;width:100%} td,th{border-bottom:1px solid #2b3143;padding:3px 6px;text-align:left}
 #status{color:#8fd6a0} #log{height:220px;overflow:auto;font-family:monospace;font-size:12px}
 .error{color:#ff8b8b} .out{color:#8ecbff} .in{color:#a9e6a0}
+#account{float:right;font-size:13px;color:#b9c7e8}
 </style></head><body>
-<header>apparch 网络控制台 <span id="status"></span></header>
+<header>apparch 网络控制台 <span id="status"></span><span id="account"></span></header>
 <section>
+<fieldset><legend>账户</legend>
+<label>用户</label><input id="login_user"><label>密码</label><input id="login_pass" type="password">
+<button onclick="login()">登录</button><button onclick="logout()">注销</button>
+<label>访问令牌</label><input id="access_token" type="password" placeholder="共享令牌或会话令牌">
+<button onclick="setToken()">应用令牌</button><span id="identity"></span>
+</fieldset>
 <fieldset><legend>连接</legend>
 <label>传输</label><select id="transport"><option value="tcp-server">TCP 服务端</option>
 <option value="tcp-client">TCP 客户端</option><option value="udp">UDP</option>
 <option value="pipe-server">管道服务端</option><option value="pipe-client">管道客户端</option></select>
 <label>主机</label><input id="host" value="127.0.0.1"><label>端口</label><input id="port" value="9000">
-<label>名称</label><input id="name"><label>频道</label><input id="channel"><label>令牌</label><input id="token" type="password">
+<label>名称</label><input id="name"><label>频道</label><input id="channel"><label>对端令牌</label><input id="token" type="password">
 <button onclick="act('listen_tcp')">监听 TCP</button><button onclick="act('bind_udp')">绑定 UDP</button>
 <button onclick="act('connect_tcp')">连接 TCP</button><button onclick="act('stop')">停止</button>
 </fieldset>
@@ -232,18 +239,32 @@ table{border-collapse:collapse;width:100%} td,th{border-bottom:1px solid #2b3143
 <fieldset><legend>消息</legend><input id="message" size="60" onkeydown="if(event.key==='Enter')act('send_text')">
 <button onclick="act('send_text')">发送</button><input id="file" size="40" placeholder="文件路径"><button onclick="act('send_file')">发送文件</button>
 </fieldset>
+<fieldset><legend>管理</legend>
+<button onclick="loadUsers()">用户列表</button><button onclick="loadAudit()">审计日志</button>
+<label>新用户</label><input id="new_user"><label>角色</label><input id="new_role" value="viewer">
+<label>密码</label><input id="new_pass" type="password"><button onclick="addUser()">添加用户</button>
+<div id="users"></div><div id="audit"></div>
+</fieldset>
 </section>
 <section><div id="peers"></div><div id="transfers"></div><div id="log"></div></section>
 <script>
 const $=id=>document.getElementById(id);
 const AUTH_REQUIRED=__APPARCH_AUTH_REQUIRED__;
-let API_TOKEN='';
-if(AUTH_REQUIRED){API_TOKEN=sessionStorage.getItem('apparchToken')||'';
-if(!API_TOKEN){API_TOKEN=prompt('请输入网页控制台访问令牌')||'';if(API_TOKEN)sessionStorage.setItem('apparchToken',API_TOKEN)}}
+let API_TOKEN=sessionStorage.getItem('apparchToken')||'';
+if(AUTH_REQUIRED&&!API_TOKEN){API_TOKEN=prompt('请输入访问令牌（也可留空后用下方登录）')||'';
+if(API_TOKEN)sessionStorage.setItem('apparchToken',API_TOKEN)}
 let lastSeq=0;
-async function api(path,body){const headers={'X-AppArch-Token':API_TOKEN};
+async function api(path,body){const headers={};if(API_TOKEN)headers['X-AppArch-Token']=API_TOKEN;
 if(body)headers['Content-Type']='application/json';
 const r=await fetch(path,body?{method:'POST',headers,body:JSON.stringify(body)}:{headers});return r.json()}
+async function login(){const r=await api('/api/login',{user:$('login_user').value,password:$('login_pass').value});
+if(r.ok&&r.token){API_TOKEN=r.token;sessionStorage.setItem('apparchToken',r.token);$('login_pass').value='';await loadIdentity()}else alert(r.error||'登录失败')}
+async function logout(){await api('/api/logout',{});API_TOKEN='';sessionStorage.removeItem('apparchToken');await loadIdentity()}
+function setToken(){API_TOKEN=$('access_token').value;if(API_TOKEN)sessionStorage.setItem('apparchToken',API_TOKEN);else sessionStorage.removeItem('apparchToken');loadIdentity()}
+async function loadIdentity(){const r=await api('/api/identity');if(r.ok){$('identity').textContent=r.user+' / '+r.role+' ['+r.permissions+']';$('account').textContent=r.bearer?'共享令牌':(r.user||'未登录')}}
+async function loadUsers(){const r=await api('/api/users');if(r.ok)$('users').innerHTML=rows(r.users,['name','role','enabled','permissions']);else alert(r.error)}
+async function loadAudit(){const r=await api('/api/audit');if(r.ok){const es=r.entries.map(e=>({...e,time:new Date(e.time_ms).toLocaleString()}));$('audit').innerHTML=rows(es,['time','user','action','target','allowed','detail'])}else alert(r.error)}
+async function addUser(){const r=await api('/api/users',{action:'add',name:$('new_user').value,role:$('new_role').value,password:$('new_pass').value});if(r.ok){$('new_pass').value='';loadUsers()}else alert(r.error)}
 function fields(){return {transport:$('transport').value,host:$('host').value,port:$('port').value,name:$('name').value,
 channel:$('channel').value,token:$('token').value,tls_enable:$('tls_enable').checked,tls_verify:$('tls_verify').checked,
 tls_ca:$('tls_ca').value,tls_cert:$('tls_cert').value,tls_key:$('tls_key').value,tls_server:$('tls_server').value,tls_pfx_file:$('tls_pfx_file').value}}
@@ -261,7 +282,7 @@ $('transfers').innerHTML=rows(v.transfers,['name','size','done','state']);
 for(const line of v.log){if(line.seq<=lastSeq)continue;lastSeq=line.seq;const d=document.createElement('div');
 d.className=line.kind;d.textContent=line.time+' ['+line.kind+'] '+line.text;$('log').appendChild(d)}
 $('log').scrollTop=$('log').scrollHeight}
-async function refresh(){applyView(await api('/api/view'))}
+async function refresh(){const r=await api('/api/view');if(r.ok)applyView(r.view);else $('status').textContent=r.error}
 function startEvents(){if(!window.fetch||!window.TextDecoder)return false;
 async function run(){try{const r=await fetch('/api/events',{headers:{'X-AppArch-Token':API_TOKEN}});
 if(!r.ok||!r.body)throw new Error('sse');const reader=r.body.getReader();const decoder=new TextDecoder();let buffer='';
@@ -270,7 +291,7 @@ let cut;while((cut=buffer.indexOf('\n\n'))>=0){const block=buffer.slice(0,cut);b
 for(const line of block.split('\n'))if(line.startsWith('data: ')){try{applyView(JSON.parse(line.slice(6)))}catch(e){}}}}}
 catch(e){}setTimeout(run,1000)}
 run();return true}
-refresh().then(()=>{if(!startEvents())setInterval(refresh,1000)});
+loadIdentity();refresh().then(()=>{if(!startEvents())setInterval(refresh,1000)});
 </script></body></html>)HTML";
   const std::string placeholder = "__APPARCH_AUTH_REQUIRED__";
   const std::size_t at = page.find(placeholder);
@@ -307,6 +328,85 @@ JsonValue ok_json() {
   return root;
 }
 
+// Resolved caller for one request. An empty user means "not authenticated";
+// `bearer` marks the legacy shared token so the UI can show its origin.
+struct Identity {
+  std::string user;
+  std::string role;
+  application::PermissionFlags permissions;
+  bool bearer = false;
+
+  bool authenticated() const noexcept { return !user.empty(); }
+};
+
+application::Permission permission_for_action(std::string_view action) {
+  using application::Permission;
+  if (action == "listen_tcp" || action == "bind_udp" ||
+      action == "listen_pipe" || action == "connect_tcp" ||
+      action == "connect_pipe" || action == "stop") {
+    return Permission::kConnect;
+  }
+  if (action == "send_text" || action == "send_datagram") {
+    return Permission::kSend;
+  }
+  if (action == "send_file" || action == "cancel_file" ||
+      action == "set_download_directory") {
+    return Permission::kTransfer;
+  }
+  if (action == "drop_peer") return Permission::kPeer;
+  if (action == "request_http") return Permission::kHttp;
+  // Unknown actions are rejected by run_action; no extra permission needed.
+  return Permission::kNone;
+}
+
+JsonValue identity_json(const Identity& identity) {
+  JsonValue root = ok_json();
+  root.set("user", identity.user);
+  root.set("role", identity.role);
+  root.set("permissions",
+           application::permissions_to_string(identity.permissions));
+  root.set("bearer", identity.bearer);
+  root.set("authenticated", identity.authenticated());
+  return root;
+}
+
+JsonValue audit_entries_json(
+    const std::vector<application::AuditEntry>& entries) {
+  JsonValue array = JsonValue::array();
+  for (const application::AuditEntry& entry : entries) {
+    JsonValue item = JsonValue::object();
+    item.set("time_ms", entry.time_ms);
+    item.set("user", entry.user);
+    item.set("action", entry.action);
+    item.set("target", entry.target);
+    item.set("allowed", entry.allowed);
+    item.set("detail", entry.detail);
+    array.push_back(std::move(item));
+  }
+  return array;
+}
+
+JsonValue string_array_json(const std::vector<std::string>& values) {
+  JsonValue array = JsonValue::array();
+  for (const std::string& value : values) array.push_back(JsonValue(value));
+  return array;
+}
+
+JsonValue users_json(const std::vector<application::AuthUser>& users) {
+  JsonValue array = JsonValue::array();
+  for (const application::AuthUser& user : users) {
+    JsonValue item = JsonValue::object();
+    item.set("name", user.name);
+    item.set("role", user.role);
+    item.set("enabled", user.enabled);
+    // Never expose the password hash, even though it is only a PBKDF2 digest.
+    item.set("permissions", application::permissions_to_string(
+                                application::role_permissions(user.role)));
+    array.push_back(std::move(item));
+  }
+  return array;
+}
+
 }  // namespace
 
 struct WebConsoleServer::Impl {
@@ -320,6 +420,9 @@ struct WebConsoleServer::Impl {
   int receive_timeout_ms = 250;
   std::string config_path;
   std::string auth_token;
+  std::unique_ptr<application::AuthStore> auth_store;
+  std::unique_ptr<application::SessionManager> sessions;
+  std::unique_ptr<application::AuditLog> audit;
   bool tls_enabled = false;
   platform::TlsOptions tls_options;
 
@@ -331,18 +434,148 @@ struct WebConsoleServer::Impl {
   std::mutex sse_mutex;
   std::vector<std::unique_ptr<SseClient>> sse_clients;
 
+  bool auth_required() const noexcept {
+    return !auth_token.empty() || auth_store != nullptr;
+  }
+
+  // Resolve a presented token to a caller. The legacy bearer token maps to an
+  // admin identity; with no auth configured the loopback console is open.
+  Identity identify(std::string_view token) const {
+    Identity identity;
+    if (!auth_token.empty() && !token.empty() && token_equals(token, auth_token)) {
+      identity.user = "bearer";
+      identity.role = "admin";
+      identity.permissions = application::Permission::kAll;
+      identity.bearer = true;
+      return identity;
+    }
+    if (!auth_required()) {
+      identity.user = "local";
+      identity.role = "admin";
+      identity.permissions = application::Permission::kAll;
+      return identity;
+    }
+    if (token.empty() || !sessions) return identity;
+    const std::optional<std::string> user = sessions->authenticate(token);
+    if (!user) return identity;
+    identity.user = *user;
+    const auto stored = auth_store ? auth_store->find(*user) : std::nullopt;
+    identity.role = stored ? stored->role : std::string{};
+    identity.permissions =
+        auth_store ? auth_store->permissions(*user) : application::PermissionFlags{};
+    return identity;
+  }
+
+  void audit_access(const Identity& identity, std::string_view action,
+                    std::string_view target, bool allowed,
+                    std::string_view detail = {}) const {
+    if (!audit) return;
+    audit->record(identity.authenticated() ? identity.user : "<anonymous>",
+                  std::string(action), std::string(target), allowed,
+                  std::string(detail));
+  }
+
   JsonValue dispatch(std::string_view method, std::string_view target,
-                     const std::string& body) {
+                     const std::string& body, const Identity& identity,
+                     std::string_view token) {
     if (method == "GET" && (target == "/" || target == "/index.html")) {
       JsonValue root = JsonValue::object();
       root.set("ok", true);
-      root.set("html", html_page(!auth_token.empty()));
+      root.set("html", html_page(auth_required()));
       return root;
     }
     if (method == "GET" && target == "/api/view") {
       JsonValue root = ok_json();
       root.set("view", view_json(console.view()));
       return root;
+    }
+    // Public: exchanges user+password for an in-memory session token.
+    if (method == "POST" && target == "/api/login") {
+      auto parsed = JsonValue::parse(body);
+      if (!parsed) return error_json(parsed.error().message);
+      const std::string user = parsed.value()["user"].as_string();
+      const std::string password = parsed.value()["password"].as_string();
+      if (!auth_store || !auth_store->verify(user, password)) {
+        audit_access(Identity{}, "login", user, false, "用户名或密码错误");
+        return error_json("用户名或密码错误");
+      }
+      auto session = sessions->create(user);
+      if (!session) return error_json(session.error().message);
+      Identity logged_in;
+      logged_in.user = user;
+      const auto stored = auth_store->find(user);
+      logged_in.role = stored ? stored->role : std::string{};
+      logged_in.permissions = auth_store->permissions(user);
+      audit_access(logged_in, "login", user, true);
+      JsonValue root = ok_json();
+      root.set("token", std::move(session).take());
+      root.set("user", user);
+      root.set("role", logged_in.role);
+      root.set("permissions",
+               application::permissions_to_string(logged_in.permissions));
+      return root;
+    }
+    if (method == "POST" && target == "/api/logout") {
+      if (sessions) sessions->revoke(token);
+      audit_access(identity, "logout", identity.user, true);
+      return ok_json();
+    }
+    if (method == "GET" && target == "/api/identity") {
+      return identity_json(identity);
+    }
+    if (method == "GET" && target == "/api/audit") {
+      if (!audit) return error_json("审计未启用");
+      JsonValue root = ok_json();
+      root.set("entries", audit_entries_json(audit->entries()));
+      return root;
+    }
+    if (method == "GET" && target == "/api/users") {
+      if (!auth_store) return error_json("用户库未启用");
+      JsonValue root = ok_json();
+      root.set("users", users_json(auth_store->users()));
+      root.set("roles", string_array_json(application::builtin_roles()));
+      return root;
+    }
+    if (method == "POST" && target == "/api/users") {
+      if (!auth_store) return error_json("用户库未启用");
+      auto parsed = JsonValue::parse(body);
+      if (!parsed) return error_json(parsed.error().message);
+      const JsonValue& request = parsed.value();
+      const std::string op = request["action"].as_string();
+      const std::string name = request["name"].as_string();
+      auto apply = [&]() -> Result<void> {
+        if (op == "add") {
+          return auth_store->add_user(
+              name, request["password"].as_string(),
+              request["role"].as_string("viewer"));
+        }
+        if (op == "remove") return auth_store->remove_user(name);
+        if (op == "role") {
+          return auth_store->set_role(name, request["role"].as_string("viewer"));
+        }
+        if (op == "enable") {
+          return auth_store->set_enabled(name, request["enabled"].as_bool(true));
+        }
+        if (op == "password") {
+          return auth_store->set_password(name, request["password"].as_string());
+        }
+        return Result<void>(Error(ErrorCode::kInvalidArgument,
+                                  "dispatch: 未知用户操作 " + op));
+      };
+      Result<void> changed = apply();
+      if (!changed) {
+        audit_access(identity, "users." + op, name, false,
+                     changed.error().message);
+        return error_json(changed.error().message);
+      }
+      Result<void> saved = auth_store->save();
+      if (!saved) {
+        audit_access(identity, "users." + op, name, false,
+                     saved.error().message);
+        return error_json(saved.error().message);
+      }
+      audit_access(identity, "users." + op, name, true);
+      return ok_json();
     }
     if (method == "GET" && target == "/api/config") {
       if (config_path.empty()) {
@@ -360,16 +593,28 @@ struct WebConsoleServer::Impl {
       const application::NetConsoleSettings settings =
           settings_from_json(parsed.value());
       apply_settings(settings);
+      bool ok = true;
+      std::string error;
       if (!config_path.empty()) {
         auto saved = application::save_net_console_settings(config_path, settings);
-        if (!saved) return error_json(saved.error().message);
+        if (!saved) {
+          ok = false;
+          error = saved.error().message;
+        }
       }
+      audit_access(identity, "config", "save", ok, error);
+      if (!ok) return error_json(error);
       return ok_json();
     }
     if (method == "POST" && target == "/api/action") {
       auto parsed = JsonValue::parse(body);
       if (!parsed) return error_json(parsed.error().message);
-      return run_action(parsed.value());
+      const std::string action = parsed.value()["action"].as_string();
+      JsonValue result = run_action(parsed.value());
+      const bool ok = result["ok"].as_bool(false);
+      audit_access(identity, "action", action, ok,
+                   ok ? std::string{} : result["error"].as_string());
+      return result;
     }
     return error_json("unknown endpoint");
   }
@@ -576,13 +821,57 @@ struct WebConsoleServer::Impl {
     const std::size_t query = target.find('?');
     if (query != std::string::npos) target.erase(query);
 
-    if (target.rfind("/api/", 0U) == 0U && !auth_token.empty() &&
-        !token_equals(presented_token, auth_token)) {
+    auto reject = [&](int status, std::string_view message) {
       const std::string response = json_response(
-          401, error_json("unauthorized").dump(),
-          "application/json; charset=utf-8");
+          status, error_json(message).dump(), "application/json; charset=utf-8");
       channel.send(response.data(), response.size());
-      return;
+    };
+
+    const Identity identity = identify(presented_token);
+    const bool is_api = target.rfind("/api/", 0U) == 0U;
+    const bool is_login = is_api && target == "/api/login" && method == "POST";
+    if (is_api && !is_login) {
+      application::Permission needed = application::Permission::kNone;
+      std::string audit_action(target);
+      std::string audit_target;
+      if (target == "/api/view" || target == "/api/events") {
+        needed = application::Permission::kView;
+      } else if (target == "/api/config") {
+        needed = application::Permission::kConfigure;
+        audit_action = "config";
+        audit_target = method;
+      } else if (target == "/api/audit") {
+        needed = application::Permission::kAudit;
+      } else if (target == "/api/users") {
+        needed = application::Permission::kAdmin;
+        audit_action = "users";
+        audit_target = method;
+      } else if (target == "/api/identity" || target == "/api/logout") {
+        needed = application::Permission::kNone;
+      } else if (target == "/api/action") {
+        auto parsed = JsonValue::parse(body);
+        const std::string action =
+            parsed ? parsed.value()["action"].as_string() : std::string{};
+        needed = permission_for_action(action);
+        audit_action = "action";
+        audit_target = action;
+      } else {
+        // Unknown endpoints default to deny rather than silently passing.
+        needed = application::Permission::kAdmin;
+      }
+
+      if (!identity.authenticated()) {
+        audit_access(identity, audit_action, audit_target, false, "未认证");
+        reject(401, "unauthorized");
+        return;
+      }
+      if (!identity.permissions.contains(needed)) {
+        audit_access(identity, audit_action, audit_target, false,
+                     "缺少权限: " +
+                         application::permissions_to_string(needed));
+        reject(403, "forbidden");
+        return;
+      }
     }
 
     if (method == "GET" && target == "/api/events") {
@@ -590,7 +879,8 @@ struct WebConsoleServer::Impl {
       return;
     }
 
-    const JsonValue result = dispatch(method, target, body);
+    const JsonValue result =
+        dispatch(method, target, body, identity, presented_token);
     if (target == "/" || target == "/index.html") {
       const std::string html = result["html"].as_string();
       const std::string response =
@@ -639,9 +929,11 @@ Result<void> WebConsoleServer::start(const WebConsoleOptions& options) {
   if (impl_->running.load()) return {};
   const std::string host =
       options.host.empty() ? std::string("127.0.0.1") : options.host;
-  if (!is_loopback_host(host) && options.auth_token.empty()) {
+  if (!is_loopback_host(host) && options.auth_token.empty() &&
+      options.auth_users_path.empty()) {
     return Error(ErrorCode::kInvalidArgument,
-                 "start: non-loopback web console requires an auth token");
+                 "start: non-loopback web console requires an auth token "
+                 "or a user database");
   }
   if (!is_loopback_host(host) && !options.tls_enabled) {
     return Error(ErrorCode::kInvalidArgument,
@@ -672,6 +964,25 @@ Result<void> WebConsoleServer::start(const WebConsoleOptions& options) {
       }
     }
   }
+  // Initialise security before binding, so a bad user file fails fast.
+  if (!options.auth_users_path.empty()) {
+    application::AuthStoreConfig auth_config;
+    auth_config.users_path = options.auth_users_path;
+    auth_config.logger = options.auth_logger;
+    auto store = std::make_unique<application::AuthStore>(std::move(auth_config));
+    auto loaded = store->load();
+    if (!loaded) {
+      Error error = loaded.error();
+      error.message = "start: load auth users failed: " + error.message;
+      return error;
+    }
+    impl_->auth_store = std::move(store);
+  }
+  impl_->sessions =
+      std::make_unique<application::SessionManager>(options.session_ttl_seconds);
+  impl_->audit = std::make_unique<application::AuditLog>(
+      200U, options.auth_logger);
+
   auto listener = platform::TcpListener::bind({host, options.port});
   if (!listener) return listener.error();
   impl_->listener = std::move(listener).take();

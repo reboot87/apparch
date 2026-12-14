@@ -5,6 +5,7 @@ add_library(apparch_application STATIC
   media_player.cpp
   net_console.cpp
   net_console_config.cpp
+  auth.cpp
 )
 
 target_include_directories(apparch_application PUBLIC "${CMAKE_SOURCE_DIR}/src")

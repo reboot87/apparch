@@ -39,7 +39,7 @@ ctest --preset linux-x64
 | `apparch_files` | `apparch_files [目录]`；`apparch_files --list [目录]` | 文件管理器；Windows 开 GUI，其他平台用 `--list` 输出目录。 |
 | `apparch_net` | `apparch_net`；`--selftest`；`--http URL`；`--protocol` | 网络控制台；GUI 在 Windows，自检与协议说明跨平台。 |
 | `apparch_player` | `apparch_player [文件]`；`--info 文件` | 媒体播放器；Windows 开 GUI，`--info` 无界面打印媒体信息。 |
-| `apparch_web` | `apparch_web [--port N] [--host 127.0.0.1] [--config file.ini] [--auth-token token] [--tls-cert cert.pem --tls-key key.pem \| --tls-pfx cert.p12]` | 浏览器版网络控制台；启动本地 HTTP/HTTPS 服务并打印 URL，页面通过 SSE `/api/events` 接收视图，并通过 `/api/action` 转发命令。非回环监听必须同时提供 `--auth-token` 和 TLS 证书。 |
+| `apparch_web` | `apparch_web [--port N] [--host 127.0.0.1] [--config file.ini] [--auth-token token \| --auth-users users.ini --session-hours N] [--tls-cert cert.pem --tls-key key.pem \| --tls-pfx cert.p12]` | 浏览器版网络控制台；启动本地 HTTP/HTTPS 服务并打印 URL，页面通过 SSE `/api/events` 接收视图，并通过 `/api/action` 转发命令。非回环监听必须提供身份来源（`--auth-token` 或 `--auth-users`）和 TLS 证书。 |
 | `apparch_plugin_info` | `apparch_plugin_info [目录]` | 列出插件元数据与拒绝加载的原因；默认扫描可执行文件目录。 |
 | `apparch_crash_report` | `apparch_crash_report <dump.dmp> [--html 路径] [--no-html] [--json 路径] [--quiet]`；`--latest [目录]` | 把 minidump 转成文本/HTML/JSON 报告。 |
 
@@ -96,7 +96,7 @@ ctest --test-dir <build-dir> --output-on-failure
 
 ## 已知边界
 
-- 原生 GUI 视图目前只有 Win32；跨平台的网页 UI 先覆盖网络控制台（`apparch_web`），文件管理和播放器仍用 CLI/headless 验证。网页服务默认只绑定 `127.0.0.1`，前端不持有业务判断；TLS 密码不通过 `/api/config` 回显。非回环监听必须同时提供 `--auth-token` 和 TLS 证书（OpenSSL 用 `--tls-cert/--tls-key`，SChannel 用 `--tls-pfx`），否则拒绝启动；回环监听可启用 TLS，也可保持明文并由反代/SSH 隧道终止 TLS。`/api/*` 请求需带 `X-AppArch-Token` header；页面只注入“是否需要鉴权”，token 由浏览器提示输入并保存在 `sessionStorage`，服务端不回显。页面通过 `GET /api/events` 的 SSE 流接收视图更新，流不可用时回退到轮询。
+- 原生 GUI 视图目前只有 Win32；跨平台的网页 UI 先覆盖网络控制台（`apparch_web`），文件管理和播放器仍用 CLI/headless 验证。网页服务默认只绑定 `127.0.0.1`，前端不持有业务判断；TLS 密码不通过 `/api/config` 回显。非回环监听必须提供 `--auth-token` 或 `--auth-users` 之一，以及 TLS 证书（OpenSSL 用 `--tls-cert/--tls-key`，SChannel 用 `--tls-pfx`），否则拒绝启动；回环监听可启用 TLS，也可保持明文并由反代/SSH 隧道终止 TLS。`/api/*` 请求需带 `X-AppArch-Token` header（共享令牌或登录得到的会话令牌）；页面只注入“是否需要鉴权”，token 由浏览器提示输入并保存在 `sessionStorage`，服务端不回显。页面通过 `GET /api/events` 的 SSE 流接收视图更新，流不可用时回退到轮询。
 - 媒体解码/输出仅 Windows（Media Foundation + WASAPI），无字幕、无播放列表、无网络流；硬解仅 DXVA。
 - 文件监控在 macOS 上返回 `kUnsupported`。
 - Windows 使用原生 SChannel（PFX/PKCS#12 证书 + 密码，`ca_file` 由系统信任库代替；`ca_certificate_pem` 可作为进程内信任根）；非 Windows 使用 OpenSSL（PEM 或 PEM 内存块）。两种后端都支持服务端请求客户端证书的 mTLS；SChannel 客户端证书必须是 PKCS#12，OpenSSL 使用 PEM。`TlsOptions` 支持叶证书 DER SHA-256 pin 与 DER SubjectPublicKeyInfo SHA-256 pin（在 `verify_peer=false` 时仍生效）；吊销策略为 `kOff`/`kBestEffort`/`kRequired`：SChannel 使用系统 CRL/OCSP 并区分是否忽略“无吊销信息/离线”，OpenSSL 只检查通过 `crl_file` 载入的本地 CRL 和 OCSP staple，不主动访问 CDP/OCSP 响应服务器。仍不支持证书自动选择策略、TLS 重协商与 ALPN。会话恢复由 `tls_export_session` / `TlsOptions::resume_session` 驱动，OpenSSL 用共享上下文保存服务端 ticket key 并可在测试中断言复用；SChannel 的缓存由系统策略（如 `ServerCacheTime`）管理，`tls_session_resumed` 报告实际是否复用，短生命周期进程不保证命中。
@@ -104,4 +104,5 @@ ctest --test-dir <build-dir> --output-on-failure
 - PFX 密码在 Windows 通过 DPAPI 加密后写入配置；没有系统密钥库的其他平台不持久化密码。旧配置中的明文密码会在下次保存时移除。
 - HTTP 客户端是 HTTP/1.1 会话模型，支持 `multipart/form-data`（文本字段 + 二进制文件，自动生成 Boundary，也提供独立的编解码 API）、`Range` 请求与 206 响应，以及通过 `HttpFormFile::path` 从磁盘流式上传文件；独立编码函数 `encode_multipart_form` 仍是全内存语义。不含 HTTP/2、SOCKS 代理或响应体流式读取。HTTP/2 暂不实现：当前 TLS 后端没有 ALPN，仓库和本地工具链也没有可用的 HPACK/HTTP2 依赖，HTTPS 场景无法协商 h2，明文 h2c 只能与自建端点互通，做半成品没有实际价值。
 - 网络控制台的服务端传输可以并存：`listen_tcp()`、`listen_pipe()`、`bind_udp()` 各自保留监听器，`NetView::status_text` 会逐项列出仍在运行的监听；`stop_transport(kind)` 只停其中一个，停掉最后一个才回到 `kNone`。客户端传输（`connect_tcp()`/`connect_pipe()`）互斥，连接时会关闭全部监听器与既有对端。`NetView::transport` 只报告主传输（TCP 优先，其次管道、UDP），单一传输的用法保持不变。频道是一个去重列表：`set_channels()` 用逗号分隔的字符串填充（`set_channel()` 等价于单元素列表），发出的消息携带第一个频道，对端房间匹配任一频道即视为本频道成员；空列表回退到 `lobby`。协议本身每帧只带一个频道，所以多频道是本地视图的选择器，不是服务端的硬过滤。
+- 网页控制台支持按用户授权：`--auth-users users.ini` 启用用户库，`POST /api/login` 用用户名密码换取内存会话令牌（默认 8 小时，`--session-hours` 可调，进程重启即失效）。用户库只存 `pbkdf2-sha256$迭代次数$盐$摘要`，每次加盐、不落明文；内置角色 `viewer`（只读）、`operator`（连接/收发/文件/HTTP/断开对端）、`admin`（全部），角色字段也可直接写逗号分隔的权限名。每个端点按权限检查：未认证 401、认证但权限不足 403，两种拒绝都记入审计。审计通过 `GET /api/audit` 查询（需 `kAudit`），`GET /api/users` 管理用户（需 `kAdmin`，不回显 hash），页面提供登录/注销与用户管理入口。旧的 `--auth-token` 仍然可用，视为 admin bearer；两者都没配置时回环控制台保持零配置的本地 admin。非回环绑定现在接受 `--auth-token` 或 `--auth-users` 任一身份来源，但 TLS 仍必需。会话与审计只在内存中，不做跨进程共享或持久化；没有内置的初始管理员创建命令，首个 admin 需通过用户库文件或 `AuthStore::add_user()` 建立。
 - UDP 默认单报文上限 1200 字节，超长消息自动分片并按消息摘要重组（乱序、重复与畸形片段可安全处理）。应用消息默认启用 stop-and-wait ARQ：消息 id、接收端 ACK、超时重传和重复消息过滤；两端都支持 ARQ 才生效，旧端会忽略 `mid`/`udp_ack` 并可能重复收到重传。没有拥塞控制，超过最大重传次数后报错。可靠文件传输仍走 TCP 或命名管道，接收方可从已有 `.part` 前缀续传，最终仍以 SHA-256 校验。
