@@ -114,6 +114,43 @@ struct HttpUrl {
   std::string target;  // path plus query, always starts with '/'
 };
 
+// Incremental reader for an HTTP response body. Unlike HttpResponse::request,
+// which buffers the whole body (capped by max_body_bytes), a stream lets the
+// caller consume arbitrarily large responses chunk by chunk with bounded
+// memory. Produced by HttpSession::open_stream().
+//
+// The stream owns its connection: it is closed on destruction and is never
+// returned to the session's keep-alive pool, so a session stays usable for
+// other requests while a stream is alive. `read()` returns the number of bytes
+// written to `dst`; 0 means the body is complete. Errors are returned as a
+// Result. Content-Length, chunked and close-delimited bodies are supported.
+// Compressed bodies (Content-Encoding gzip/deflate) are rejected at open time:
+// incremental decompression would need a full decompressor stream, which the
+// buffering API already owns.
+class HttpResponseStream final {
+ public:
+  HttpResponseStream();
+  ~HttpResponseStream();
+
+  HttpResponseStream(const HttpResponseStream&) = delete;
+  HttpResponseStream& operator=(const HttpResponseStream&) = delete;
+  HttpResponseStream(HttpResponseStream&&) noexcept;
+  HttpResponseStream& operator=(HttpResponseStream&&) noexcept;
+
+  // Response head (status, headers, final_url); body is always empty.
+  const HttpResponse& response() const;
+
+  // Reads up to `max` bytes into `dst`. Returns 0 at end of body.
+  foundation::Result<std::size_t> read(char* dst, std::size_t max);
+
+  bool open() const noexcept;
+
+ private:
+  friend class HttpSession;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // A session cookie parsed from Set-Cookie. Max-Age is kept as a monotonic
 // deadline in milliseconds; 0 means a session cookie.
 struct HttpCookie {
@@ -140,6 +177,13 @@ class HttpSession final {
   HttpSession& operator=(const HttpSession&) = delete;
 
   foundation::Result<HttpResponse> request(HttpRequest request);
+
+  // Opens an incremental response stream. Unlike request(), this performs a
+  // single hop (a 3xx is returned to the caller, never followed), never
+  // decompresses, and takes the connection out of the pool until the stream is
+  // destroyed. Useful for large downloads where buffering the whole body would
+  // exceed max_body_bytes.
+  foundation::Result<HttpResponseStream> open_stream(HttpRequest request);
 
   // Preloads a cookie (useful when the caller already has one from a config).
   void set_cookie(HttpCookie cookie);

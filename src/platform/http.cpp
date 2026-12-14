@@ -1444,4 +1444,366 @@ Result<HttpResponse> http_request(const HttpRequest& request) {
   return session.request(request);
 }
 
+// ---- Incremental response streaming ---------------------------------------
+
+struct HttpResponseStream::Impl {
+  std::unique_ptr<ByteChannel> channel;
+  HttpResponse response;
+  BodyPlan plan;
+  std::string pending;  // raw bytes not yet decoded/consumed
+  std::string ready;    // decoded bytes waiting for the caller
+  std::size_t delivered = 0;   // decoded bytes handed to the caller
+  std::size_t consumed = 0;    // decoded bytes taken out of pending
+  std::int64_t deadline_ms = 0;
+  std::size_t max_body_bytes = 0;
+  bool complete = false;
+  bool failed = false;
+
+  // Chunked decoder state. `decode_chunked` is fine for whole bodies but
+  // cannot report a consumed prefix on a partial chunk, so streaming needs an
+  // incremental state machine.
+  enum class ChunkState { kSize, kData, kDataEnd, kTrailer, kDone };
+  ChunkState chunk_state = ChunkState::kSize;
+  std::size_t chunk_remaining = 0;
+
+  // Consumes whole chunks from `pending` into `ready`. Sets `terminal` when the
+  // zero-size terminator has been fully consumed. A partial chunk is left in
+  // `pending` untouched so the next receive can continue decoding it.
+  Result<void> pump_chunked(bool& terminal) {
+    terminal = false;
+    while (!pending.empty()) {
+      if (chunk_state == ChunkState::kDone) {
+        terminal = true;
+        return {};
+      }
+      if (chunk_state == ChunkState::kSize) {
+        const std::size_t eol = pending.find("\r\n");
+        if (eol == std::string::npos) return {};  // need more bytes
+        std::string_view size_text(pending.data(), eol);
+        const std::size_t semicolon = size_text.find(';');
+        if (semicolon != std::string_view::npos) {
+          size_text = size_text.substr(0U, semicolon);
+        }
+        size_text = trim_view(size_text);
+        if (size_text.empty()) {
+          return format_error(__func__, "empty chunk size");
+        }
+        const std::string digits(size_text);
+        char* end = nullptr;
+        const unsigned long long size = std::strtoull(digits.c_str(), &end, 16);
+        if (end == digits.c_str() || *end != '\0') {
+          return format_error(__func__, "bad chunk size '" + digits + "'");
+        }
+        pending.erase(0U, eol + 2U);
+        if (size == 0ULL) {
+          chunk_state = ChunkState::kTrailer;
+        } else {
+          chunk_remaining = static_cast<std::size_t>(size);
+          chunk_state = ChunkState::kData;
+        }
+        continue;
+      }
+      if (chunk_state == ChunkState::kData) {
+        const std::size_t take = std::min(chunk_remaining, pending.size());
+        ready.append(pending, 0U, take);
+        pending.erase(0U, take);
+        chunk_remaining -= take;
+        if (chunk_remaining == 0U) chunk_state = ChunkState::kDataEnd;
+        if (take == 0U) return {};
+        continue;
+      }
+      if (chunk_state == ChunkState::kDataEnd) {
+        if (pending.size() < 2U) return {};
+        if (pending.compare(0U, 2U, "\r\n") != 0) {
+          return format_error(__func__, "chunk is not followed by CRLF");
+        }
+        pending.erase(0U, 2U);
+        chunk_state = ChunkState::kSize;
+        continue;
+      }
+      // kTrailer: consume optional trailer headers through the blank line.
+      if (pending.size() >= 2U && pending.compare(0U, 2U, "\r\n") == 0) {
+        pending.erase(0U, 2U);
+      } else {
+        const std::size_t eol = pending.find("\r\n\r\n");
+        if (eol == std::string::npos) return {};
+        pending.erase(0U, eol + 4U);
+      }
+      chunk_state = ChunkState::kDone;
+      terminal = true;
+      return {};
+    }
+    return {};
+  }
+
+  bool finished() const noexcept {
+    if (plan.kind == BodyKind::kNone) return true;
+    if (plan.kind == BodyKind::kLength) return consumed >= plan.length;
+    // Chunked and until-close are only known to end at the terminator/close.
+    return complete;
+  }
+
+  // Fills `ready` with more decoded body bytes. Returns 0 bytes via an empty
+  // `ready` when the body is complete; errors are returned explicitly.
+  Result<void> fill() {
+    if (failed) {
+      return format_error(__func__, "stream is in a failed state");
+    }
+    while (ready.empty() && !complete) {
+      if (plan.kind == BodyKind::kNone) {
+        complete = true;
+        break;
+      }
+      if (plan.kind == BodyKind::kLength) {
+        const std::size_t need = plan.length - consumed;
+        const std::size_t take = std::min(need, pending.size());
+        if (take > 0U) {
+          ready.append(pending, 0U, take);
+          pending.erase(0U, take);
+          consumed += take;
+          continue;
+        }
+        if (consumed >= plan.length) {
+          complete = true;
+          break;
+        }
+      } else if (plan.kind == BodyKind::kChunked) {
+        if (!pending.empty()) {
+          bool terminal = false;
+          auto pumped = pump_chunked(terminal);
+          if (!pumped) {
+            failed = true;
+            return pumped.error();
+          }
+          if (terminal) {
+            complete = true;
+            break;
+          }
+          if (!ready.empty()) continue;
+        }
+      } else {  // kUntilClose
+        if (!pending.empty()) {
+          ready.swap(pending);
+          pending.clear();
+          continue;
+        }
+      }
+
+      const std::int64_t remaining = deadline_ms - now_ms();
+      if (remaining <= 0) {
+        failed = true;
+        return io_error(__func__, "stream receive timed out");
+      }
+      std::array<char, kChunkRead> buffer{};
+      const IoResult result = channel->receive(
+          buffer.data(), buffer.size(),
+          static_cast<int>(std::min<std::int64_t>(remaining, 60000)));
+      if (result.status == IoStatus::kTimeout) {
+        failed = true;
+        return io_error(__func__, "stream receive timed out");
+      }
+      if (result.status == IoStatus::kClosed || result.bytes == 0) {
+        if (plan.kind == BodyKind::kUntilClose) {
+          complete = true;
+          break;
+        }
+        failed = true;
+        return format_error(__func__, "connection closed before body completed");
+      }
+      pending.append(buffer.data(), result.bytes);
+      // Bound total decoded + buffered bytes by the caller's cap. Chunked
+      // framing adds a little overhead, hence a small slack on top of the cap.
+      if (delivered + ready.size() + pending.size() >
+          max_body_bytes + kHeadSlack) {
+        failed = true;
+        return format_error(__func__, "stream response exceeds " +
+                                         std::to_string(max_body_bytes) +
+                                         " bytes");
+      }
+    }
+    return {};
+  }
+};
+
+HttpResponseStream::HttpResponseStream() = default;
+HttpResponseStream::~HttpResponseStream() = default;
+HttpResponseStream::HttpResponseStream(HttpResponseStream&&) noexcept = default;
+HttpResponseStream& HttpResponseStream::operator=(HttpResponseStream&&) noexcept = default;
+
+const HttpResponse& HttpResponseStream::response() const {
+  return impl_->response;
+}
+
+bool HttpResponseStream::open() const noexcept { return impl_ != nullptr; }
+
+Result<std::size_t> HttpResponseStream::read(char* dst, std::size_t max) {
+  if (!impl_) return invalid_error(__func__, "stream is not open");
+  if (max == 0U) return std::size_t{0};
+  if (impl_->ready.empty()) {
+    auto filled = impl_->fill();
+    if (!filled) return filled.error();
+  }
+  const std::size_t take = std::min(max, impl_->ready.size());
+  if (take > 0U) {
+    std::memcpy(dst, impl_->ready.data(), take);
+    impl_->ready.erase(0U, take);
+    impl_->delivered += take;
+  }
+  return take;
+}
+
+Result<HttpResponseStream> HttpSession::open_stream(HttpRequest request) {
+  const std::string method =
+      request.method.empty() ? std::string("GET") : request.method;
+  const std::string url = request.url;
+
+  // Redirects would require replaying the request on a new channel, which
+  // conflicts with handing out a live stream. Return the 3xx response head to
+  // the caller instead of following it (a single hop, by design).
+  request.follow_redirects = false;
+  // Incremental decompression is not supported; make the no-compression
+  // contract explicit so a caller cannot get mangled bytes.
+  for (const HttpHeader& header : request.headers) {
+    if (!iequals(header.name, "Accept-Encoding")) continue;
+    const std::string value = lower(header.value);
+    if (value.find("gzip") != std::string::npos ||
+        value.find("deflate") != std::string::npos ||
+        value.find("br") != std::string::npos) {
+      return invalid_error(__func__,
+                           "open_stream does not support compressed bodies");
+    }
+  }
+  if (!request.form_fields.empty() || !request.form_files.empty()) {
+    return invalid_error(__func__, "open_stream cannot send form parts");
+  }
+
+  auto parsed = parse_http_url(url);
+  if (!parsed) return parsed.error();
+  const HttpUrl& target = parsed.value();
+  const bool use_tls = target.scheme == "https";
+  Endpoint endpoint;
+  endpoint.host = target.host;
+  if (!parse_port_text(target.port, &endpoint.port)) {
+    return invalid_error(__func__, "invalid port '" + target.port + "'");
+  }
+  std::string request_target = target.target;
+  if (!request.proxy_url.empty()) {
+    return invalid_error(__func__, "open_stream does not support a proxy");
+  }
+
+  const int timeout = static_cast<int>(std::min<std::size_t>(
+      request.timeout_millis, 60000U));
+  std::string prefix;
+  const std::string key =
+      HttpSession::Impl::pool_key(endpoint, use_tls, request);
+  auto acquired = impl_->acquire(endpoint, &prefix, timeout, use_tls, request,
+                                 target.host);
+  if (!acquired) {
+    return Error(ErrorCode::kIo, __func__ + std::string(": connect to ") +
+                                     endpoint.host + ":" +
+                                     std::to_string(endpoint.port) +
+                                     " failed: " + acquired.error().message);
+  }
+  auto channel = std::move(acquired).take();
+
+  std::string head;
+  head += method;
+  head += ' ';
+  head += request_target;
+  head += " HTTP/1.1\r\nHost: ";
+  head += authority_text(target);
+  head += "\r\nConnection: close\r\n";  // stream owns the connection
+  bool has_accept_encoding = false;
+  for (const HttpHeader& header : request.headers) {
+    const std::string name = lower(header.name);
+    if (name == "host" || name == "connection" || name == "cookie" ||
+        name == "accept-encoding" || name == "content-length" ||
+        name == "transfer-encoding" || name == "proxy-connection") {
+      if (name == "accept-encoding") has_accept_encoding = true;
+      continue;
+    }
+    head += header.name;
+    head += ": ";
+    head += header.value;
+    head += "\r\n";
+  }
+  if (!has_accept_encoding) head += "Accept-Encoding: identity\r\n";
+  const std::string cookies = impl_->cookie_header(target);
+  if (!cookies.empty()) {
+    head += "Cookie: ";
+    head += cookies;
+    head += "\r\n";
+  }
+  if (request.range_enabled) {
+    head += "Range: bytes=";
+    head += std::to_string(request.range_first);
+    head += '-';
+    if (request.range_has_last) head += std::to_string(request.range_last);
+    head += "\r\n";
+  }
+  head += "Content-Length: ";
+  head += std::to_string(request.body.size());
+  head += "\r\n\r\n";
+  head += request.body;
+
+  auto written = channel->send(head.data(), head.size());
+  if (!written) {
+    return io_error(__func__, "send failed: " + written.error().message);
+  }
+
+  const std::int64_t deadline = now_ms() + timeout;
+  std::string raw = std::move(prefix);
+  ParsedHead parsed_head;
+  for (;;) {
+    auto parsed_result = parse_head(raw);
+    if (parsed_result) {
+      parsed_head = parsed_result.value();
+      break;
+    }
+    if (!parsed_result.error().is(ErrorCode::kFormat)) {
+      return parsed_result.error();
+    }
+    const std::int64_t remaining = deadline - now_ms();
+    if (remaining <= 0) return io_error(__func__, "receive head timed out");
+    std::array<char, kChunkRead> buffer{};
+    const IoResult result = channel->receive(
+        buffer.data(), buffer.size(),
+        static_cast<int>(std::min<std::int64_t>(remaining, 60000)));
+    if (result.status == IoStatus::kTimeout || result.bytes == 0) {
+      return io_error(__func__, "receive head timed out or closed");
+    }
+    raw.append(buffer.data(), result.bytes);
+    if (raw.size() > kHeadSlack) {
+      return format_error(__func__, "response head is too large");
+    }
+  }
+
+  const HttpHeader* encoding = find_header(parsed_head.headers, "Content-Encoding");
+  if (encoding != nullptr && !lower(encoding->value).empty() &&
+      lower(encoding->value) != "identity") {
+    return invalid_error(__func__,
+                         "open_stream does not support compressed bodies");
+  }
+  for (const HttpHeader& header : parsed_head.headers) {
+    if (!iequals(header.name, "Set-Cookie")) continue;
+    auto cookie = parse_http_cookie(header.value, target.host);
+    if (cookie) impl_->store_cookie(std::move(cookie).take());
+  }
+
+  auto stream = std::make_unique<HttpResponseStream::Impl>();
+  stream->channel = std::move(channel);
+  stream->response.status = parsed_head.status;
+  stream->response.reason = parsed_head.reason;
+  stream->response.headers = parsed_head.headers;
+  stream->response.final_url = url;
+  stream->plan = plan_body(parsed_head, method);
+  stream->pending = raw.substr(parsed_head.body_offset);
+  stream->deadline_ms = deadline;
+  stream->max_body_bytes = request.max_body_bytes;
+
+  HttpResponseStream result;
+  result.impl_ = std::move(stream);
+  return result;
+}
+
 }  // namespace apparch::platform
