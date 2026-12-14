@@ -50,7 +50,7 @@ ctest --preset linux-x64
 | 层 | 能力 |
 |---|---|
 | `foundation` | `Result/Error`、ScopeGuard、字节视图、格式化、字符串、hex/base64、glob、CRC32/FNV/SHA-256、Unicode、正则、压缩、JSON；文件/路径/配置/进程/环境/时间/UUID/随机/线程池/mmap/文件监控；日志、metrics、Event、Stopwatch、轻量自测框架；动态库加载与插件 C ABI。 |
-| `platform` | TCP/UDP/IPv6/DNS/命名管道/Unix socket、IoReactor、异步连接；可选 TLS/mTLS 包装；STUN NAT 绑定发现、UDP 打洞保活与 UDP 服务发现；HTTP/1.1 会话（重定向、Cookie、gzip/deflate、keep-alive、HTTP/SOCKS5/PAC 代理、IPv6、可选客户端证书、multipart/form-data 表单与文件上传）；文件 KV 与可选 SQLite；崩溃捕获、注解、dump 轮转、分析与报告。 |
+| `platform` | TCP/UDP/IPv6/DNS/命名管道/Unix socket、IoReactor、异步连接；可选 TLS/mTLS 包装；STUN NAT 绑定发现、UDP 打洞保活、UDP 服务发现与网络媒体流封包/重排；HTTP/1.1 会话（重定向、Cookie、gzip/deflate、keep-alive、HTTP/SOCKS5/PAC 代理、IPv6、可选客户端证书、multipart/form-data 表单与文件上传）；文件 KV 与可选 SQLite；崩溃捕获、注解、dump 轮转、分析与报告。 |
 | `domain` | 网络消息协议与帧编码、UDP 分片/重组、指数退避、心跳/ RTT 判定；播放状态与同步策略。 |
 | `application` | Note Workspace；文件浏览与增删改移动；网络控制台的传输、频道、认证、文件传输（流式落盘 + SHA-256 + 取消 + 断点续传）、HTTP 请求、配置持久化；播放器状态机、视图模型与会话令牌。 |
 | `ui` | Windows 文件管理器、播放器、网络控制台视图；其他平台提供可构建的 stub。 |
@@ -97,7 +97,7 @@ ctest --test-dir <build-dir> --output-on-failure
 ## 已知边界
 
 - 原生 GUI 视图目前只有 Win32；跨平台的网页 UI 先覆盖网络控制台（`apparch_web`），文件管理和播放器仍用 CLI/headless 验证。网页服务默认只绑定 `127.0.0.1`，前端不持有业务判断；TLS 密码不通过 `/api/config` 回显。非回环监听必须提供 `--auth-token` 或 `--auth-users` 之一，以及 TLS 证书（OpenSSL 用 `--tls-cert/--tls-key`，SChannel 用 `--tls-pfx`），否则拒绝启动；回环监听可启用 TLS，也可保持明文并由反代/SSH 隧道终止 TLS。`/api/*` 请求需带 `X-AppArch-Token` header（共享令牌或登录得到的会话令牌）；页面只注入“是否需要鉴权”，token 由浏览器提示输入并保存在 `sessionStorage`，服务端不回显。页面通过 `GET /api/events` 的 SSE 流接收视图更新，流不可用时回退到轮询。
-- 媒体解码/输出仅 Windows（Media Foundation + WASAPI），无字幕、无播放列表、无网络流；硬解仅 DXVA。
+- 媒体解码/输出仅 Windows（Media Foundation + WASAPI），无字幕、无播放列表；硬解仅 DXVA。网络媒体流由 `platform/net_media.hpp` 提供传输层封包（序列号、微秒时间戳、CRC32、乱序重排），payload 保持不透明，尚未接入播放器状态机，也不包含 RTP/RTCP、FEC、抖动自适应或具体编解码器。
 - 文件监控在 macOS 上返回 `kUnsupported`。
 - Windows 使用原生 SChannel（PFX/PKCS#12 证书 + 密码，`ca_file` 由系统信任库代替；`ca_certificate_pem` 可作为进程内信任根）；非 Windows 使用 OpenSSL（PEM 或 PEM 内存块）。两种后端都支持服务端请求客户端证书的 mTLS；SChannel 客户端证书必须是 PKCS#12，OpenSSL 使用 PEM。`TlsOptions` 支持叶证书 DER SHA-256 pin 与 DER SubjectPublicKeyInfo SHA-256 pin（在 `verify_peer=false` 时仍生效）；吊销策略为 `kOff`/`kBestEffort`/`kRequired`：SChannel 使用系统 CRL/OCSP 并区分是否忽略“无吊销信息/离线”，OpenSSL 只检查通过 `crl_file` 载入的本地 CRL 和 OCSP staple，不主动访问 CDP/OCSP 响应服务器。仍不支持证书自动选择策略、TLS 重协商与 ALPN。会话恢复由 `tls_export_session` / `TlsOptions::resume_session` 驱动，OpenSSL 用共享上下文保存服务端 ticket key 并可在测试中断言复用；SChannel 的缓存由系统策略（如 `ServerCacheTime`）管理，`tls_session_resumed` 报告实际是否复用，短生命周期进程不保证命中。
 - 对端关闭后继续写入是正常的 I/O 错误，不会终止进程：POSIX 发送使用 `MSG_NOSIGNAL`，Apple 平台另设 `SO_NOSIGPIPE`；调用方按 `kIo`/`kClosed` 处理即可。

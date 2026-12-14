@@ -46,6 +46,7 @@ add_library(apparch_platform STATIC
   store_factory.cpp
   discovery.cpp
   http.cpp
+  net_media.cpp
   proxy.cpp
   socket.cpp
   secret_store.cpp
