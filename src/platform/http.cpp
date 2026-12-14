@@ -17,6 +17,7 @@
 #include "foundation/text/checksum.hpp"
 #include "foundation/text/compress.hpp"
 #include "foundation/text/string.hpp"
+#include "platform/proxy.hpp"
 #include "platform/socket.hpp"
 #include "platform/tls.hpp"
 
@@ -130,6 +131,55 @@ std::string authority_text(const HttpUrl& url) {
     authority += url.port;
   }
   return authority;
+}
+
+// Chooses the proxy for one concrete hop. Redirects call this again with the
+// new URL, so PAC rules see the URL/host that is actually about to be fetched.
+Result<void> select_proxy(HttpRequest& request, const HttpUrl& target) {
+  if (!request.proxy_url.empty() && !request.socks5_proxy_url.empty()) {
+    return invalid_error(__func__,
+                         "proxy_url and socks5_proxy_url cannot be combined");
+  }
+  if (request.proxy_url.empty() && request.socks5_proxy_url.empty() &&
+      (!request.pac_script.empty() || !request.pac_file.empty())) {
+    if (!request.pac_script.empty() && !request.pac_file.empty()) {
+      return invalid_error(__func__, "pac_script and pac_file cannot be combined");
+    }
+    std::string script;
+    if (!request.pac_file.empty()) {
+      auto loaded = load_pac_file(request.pac_file);
+      if (!loaded) return loaded.error();
+      script = std::move(loaded).take();
+    } else {
+      script = request.pac_script;
+    }
+    auto decision = resolve_pac(script, request.url, target.host);
+    if (!decision) return decision.error();
+    if (decision.value().kind == ProxyKind::kHttp) {
+      request.proxy_url = decision.value().url;
+    } else if (decision.value().kind == ProxyKind::kSocks5) {
+      request.socks5_proxy_url = decision.value().url;
+    }
+  }
+  if (!request.proxy_url.empty()) {
+    auto scheme = proxy_scheme(request.proxy_url);
+    if (!scheme) return scheme.error();
+    if (scheme.value() != "http") {
+      return invalid_error(__func__, "only http:// proxies are supported");
+    }
+    auto endpoint = parse_proxy_endpoint(request.proxy_url);
+    if (!endpoint) return endpoint.error();
+  }
+  if (!request.socks5_proxy_url.empty()) {
+    auto scheme = proxy_scheme(request.socks5_proxy_url);
+    if (!scheme) return scheme.error();
+    if (scheme.value() != "socks5" && scheme.value() != "socks5h") {
+      return invalid_error(__func__, "expected a socks5:// proxy URL");
+    }
+    auto endpoint = parse_proxy_endpoint(request.socks5_proxy_url);
+    if (!endpoint) return endpoint.error();
+  }
+  return {};
 }
 
 std::string normalize_path(std::string path) {
@@ -1081,7 +1131,8 @@ struct HttpSession::Impl {
   std::vector<HttpCookie> cookies;
 
   static std::string pool_key(const Endpoint& endpoint, bool tls,
-                              const HttpRequest& request) {
+                              const HttpRequest& request,
+                              const std::string& socks_target) {
     // TLS settings are part of the key: a session must never reuse a
     // connection that was established with different trust or identity
     // settings. Hash in-memory PFX blobs so the key stays log-safe.
@@ -1109,13 +1160,19 @@ struct HttpSession::Impl {
       key += ":rev=" + std::to_string(static_cast<int>(
                            request.tls_revocation_policy));
     }
+    // A tunnelled connection is bound to the target host, not just to the
+    // proxy endpoint. Mixing these would send one origin's bytes to another.
+    key += ":httpproxy=" + request.proxy_url;
+    key += ":socksproxy=" + request.socks5_proxy_url;
+    key += ":sockstarget=" + socks_target;
     return key;
   }
 
   Result<std::unique_ptr<ByteChannel>> acquire(
       const Endpoint& endpoint, std::string* prefix, int timeout_ms, bool tls,
-      const HttpRequest& request, const std::string& server_name) {
-    const std::string key = pool_key(endpoint, tls, request);
+      const HttpRequest& request, const std::string& server_name,
+      const std::string& socks_target, std::uint16_t target_port) {
+    const std::string key = pool_key(endpoint, tls, request, socks_target);
     auto found = connections.find(key);
     if (found != connections.end()) {
       if (!found->second.channel->closed()) {
@@ -1126,7 +1183,14 @@ struct HttpSession::Impl {
       }
       connections.erase(found);
     }
-    auto connected = tcp_connect(endpoint, timeout_ms);
+    Result<std::unique_ptr<TcpConnection>> connected =
+        [&]() -> Result<std::unique_ptr<TcpConnection>> {
+      if (!request.socks5_proxy_url.empty()) {
+        return socks5_connect(request.socks5_proxy_url, socks_target,
+                              target_port, timeout_ms);
+      }
+      return tcp_connect(endpoint, timeout_ms);
+    }();
     if (!connected) return connected.error();
     prefix->clear();
     if (!tls) {
@@ -1213,6 +1277,10 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
   const std::string method =
       request.method.empty() ? std::string("GET") : request.method;
   const int max_redirects = std::max(0, request.max_redirects);
+  // Keep explicit choices across redirects: each hop must re-run PAC against
+  // its own URL instead of inheriting the previous hop's decision.
+  const std::string explicit_proxy_url = request.proxy_url;
+  const std::string explicit_socks5_proxy_url = request.socks5_proxy_url;
   std::string url = request.url;
   std::vector<std::string> chain;
   std::string body = request.body;
@@ -1282,30 +1350,36 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
     if (!parse_port_text(target.port, &endpoint.port)) {
       return invalid_error(__func__, "invalid port '" + target.port + "'");
     }
+    const std::uint16_t target_port = endpoint.port;
+    request.proxy_url = explicit_proxy_url;
+    request.socks5_proxy_url = explicit_socks5_proxy_url;
+    auto selected = select_proxy(request, target);
+    if (!selected) return selected.error();
+
     std::string request_target = target.target;
+    std::string socks_target;
     if (!request.proxy_url.empty()) {
-      auto proxy = parse_http_url(request.proxy_url);
-      if (!proxy) return proxy.error();
-      if (proxy.value().scheme != "http") {
-        return invalid_error(__func__, "only http:// proxies are supported");
-      }
       if (use_tls) {
-        return invalid_error(__func__, "https through a proxy is not supported");
+        return invalid_error(__func__, "https through an HTTP proxy is not supported; use SOCKS5");
       }
-      endpoint.host = proxy.value().host;
-      if (!parse_port_text(proxy.value().port, &endpoint.port)) {
-        return invalid_error(__func__, "invalid proxy port");
-      }
+      auto proxy = parse_proxy_endpoint(request.proxy_url);
+      if (!proxy) return proxy.error();
+      endpoint = proxy.value();
       request_target = "http://" + authority_text(target) + target.target;
+    } else if (!request.socks5_proxy_url.empty()) {
+      auto proxy = parse_proxy_endpoint(request.socks5_proxy_url);
+      if (!proxy) return proxy.error();
+      endpoint = proxy.value();
+      socks_target = target.host;
     }
 
     const int timeout = static_cast<int>(std::min<std::size_t>(
         request.timeout_millis, 60000U));
     std::string prefix;
     const std::string pool_key =
-        HttpSession::Impl::pool_key(endpoint, use_tls, request);
+        HttpSession::Impl::pool_key(endpoint, use_tls, request, socks_target);
     auto acquired = impl_->acquire(endpoint, &prefix, timeout, use_tls, request,
-                                   target.host);
+                                   target.host, socks_target, target_port);
     if (!acquired) {
       return Error(ErrorCode::kIo,
                    __func__ + std::string(": connect to ") + endpoint.host +
@@ -1686,18 +1760,34 @@ Result<HttpResponseStream> HttpSession::open_stream(HttpRequest request) {
   if (!parse_port_text(target.port, &endpoint.port)) {
     return invalid_error(__func__, "invalid port '" + target.port + "'");
   }
+  const std::uint16_t target_port = endpoint.port;
+  auto selected = select_proxy(request, target);
+  if (!selected) return selected.error();
+
   std::string request_target = target.target;
+  std::string socks_target;
   if (!request.proxy_url.empty()) {
-    return invalid_error(__func__, "open_stream does not support a proxy");
+    if (use_tls) {
+      return invalid_error(__func__, "https through an HTTP proxy is not supported; use SOCKS5");
+    }
+    auto proxy = parse_proxy_endpoint(request.proxy_url);
+    if (!proxy) return proxy.error();
+    endpoint = proxy.value();
+    request_target = "http://" + authority_text(target) + target.target;
+  } else if (!request.socks5_proxy_url.empty()) {
+    auto proxy = parse_proxy_endpoint(request.socks5_proxy_url);
+    if (!proxy) return proxy.error();
+    endpoint = proxy.value();
+    socks_target = target.host;
   }
 
   const int timeout = static_cast<int>(std::min<std::size_t>(
       request.timeout_millis, 60000U));
   std::string prefix;
   const std::string key =
-      HttpSession::Impl::pool_key(endpoint, use_tls, request);
+      HttpSession::Impl::pool_key(endpoint, use_tls, request, socks_target);
   auto acquired = impl_->acquire(endpoint, &prefix, timeout, use_tls, request,
-                                 target.host);
+                                 target.host, socks_target, target_port);
   if (!acquired) {
     return Error(ErrorCode::kIo, __func__ + std::string(": connect to ") +
                                      endpoint.host + ":" +

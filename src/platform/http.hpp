@@ -89,6 +89,15 @@ struct HttpRequest {
   // Optional HTTP forward proxy. Only http:// proxies are supported; the
   // request target is sent in absolute form, as HTTP/1.1 requires.
   std::string proxy_url;
+  // Optional SOCKS5 forward proxy (`socks5://host:port`, credentials allowed).
+  // The target is tunnelled with CONNECT, so HTTPS works through SOCKS5.
+  std::string socks5_proxy_url;
+  // Optional PAC source used when no explicit proxy is set. `pac_script` holds
+  // the script text; `pac_file` is read from disk (file:// URLs accepted).
+  // Both fields set at once is an error. A PAC decision of DIRECT clears any
+  // proxy for that request.
+  std::string pac_script;
+  std::string pac_file;
   // Redirect handling is on by default. A loop or an excessive chain is an
   // error rather than an infinite request stream.
   bool follow_redirects = true;

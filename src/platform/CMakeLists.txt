@@ -45,6 +45,7 @@ add_library(apparch_platform STATIC
   file_kv_store.cpp
   store_factory.cpp
   http.cpp
+  proxy.cpp
   socket.cpp
   secret_store.cpp
   ${APPARCH_TLS_SOURCE}

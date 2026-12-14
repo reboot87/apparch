@@ -154,6 +154,7 @@ add_executable(apparch_tests
   tests/test_net.cpp
   tests/test_net_multi.cpp
   tests/test_http_stream.cpp
+  tests/test_proxy.cpp
   tests/test_auth.cpp
   tests/test_web_auth.cpp
   tests/test_web_ui.cpp)
