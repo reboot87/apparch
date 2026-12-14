@@ -819,8 +819,13 @@ Result<std::unique_ptr<TcpConnection>> socks5_connect(
 
   const bool use_auth = !credentials.username.empty() ||
                         !credentials.password.empty();
-  std::vector<std::uint8_t> greeting{
-      5U, static_cast<std::uint8_t>(use_auth ? 2U : 1U), 0U};
+  // Build with push_back(): GCC 15/16 misreports an initializer-list followed
+  // by push_back() as an out-of-bounds store under -Werror=array-bounds.
+  std::vector<std::uint8_t> greeting;
+  greeting.reserve(use_auth ? 4U : 3U);
+  greeting.push_back(5U);
+  greeting.push_back(static_cast<std::uint8_t>(use_auth ? 2U : 1U));
+  greeting.push_back(0U);
   if (use_auth) greeting.push_back(2U);
   if (!send_all(*channel, greeting.data(), greeting.size())) {
     return io_error(__func__, "failed to send SOCKS5 greeting");
@@ -840,12 +845,16 @@ Result<std::unique_ptr<TcpConnection>> socks5_connect(
         credentials.password.size() > 255U) {
       return invalid_error(__func__, "SOCKS5 credentials are too long");
     }
-    std::vector<std::uint8_t> auth{1U,
-                                   static_cast<std::uint8_t>(
-                                       credentials.username.size())};
+    std::vector<std::uint8_t> auth;
+    auth.reserve(2U + credentials.username.size() +
+                 credentials.password.size());
+    auth.push_back(1U);
+    auth.push_back(
+        static_cast<std::uint8_t>(credentials.username.size()));
     auth.insert(auth.end(), credentials.username.begin(),
                 credentials.username.end());
-    auth.push_back(static_cast<std::uint8_t>(credentials.password.size()));
+    auth.push_back(
+        static_cast<std::uint8_t>(credentials.password.size()));
     auth.insert(auth.end(), credentials.password.begin(),
                 credentials.password.end());
     if (!send_all(*channel, auth.data(), auth.size())) {
@@ -862,7 +871,11 @@ Result<std::unique_ptr<TcpConnection>> socks5_connect(
     return format_error(__func__, "SOCKS5 proxy selected an unsupported method");
   }
 
-  std::vector<std::uint8_t> request{5U, 1U, 0U};
+  std::vector<std::uint8_t> request;
+  request.reserve(9U + target_host.size());
+  request.push_back(5U);
+  request.push_back(1U);
+  request.push_back(0U);
   std::array<std::uint8_t, 4> ipv4{};
   std::array<std::uint8_t, 16> ipv6{};
   if (parse_ipv4(target_host, &ipv4)) {
