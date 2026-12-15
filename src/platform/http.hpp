@@ -187,11 +187,12 @@ class HttpSession final {
 
   foundation::Result<HttpResponse> request(HttpRequest request);
 
-  // Opens an incremental response stream. Unlike request(), this performs a
-  // single hop (a 3xx is returned to the caller, never followed), never
-  // decompresses, and takes the connection out of the pool until the stream is
-  // destroyed. Useful for large downloads where buffering the whole body would
-  // exceed max_body_bytes.
+  // Opens an incremental response stream. Redirects are followed up to
+  // `HttpRequest::max_redirects`; the returned response carries final_url and
+  // redirect_chain. Compressed bodies are still rejected because incremental
+  // decompression would need a streaming decompressor. The connection is taken
+  // out of the pool until the stream is destroyed. Useful for large downloads
+  // where buffering the whole body would exceed max_body_bytes.
   foundation::Result<HttpResponseStream> open_stream(HttpRequest request);
 
   // Preloads a cookie (useful when the caller already has one from a config).
@@ -199,6 +200,8 @@ class HttpSession final {
   const std::vector<HttpCookie>& cookies() const;
 
  private:
+  foundation::Result<HttpResponseStream> open_stream_impl(
+      HttpRequest request, int hop, std::vector<std::string> redirect_chain);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

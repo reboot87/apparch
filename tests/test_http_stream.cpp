@@ -103,39 +103,65 @@ APPARCH_TEST_CASE("http stream reads a close-delimited body") {
   server.stop();
 }
 
-APPARCH_TEST_CASE("http stream rejects compressed bodies and redirects") {
+APPARCH_TEST_CASE("http stream rejects compressed bodies") {
   apparch::test_support::ScriptedHttpServer compressed;
   const bool started = compressed.start(
       {"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
        "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"});
   APPARCH_CHECK(started);
-  if (started) {
-    HttpRequest request;
-    request.url = "http://127.0.0.1:" + std::to_string(compressed.port()) + "/g";
-    HttpSession session;
-    auto opened = session.open_stream(request);
-    APPARCH_CHECK(!opened.ok());
-    compressed.stop();
-  }
+  if (!started) return;
+  HttpRequest request;
+  request.url = "http://127.0.0.1:" + std::to_string(compressed.port()) + "/g";
+  HttpSession session;
+  auto opened = session.open_stream(request);
+  APPARCH_CHECK(!opened.ok());
+  compressed.stop();
+}
 
-  apparch::test_support::ScriptedHttpServer redirect;
-  const bool redirect_started = redirect.start(
+APPARCH_TEST_CASE("http stream follows redirects before handing out a stream") {
+  apparch::test_support::ScriptedHttpServer server;
+  const bool started = server.start(
+      {"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n"
+       "Connection: close\r\n\r\n",
+       "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n"
+       "Connection: close\r\n\r\nhello world"});
+  APPARCH_CHECK(started);
+  if (!started) return;
+
+  HttpRequest request;
+  request.url = "http://127.0.0.1:" + std::to_string(server.port()) + "/r";
+  HttpSession session;
+  auto opened = session.open_stream(request);
+  APPARCH_CHECK(opened.ok());
+  if (opened.ok()) {
+    HttpResponseStream stream = std::move(opened).take();
+    APPARCH_CHECK_EQ(stream.response().status, 200);
+    APPARCH_CHECK_EQ(stream.response().final_url,
+                     "http://127.0.0.1:" + std::to_string(server.port()) +
+                         "/next");
+    APPARCH_CHECK_EQ(stream.response().redirect_chain.size(), std::size_t{1});
+    APPARCH_CHECK_EQ(read_all(stream, 4U), std::string("hello world"));
+  }
+  server.stop();
+}
+
+APPARCH_TEST_CASE("http stream can leave redirects to the caller") {
+  apparch::test_support::ScriptedHttpServer server;
+  const bool started = server.start(
       {"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n"
        "Connection: close\r\n\r\n"});
-  APPARCH_CHECK(redirect_started);
-  if (redirect_started) {
-    HttpRequest request;
-    request.url = "http://127.0.0.1:" + std::to_string(redirect.port()) + "/r";
-    HttpSession session;
-    auto opened = session.open_stream(request);
-    // A 302 with no body still opens; streaming does not follow it but the
-    // caller sees the status and can decide. Reading yields an empty body.
-    APPARCH_CHECK(opened.ok());
-    if (opened.ok()) {
-      HttpResponseStream stream = std::move(opened).take();
-      APPARCH_CHECK_EQ(stream.response().status, 302);
-      APPARCH_CHECK_EQ(read_all(stream, 8U), std::string());
-    }
-    redirect.stop();
+  APPARCH_CHECK(started);
+  if (!started) return;
+  HttpRequest request;
+  request.url = "http://127.0.0.1:" + std::to_string(server.port()) + "/r";
+  request.follow_redirects = false;
+  HttpSession session;
+  auto opened = session.open_stream(request);
+  APPARCH_CHECK(opened.ok());
+  if (opened.ok()) {
+    HttpResponseStream stream = std::move(opened).take();
+    APPARCH_CHECK_EQ(stream.response().status, 302);
+    APPARCH_CHECK_EQ(read_all(stream, 8U), std::string());
   }
+  server.stop();
 }

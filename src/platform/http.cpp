@@ -1727,13 +1727,22 @@ Result<std::size_t> HttpResponseStream::read(char* dst, std::size_t max) {
 }
 
 Result<HttpResponseStream> HttpSession::open_stream(HttpRequest request) {
+  return open_stream_impl(std::move(request), 0, {});
+}
+
+Result<HttpResponseStream> HttpSession::open_stream_impl(
+    HttpRequest request, int hop, std::vector<std::string> redirect_chain) {
   const std::string method =
       request.method.empty() ? std::string("GET") : request.method;
   const std::string url = request.url;
+  const int max_redirects = std::max(0, request.max_redirects);
+  if (hop > max_redirects) {
+    return format_error(__func__, "too many redirects");
+  }
 
-  // Redirects would require replaying the request on a new channel, which
-  // conflicts with handing out a live stream. Return the 3xx response head to
-  // the caller instead of following it (a single hop, by design).
+  // Each hop owns its own connection; once a 3xx head is parsed we close it
+  // and replay on the Location channel before producing a live stream.
+  const bool follow_redirects = request.follow_redirects;
   request.follow_redirects = false;
   // Incremental decompression is not supported; make the no-compression
   // contract explicit so a caller cannot get mangled bytes.
@@ -1880,12 +1889,42 @@ Result<HttpResponseStream> HttpSession::open_stream(HttpRequest request) {
     if (cookie) impl_->store_cookie(std::move(cookie).take());
   }
 
+  const bool redirect = parsed_head.status == 301 ||
+                        parsed_head.status == 302 ||
+                        parsed_head.status == 303 ||
+                        parsed_head.status == 307 ||
+                        parsed_head.status == 308;
+  const HttpHeader* location =
+      find_header(parsed_head.headers, "Location");
+  if (follow_redirects && redirect && location != nullptr &&
+      !location->value.empty()) {
+    if (hop >= max_redirects) {
+      return format_error(__func__, "too many redirects");
+    }
+    HttpRequest next = request;
+    next.url = resolve_url(target, location->value);
+    next.follow_redirects = follow_redirects;
+    if (parsed_head.status == 303 ||
+        ((parsed_head.status == 301 || parsed_head.status == 302) &&
+         method == "POST")) {
+      next.method = "GET";
+      next.body.clear();
+      next.form_fields.clear();
+      next.form_files.clear();
+      next.range_enabled = false;
+    }
+    redirect_chain.push_back(url);
+    return open_stream_impl(std::move(next), hop + 1,
+                            std::move(redirect_chain));
+  }
+
   auto stream = std::make_unique<HttpResponseStream::Impl>();
   stream->channel = std::move(channel);
   stream->response.status = parsed_head.status;
   stream->response.reason = parsed_head.reason;
   stream->response.headers = parsed_head.headers;
   stream->response.final_url = url;
+  stream->response.redirect_chain = redirect_chain;
   stream->plan = plan_body(parsed_head, method);
   stream->pending = raw.substr(parsed_head.body_offset);
   stream->deadline_ms = deadline;
