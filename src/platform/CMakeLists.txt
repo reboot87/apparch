@@ -57,6 +57,7 @@ add_library(apparch_platform STATIC
   net_media.cpp
   proxy.cpp
   remote_store.cpp
+  remote_store_server.cpp
   socket.cpp
   secret_store.cpp
   ${APPARCH_TLS_SOURCE}
