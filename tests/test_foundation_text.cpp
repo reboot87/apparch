@@ -339,6 +339,18 @@ APPARCH_TEST_CASE("compression roundtrip") {
                      .ok());
 }
 
+APPARCH_TEST_CASE("legacy credential digests") {
+  APPARCH_CHECK_EQ(foundation::md5("abc").hex(),
+                   std::string("900150983cd24fb0d6963f7d28e17f72"));
+  APPARCH_CHECK_EQ(
+      foundation::sha1("abc").hex(),
+      std::string("a9993e364706816aba3e25717850c26c9cd0d89d"));
+  APPARCH_CHECK_EQ(
+      foundation::hmac_sha1("key", "The quick brown fox jumps over the lazy dog")
+          .hex(),
+      std::string("de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9"));
+}
+
 APPARCH_TEST_CASE("regex") {
   const auto number = foundation::Regex::compile("\\d{3}-\\d{4}");
   APPARCH_CHECK(number.ok());

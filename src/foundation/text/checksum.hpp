@@ -91,6 +91,23 @@ class Sha256Stream {
 // Convenience wrapper: lower-case hex of sha256(data).
 std::string sha256_hex(std::string_view data);
 
+// MD5 and SHA-1 are only provided for legacy protocol credentials (TURN
+// long-term keys use MD5(username:realm:password) and HMAC-SHA-1). They are not
+// suitable as general-purpose hashes; prefer SHA-256 for new designs.
+struct Md5Digest {
+  std::array<std::uint8_t, 16> bytes{};
+  std::string hex() const;
+};
+
+struct Sha1Digest {
+  std::array<std::uint8_t, 20> bytes{};
+  std::string hex() const;
+};
+
+Md5Digest md5(std::string_view data);
+Sha1Digest sha1(std::string_view data);
+Sha1Digest hmac_sha1(std::string_view key, std::string_view data);
+
 // HMAC-SHA-256 (RFC 2104) with the same raw/hex views as SHA-256. Used by the
 // network handshake so a shared secret never has to appear on the wire.
 Sha256Digest hmac_sha256(std::string_view key, std::string_view data);

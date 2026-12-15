@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -32,6 +33,31 @@ constexpr std::uint16_t kStunBindingSuccess = 0x0101U;
 constexpr std::uint16_t kStunAttrMappedAddress = 0x0001U;
 constexpr std::uint16_t kStunAttrXorMappedAddress = 0x0020U;
 constexpr std::uint16_t kStunAttrSoftware = 0x8022U;
+constexpr std::uint16_t kStunAttrUsername = 0x0006U;
+constexpr std::uint16_t kStunAttrMessageIntegrity = 0x0008U;
+constexpr std::uint16_t kStunAttrErrorCode = 0x0009U;
+constexpr std::uint16_t kStunAttrChannelNumber = 0x000CU;
+constexpr std::uint16_t kStunAttrLifetime = 0x000DU;
+constexpr std::uint16_t kStunAttrXorPeerAddress = 0x0012U;
+constexpr std::uint16_t kStunAttrData = 0x0013U;
+constexpr std::uint16_t kStunAttrRealm = 0x0014U;
+constexpr std::uint16_t kStunAttrNonce = 0x0015U;
+constexpr std::uint16_t kStunAttrXorRelayedAddress = 0x0016U;
+constexpr std::uint16_t kStunAttrRequestedTransport = 0x0019U;
+constexpr std::uint16_t kTurnAllocate = 0x0003U;
+constexpr std::uint16_t kTurnAllocateSuccess = 0x0103U;
+constexpr std::uint16_t kTurnAllocateError = 0x0113U;
+constexpr std::uint16_t kTurnRefresh = 0x0004U;
+constexpr std::uint16_t kTurnRefreshSuccess = 0x0104U;
+constexpr std::uint16_t kTurnRefreshError = 0x0114U;
+constexpr std::uint16_t kTurnSendIndication = 0x0016U;
+constexpr std::uint16_t kTurnDataIndication = 0x0017U;
+constexpr std::uint16_t kTurnCreatePermission = 0x0008U;
+constexpr std::uint16_t kTurnCreatePermissionSuccess = 0x0108U;
+constexpr std::uint16_t kTurnCreatePermissionError = 0x0118U;
+constexpr std::uint16_t kTurnChannelBind = 0x0009U;
+constexpr std::uint16_t kTurnChannelBindSuccess = 0x0109U;
+constexpr std::uint16_t kTurnChannelBindError = 0x0119U;
 constexpr char kDiscoveryType[] = "apparch.service";
 constexpr char kDiscoveryAlg[] = "hmac-sha256";
 
@@ -76,6 +102,18 @@ std::string random_hex(std::size_t byte_count) {
     out.push_back(hex_digit(byte & 0x0FU));
   }
   return out;
+}
+
+Result<std::array<std::uint8_t, 12>> turn_transaction_id(
+    const char* function) {
+  auto random = foundation::secure_random_bytes(12U);
+  if (!random || random.value().size() != 12U) {
+    return io_error(function,
+                    "secure random returned a short TURN transaction id");
+  }
+  std::array<std::uint8_t, 12> txid{};
+  std::copy(random.value().begin(), random.value().end(), txid.begin());
+  return txid;
 }
 
 std::uint16_t read_u16(const std::uint8_t* data) {
@@ -166,13 +204,592 @@ Result<Endpoint> parse_stun_response(const std::uint8_t* data, std::size_t size,
   return format_error(__func__, "STUN response has no mapped address");
 }
 
+struct StunAttribute {
+  std::uint16_t type = 0U;
+  std::string_view value;
+};
+
+struct StunResponse {
+  std::uint16_t type = 0U;
+  std::vector<std::uint8_t> data;
+};
+
+void set_u16(std::vector<std::uint8_t>* out, std::size_t offset,
+             std::uint16_t value) {
+  (*out)[offset] = static_cast<std::uint8_t>(value >> 8U);
+  (*out)[offset + 1U] = static_cast<std::uint8_t>(value & 0xFFU);
+}
+
+void append_stun_attribute(std::vector<std::uint8_t>* out,
+                           std::uint16_t type, std::string_view value) {
+  out->push_back(0U);
+  out->push_back(0U);
+  set_u16(out, out->size() - 2U, type);
+  out->push_back(0U);
+  out->push_back(0U);
+  set_u16(out, out->size() - 2U,
+          static_cast<std::uint16_t>(value.size()));
+  const std::size_t begin = out->size();
+  out->insert(out->end(), value.begin(), value.end());
+  while ((out->size() - begin) % 4U != 0U) out->push_back(0U);
+}
+
+std::vector<std::uint8_t> stun_message(
+    std::uint16_t type, const std::array<std::uint8_t, 12>& transaction_id) {
+  std::vector<std::uint8_t> message(20U, 0U);
+  set_u16(&message, 0U, type);
+  std::copy(kStunMagic.begin(), kStunMagic.end(), message.begin() + 4U);
+  std::copy(transaction_id.begin(), transaction_id.end(),
+            message.begin() + 8U);
+  return message;
+}
+
+void finalize_stun(std::vector<std::uint8_t>* message) {
+  set_u16(message, 2U,
+          static_cast<std::uint16_t>(message->size() - 20U));
+}
+
+Result<std::vector<StunAttribute>> parse_stun_attributes(
+    const std::uint8_t* data, std::size_t size) {
+  if (size < 20U) return format_error(__func__, "STUN message is too short");
+  std::vector<StunAttribute> attributes;
+  std::size_t offset = 20U;
+  while (offset + 4U <= size) {
+    const std::uint16_t type = read_u16(data + offset);
+    const std::size_t length = read_u16(data + offset + 2U);
+    offset += 4U;
+    if (length > size - offset) {
+      return format_error(__func__, "truncated STUN attribute");
+    }
+    attributes.push_back({type, std::string_view(
+                                    reinterpret_cast<const char*>(data + offset),
+                                    length)});
+    const std::size_t padded = (length + 3U) & ~std::size_t{3U};
+    if (padded > size - offset) break;
+    offset += padded;
+  }
+  return attributes;
+}
+
+std::string_view find_stun_attribute(
+    const std::vector<StunAttribute>& attributes, std::uint16_t type) {
+  for (const StunAttribute& attribute : attributes) {
+    if (attribute.type == type) return attribute.value;
+  }
+  return {};
+}
+
+bool parse_ipv4_text(std::string_view text, std::uint8_t* bytes) {
+  std::size_t start = 0U;
+  for (std::size_t part = 0U; part < 4U; ++part) {
+    const std::size_t dot = text.find('.', start);
+    const std::string_view segment =
+        dot == std::string_view::npos ? text.substr(start)
+                                      : text.substr(start, dot - start);
+    if (segment.empty() || segment.size() > 3U) return false;
+    unsigned value = 0U;
+    for (const char ch : segment) {
+      if (ch < '0' || ch > '9') return false;
+      value = value * 10U + static_cast<unsigned>(ch - '0');
+    }
+    if (value > 255U) return false;
+    bytes[part] = static_cast<std::uint8_t>(value);
+    if (dot == std::string_view::npos) return part == 3U;
+    start = dot + 1U;
+  }
+  return false;
+}
+
+std::vector<std::uint8_t> encode_xor_address(
+    const Endpoint& endpoint, const std::array<std::uint8_t, 12>& transaction_id) {
+  std::array<std::uint8_t, 4> address{};
+  if (!parse_ipv4_text(endpoint.host, address.data())) return {};
+  std::vector<std::uint8_t> value(8U, 0U);
+  value[1] = 1U;
+  set_u16(&value, 2U,
+          static_cast<std::uint16_t>(
+              endpoint.port ^ (static_cast<std::uint16_t>(kStunMagic[0]) << 8U |
+                               static_cast<std::uint16_t>(kStunMagic[1]))));
+  for (std::size_t i = 0U; i < address.size(); ++i) {
+    value[4U + i] = static_cast<std::uint8_t>(address[i] ^ kStunMagic[i]);
+  }
+  (void)transaction_id;  // IPv4 XOR uses only the magic cookie.
+  return value;
+}
+
+std::string long_term_key(std::string_view username, std::string_view realm,
+                          std::string_view password) {
+  std::string material(username);
+  material += ':';
+  material += realm;
+  material += ':';
+  material += password;
+  const foundation::Md5Digest digest = foundation::md5(material);
+  return std::string(reinterpret_cast<const char*>(digest.bytes.data()),
+                     digest.bytes.size());
+}
+
+void append_message_integrity(std::vector<std::uint8_t>* message,
+                              std::string_view key) {
+  set_u16(message, 2U,
+          static_cast<std::uint16_t>(message->size() - 20U + 24U));
+  const foundation::Sha1Digest mac = foundation::hmac_sha1(
+      key, std::string_view(reinterpret_cast<const char*>(message->data()),
+                            message->size()));
+  std::string value(reinterpret_cast<const char*>(mac.bytes.data()),
+                    mac.bytes.size());
+  append_stun_attribute(message, kStunAttrMessageIntegrity, value);
+}
+
+void append_long_term_auth(std::vector<std::uint8_t>* message,
+                           const TurnOptions& options,
+                           std::string_view realm, std::string_view nonce,
+                           std::string_view key) {
+  append_stun_attribute(message, kStunAttrUsername, options.username);
+  append_stun_attribute(message, kStunAttrRealm, realm);
+  append_stun_attribute(message, kStunAttrNonce, nonce);
+  append_message_integrity(message, key);
+}
+
+bool verify_message_integrity(const StunResponse& response,
+                              std::string_view key) {
+  auto attributes = parse_stun_attributes(response.data.data(),
+                                          response.data.size());
+  if (!attributes) return false;
+  std::size_t integrity_offset = 0U;
+  std::size_t offset = 20U;
+  const std::uint8_t* data = response.data.data();
+  while (offset + 4U <= response.data.size()) {
+    const std::uint16_t type = read_u16(data + offset);
+    const std::size_t length = read_u16(data + offset + 2U);
+    if (type == kStunAttrMessageIntegrity) {
+      integrity_offset = offset;
+      break;
+    }
+    const std::size_t padded = (length + 3U) & ~std::size_t{3U};
+    if (padded > response.data.size() - offset - 4U) return false;
+    offset += 4U + padded;
+  }
+  if (integrity_offset == 0U || integrity_offset + 24U > response.data.size()) {
+    return false;
+  }
+  // RFC 8489 requires the header length used by MESSAGE-INTEGRITY to cover
+  // the integrity attribute itself but not attributes that follow it (for
+  // example FINGERPRINT). Rebuild that length from the attribute offset so a
+  // server appending extra attributes cannot break verification.
+  std::vector<std::uint8_t> mac_input(
+      response.data.begin(), response.data.begin() + integrity_offset);
+  set_u16(&mac_input, 2U,
+          static_cast<std::uint16_t>(integrity_offset - 20U + 24U));
+  const foundation::Sha1Digest expected = foundation::hmac_sha1(
+      key, std::string_view(reinterpret_cast<const char*>(mac_input.data()),
+                            mac_input.size()));
+  return std::memcmp(expected.bytes.data(), data + integrity_offset + 4U,
+                     expected.bytes.size()) == 0;
+}
+
+int parse_error_code(std::string_view value) {
+  if (value.size() < 4U) return 0;
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(value.data());
+  return static_cast<int>((bytes[2] & 0x07U) * 100U + bytes[3]);
+}
+
+bool same_endpoint(const Endpoint& left, const Endpoint& right) {
+  return left.host == right.host && left.port == right.port;
+}
+
+Result<StunResponse> turn_request(UdpSocket& socket, const Endpoint& server,
+                                  const std::vector<std::uint8_t>& request,
+                                  const std::array<std::uint8_t, 12>& txid,
+                                  int timeout_ms) {
+  auto sent = socket.send_to(server, request.data(), request.size());
+  if (!sent) return sent.error();
+  const std::int64_t deadline = now_ms() + std::max(1, timeout_ms);
+  std::array<char, 4096> buffer{};
+  while (now_ms() < deadline) {
+    Endpoint from;
+    const IoResult received = socket.receive_from(
+        buffer.data(), buffer.size(),
+        static_cast<int>(std::min<std::int64_t>(deadline - now_ms(), 60000)),
+        &from);
+    if (received.status == IoStatus::kTimeout || received.bytes < 20U) continue;
+    if (!same_endpoint(from, server)) continue;
+    const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
+    if (std::memcmp(data + 4U, kStunMagic.data(), kStunMagic.size()) != 0 ||
+        std::memcmp(data + 8U, txid.data(), txid.size()) != 0) {
+      continue;
+    }
+    StunResponse response;
+    response.type = read_u16(data);
+    response.data.assign(data, data + received.bytes);
+    return response;
+  }
+  return io_error(__func__, "timed out waiting for TURN response");
+}
+
+struct TurnRequestSpec {
+  std::uint16_t type = 0U;
+  std::vector<std::pair<std::uint16_t, std::string>> attributes;
+};
+
+template <typename Builder>
+Result<StunResponse> turn_authenticated_request(
+    UdpSocket& socket, const Endpoint& server, const TurnOptions& options,
+    std::string_view realm, std::string& nonce, std::string& key,
+    Builder&& build_spec, const char* function) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto txid = turn_transaction_id(function);
+    if (!txid) return txid.error();
+    const TurnRequestSpec spec = build_spec(txid.value());
+    std::vector<std::uint8_t> message = stun_message(spec.type, txid.value());
+    for (const auto& attribute : spec.attributes) {
+      append_stun_attribute(&message, attribute.first, attribute.second);
+    }
+    append_long_term_auth(&message, options, realm, nonce, key);
+    auto response = turn_request(socket, server, message, txid.value(),
+                                 options.timeout_ms);
+    if (!response) return response.error();
+
+    auto attributes = parse_stun_attributes(response.value().data.data(),
+                                            response.value().data.size());
+    if (!attributes) return attributes.error();
+    const std::string_view error =
+        find_stun_attribute(attributes.value(), kStunAttrErrorCode);
+    const std::string_view fresh_nonce =
+        find_stun_attribute(attributes.value(), kStunAttrNonce);
+    if (parse_error_code(error) == 438 && attempt == 0 &&
+        !fresh_nonce.empty()) {
+      nonce.assign(fresh_nonce);
+      continue;
+    }
+    return response;
+  }
+  return io_error(function, "TURN request failed after stale nonce retry");
+}
+
 bool same_service(const ServiceInfo& left, const ServiceInfo& right) {
   return left.service == right.service && left.instance == right.instance &&
          left.endpoint.host == right.endpoint.host &&
          left.endpoint.port == right.endpoint.port;
 }
 
+std::int64_t stun_lifetime(std::string_view value) {
+  if (value.size() < 4U) return 0;
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(value.data());
+  return (static_cast<std::int64_t>(bytes[0]) << 24U) |
+         (static_cast<std::int64_t>(bytes[1]) << 16U) |
+         (static_cast<std::int64_t>(bytes[2]) << 8U) | bytes[3];
+}
+
+std::string lifetime_attribute(std::int64_t seconds) {
+  if (seconds < 0 || seconds > 0xFFFFFFFFLL) return {};
+  const auto value = static_cast<std::uint32_t>(seconds);
+  return std::string{
+      static_cast<char>((value >> 24U) & 0xFFU),
+      static_cast<char>((value >> 16U) & 0xFFU),
+      static_cast<char>((value >> 8U) & 0xFFU),
+      static_cast<char>(value & 0xFFU)};
+}
+
 }  // namespace
+
+struct TurnSession::Impl {
+  std::unique_ptr<UdpSocket> socket;
+  TurnOptions options;
+  TurnAllocation allocation;
+  std::string realm;
+  std::string nonce;
+  std::string key;
+  std::set<std::string> permissions;
+  std::map<std::uint16_t, Endpoint> channels;
+};
+
+TurnSession::TurnSession() = default;
+TurnSession::~TurnSession() = default;
+TurnSession::TurnSession(TurnSession&&) noexcept = default;
+TurnSession& TurnSession::operator=(TurnSession&&) noexcept = default;
+
+Result<TurnSession> TurnSession::allocate(const Endpoint& server,
+                                          const TurnOptions& options) {
+  if (options.username.empty() || options.password.empty()) {
+    return invalid_error(__func__, "TURN username and password are required");
+  }
+  Endpoint server_endpoint = server;
+  auto resolved = resolve_host(server.host);
+  if (!resolved) return resolved.error();
+  server_endpoint.host = resolved.value();
+
+  auto txid = turn_transaction_id(__func__);
+  if (!txid) return txid.error();
+
+  auto socket = UdpSocket::bind({"0.0.0.0", 0U});
+  if (!socket) return socket.error();
+  const std::string transport{static_cast<char>(17), 0, 0, 0};
+
+  std::vector<std::uint8_t> request = stun_message(kTurnAllocate, txid.value());
+  append_stun_attribute(&request, kStunAttrRequestedTransport, transport);
+  finalize_stun(&request);
+  auto response = turn_request(*socket.value(), server_endpoint, request,
+                               txid.value(), options.timeout_ms);
+  if (!response) return response.error();
+
+  auto attributes = parse_stun_attributes(response.value().data.data(),
+                                          response.value().data.size());
+  if (!attributes) return attributes.error();
+  const std::string_view error =
+      find_stun_attribute(attributes.value(), kStunAttrErrorCode);
+  std::string realm;
+  std::string nonce;
+  std::string key;
+  if (parse_error_code(error) == 401) {
+    const std::string_view challenge_realm =
+        find_stun_attribute(attributes.value(), kStunAttrRealm);
+    const std::string_view challenge_nonce =
+        find_stun_attribute(attributes.value(), kStunAttrNonce);
+    if (challenge_realm.empty() || challenge_nonce.empty()) {
+      return format_error(__func__, "TURN 401 response lacks realm or nonce");
+    }
+    realm.assign(challenge_realm);
+    nonce.assign(challenge_nonce);
+    key = long_term_key(options.username, realm, options.password);
+    auto authenticated = turn_authenticated_request(
+        *socket.value(), server_endpoint, options, realm, nonce, key,
+        [&transport](const std::array<std::uint8_t, 12>&) {
+          TurnRequestSpec spec;
+          spec.type = kTurnAllocate;
+          spec.attributes.emplace_back(kStunAttrRequestedTransport, transport);
+          return spec;
+        },
+        __func__);
+    if (!authenticated) return authenticated.error();
+    response = std::move(authenticated);
+    attributes = parse_stun_attributes(response.value().data.data(),
+                                       response.value().data.size());
+    if (!attributes) return attributes.error();
+  }
+  if (response.value().type != kTurnAllocateSuccess) {
+    const std::string_view failure =
+        find_stun_attribute(attributes.value(), kStunAttrErrorCode);
+    const int failure_code = failure.empty() ? 0 : parse_error_code(failure);
+    return format_error(__func__, "TURN Allocate failed with code " +
+                                      std::to_string(failure_code));
+  }
+  if (key.empty()) {
+    return format_error(__func__, "TURN Allocate succeeded without a challenge");
+  }
+  if (!verify_message_integrity(response.value(), key)) {
+    return format_error(__func__, "TURN Allocate response has a bad integrity");
+  }
+  const std::string_view relayed = find_stun_attribute(
+      attributes.value(), kStunAttrXorRelayedAddress);
+  if (relayed.size() < 8U) {
+    return format_error(__func__, "TURN Allocate response lacks relayed address");
+  }
+  const std::int64_t lifetime =
+      stun_lifetime(find_stun_attribute(attributes.value(), kStunAttrLifetime));
+  if (lifetime <= 0) {
+    return format_error(__func__, "TURN Allocate response lacks a lifetime");
+  }
+
+  TurnSession session;
+  session.impl_ = std::make_unique<Impl>();
+  session.impl_->socket = std::move(socket).take();
+  session.impl_->options = options;
+  session.impl_->realm = realm;
+  session.impl_->nonce = nonce;
+  session.impl_->key = key;
+  session.impl_->allocation.server = server_endpoint;
+  session.impl_->allocation.relayed = decode_stun_address(
+      reinterpret_cast<const std::uint8_t*>(relayed.data()), true,
+      response.value().data.data() + 8U);
+  session.impl_->allocation.username = options.username;
+  session.impl_->allocation.expires_at_ms =
+      now_ms() + std::min<std::int64_t>(lifetime, 86400) * 1000;
+  return session;
+}
+
+const TurnAllocation& TurnSession::allocation() const {
+  static const TurnAllocation empty;
+  return impl_ ? impl_->allocation : empty;
+}
+
+Result<void> TurnSession::allow_peer(const Endpoint& peer) {
+  if (!impl_ || !impl_->socket) {
+    return invalid_error(__func__, "TURN session is not open");
+  }
+  if (encode_xor_address(peer, std::array<std::uint8_t, 12>{}).empty()) {
+    return invalid_error(__func__, "TURN permission supports IPv4 peers only");
+  }
+  const std::string peer_key =
+      peer.host + ":" + std::to_string(peer.port);
+  if (impl_->permissions.count(peer_key) != 0U) return {};
+
+  auto response = turn_authenticated_request(
+      *impl_->socket, impl_->allocation.server, impl_->options, impl_->realm,
+      impl_->nonce, impl_->key,
+      [&peer](const std::array<std::uint8_t, 12>& txid) {
+        TurnRequestSpec spec;
+        spec.type = kTurnCreatePermission;
+        const std::vector<std::uint8_t> address = encode_xor_address(peer, txid);
+        spec.attributes.emplace_back(
+            kStunAttrXorPeerAddress,
+            std::string(reinterpret_cast<const char*>(address.data()),
+                        address.size()));
+        return spec;
+      },
+      __func__);
+  if (!response) return response.error();
+  if (response.value().type != kTurnCreatePermissionSuccess ||
+      !verify_message_integrity(response.value(), impl_->key)) {
+    return format_error(__func__, "TURN CreatePermission was rejected");
+  }
+  impl_->permissions.insert(peer_key);
+  return {};
+}
+
+Result<void> TurnSession::bind_channel(const Endpoint& peer,
+                                       std::uint16_t channel) {
+  if (!impl_ || !impl_->socket) {
+    return invalid_error(__func__, "TURN session is not open");
+  }
+  if (channel < 0x4000U || channel > 0x4FFFU) {
+    return invalid_error(__func__, "TURN channel must be 0x4000..0x4fff");
+  }
+  if (encode_xor_address(peer, std::array<std::uint8_t, 12>{}).empty()) {
+    return invalid_error(__func__, "TURN ChannelBind supports IPv4 peers only");
+  }
+  auto permitted = allow_peer(peer);
+  if (!permitted) return permitted.error();
+  auto response = turn_authenticated_request(
+      *impl_->socket, impl_->allocation.server, impl_->options, impl_->realm,
+      impl_->nonce, impl_->key,
+      [&peer, channel](const std::array<std::uint8_t, 12>& txid) {
+        TurnRequestSpec spec;
+        spec.type = kTurnChannelBind;
+        const std::vector<std::uint8_t> address = encode_xor_address(peer, txid);
+        const std::string channel_value{
+            static_cast<char>(channel >> 8U),
+            static_cast<char>(channel & 0xFFU), 0, 0};
+        spec.attributes.emplace_back(kStunAttrChannelNumber, channel_value);
+        spec.attributes.emplace_back(
+            kStunAttrXorPeerAddress,
+            std::string(reinterpret_cast<const char*>(address.data()),
+                        address.size()));
+        return spec;
+      },
+      __func__);
+  if (!response) return response.error();
+  if (response.value().type != kTurnChannelBindSuccess ||
+      !verify_message_integrity(response.value(), impl_->key)) {
+    return format_error(__func__, "TURN ChannelBind was rejected");
+  }
+  impl_->channels[channel] = peer;
+  return {};
+}
+
+Result<void> TurnSession::send_to(const Endpoint& peer,
+                                  std::string_view payload) {
+  if (!impl_ || !impl_->socket) {
+    return invalid_error(__func__, "TURN session is not open");
+  }
+  auto random = foundation::secure_random_bytes(12U);
+  if (!random || random.value().size() != 12U) {
+    return io_error(__func__, "secure random returned a short transaction id");
+  }
+  std::array<std::uint8_t, 12> txid{};
+  std::copy(random.value().begin(), random.value().end(), txid.begin());
+  const std::vector<std::uint8_t> address = encode_xor_address(peer, txid);
+  if (address.empty()) {
+    return invalid_error(__func__, "TURN Send supports IPv4 peers only");
+  }
+  auto permitted = allow_peer(peer);
+  if (!permitted) return permitted.error();
+  std::vector<std::uint8_t> indication =
+      stun_message(kTurnSendIndication, txid);
+  append_stun_attribute(
+      &indication, kStunAttrXorPeerAddress,
+      std::string_view(reinterpret_cast<const char*>(address.data()),
+                       address.size()));
+  append_stun_attribute(&indication, kStunAttrData, payload);
+  finalize_stun(&indication);
+  auto sent = impl_->socket->send_to(impl_->allocation.server,
+                                     indication.data(), indication.size());
+  if (!sent) return sent.error();
+  return {};
+}
+
+Result<std::optional<TurnData>> TurnSession::receive(int timeout_ms) {
+  if (!impl_ || !impl_->socket) {
+    return invalid_error(__func__, "TURN session is not open");
+  }
+  const std::int64_t deadline = now_ms() + std::max(1, timeout_ms);
+  std::array<char, 4096> buffer{};
+  while (now_ms() < deadline) {
+    Endpoint from;
+    const IoResult received = impl_->socket->receive_from(
+        buffer.data(), buffer.size(),
+        static_cast<int>(std::min<std::int64_t>(deadline - now_ms(), 60000)),
+        &from);
+    if (received.status == IoStatus::kTimeout || received.bytes < 4U) continue;
+    if (!same_endpoint(from, impl_->allocation.server)) continue;
+    const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
+    const std::uint16_t first = read_u16(data);
+    if (first >= 0x4000U && first <= 0x4FFFU) {
+      const std::size_t length = read_u16(data + 2U);
+      if (4U + length > received.bytes) continue;
+      const auto found = impl_->channels.find(first);
+      if (found == impl_->channels.end()) continue;
+      TurnData result;
+      result.peer = found->second;
+      result.payload.assign(buffer.data() + 4U, length);
+      return std::optional<TurnData>(std::move(result));
+    }
+    if (first != kTurnDataIndication || received.bytes < 20U) continue;
+    auto attributes = parse_stun_attributes(data, received.bytes);
+    if (!attributes) continue;
+    const std::string_view address = find_stun_attribute(
+        attributes.value(), kStunAttrXorPeerAddress);
+    const std::string_view payload =
+        find_stun_attribute(attributes.value(), kStunAttrData);
+    if (address.size() < 8U) continue;
+    TurnData result;
+    result.peer = decode_stun_address(
+        reinterpret_cast<const std::uint8_t*>(address.data()), true, data + 8U);
+    result.payload = std::string(payload);
+    return std::optional<TurnData>(std::move(result));
+  }
+  return std::optional<TurnData>{};
+}
+
+Result<void> TurnSession::refresh(std::int64_t lifetime_seconds) {
+  if (!impl_ || !impl_->socket) {
+    return invalid_error(__func__, "TURN session is not open");
+  }
+  const std::string lifetime = lifetime_attribute(lifetime_seconds);
+  if (lifetime.empty()) {
+    return invalid_error(__func__, "TURN lifetime is out of range");
+  }
+  auto response = turn_authenticated_request(
+      *impl_->socket, impl_->allocation.server, impl_->options, impl_->realm,
+      impl_->nonce, impl_->key,
+      [&lifetime](const std::array<std::uint8_t, 12>&) {
+        TurnRequestSpec spec;
+        spec.type = kTurnRefresh;
+        spec.attributes.emplace_back(kStunAttrLifetime, lifetime);
+        return spec;
+      },
+      __func__);
+  if (!response) return response.error();
+  if (response.value().type != kTurnRefreshSuccess ||
+      !verify_message_integrity(response.value(), impl_->key)) {
+    return format_error(__func__, "TURN Refresh was rejected");
+  }
+  if (lifetime_seconds > 0) {
+    impl_->allocation.expires_at_ms =
+        now_ms() + std::min<std::int64_t>(lifetime_seconds, 86400) * 1000;
+  }
+  return {};
+}
 
 Result<NatBinding> discover_nat_binding(const Endpoint& stun_server,
                                         int timeout_ms) {

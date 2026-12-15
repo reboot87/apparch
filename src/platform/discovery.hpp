@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -33,6 +34,56 @@ struct NatBinding {
 // timeout bounds the whole exchange, including retransmission-free waiting.
 foundation::Result<NatBinding> discover_nat_binding(
     const Endpoint& stun_server, int timeout_ms);
+
+struct TurnOptions {
+  std::string username;
+  std::string password;
+  int timeout_ms = 5000;
+  std::int64_t lifetime_seconds = 600;
+};
+
+struct TurnAllocation {
+  Endpoint server;
+  Endpoint relayed;
+  std::string username;
+  std::int64_t expires_at_ms = 0;  // steady-clock deadline
+};
+
+struct TurnData {
+  Endpoint peer;
+  std::string payload;
+};
+
+// Minimal RFC 8656 TURN client over UDP. Only IPv4 peer addresses, UDP relay
+// transport, long-term credentials, CreatePermission, Send/Data Indications
+// and ChannelData are implemented. Send Indications are unauthenticated by
+// design, so peers must secure application payloads themselves.
+class TurnSession final {
+ public:
+  ~TurnSession();
+  TurnSession(TurnSession&&) noexcept;
+  TurnSession& operator=(TurnSession&&) noexcept;
+
+  static foundation::Result<TurnSession> allocate(const Endpoint& server,
+                                                  const TurnOptions& options);
+
+  const TurnAllocation& allocation() const;
+  // Installs a short-term peer permission. bind_channel() and send_to() call
+  // this automatically, so callers only need it when expecting unsolicited
+  // Data Indications from a peer before sending anything to that peer.
+  foundation::Result<void> allow_peer(const Endpoint& peer);
+  foundation::Result<void> bind_channel(const Endpoint& peer,
+                                        std::uint16_t channel);
+  foundation::Result<void> send_to(const Endpoint& peer,
+                                   std::string_view payload);
+  foundation::Result<std::optional<TurnData>> receive(int timeout_ms);
+  foundation::Result<void> refresh(std::int64_t lifetime_seconds);
+
+ private:
+  TurnSession();
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 // Sends small UDP keep-alives to `peer` for roughly `duration_ms`, receiving
 // and discarding anything that arrives so the local NAT mapping stays warm.

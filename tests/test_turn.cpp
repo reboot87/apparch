@@ -1,0 +1,493 @@
+// Minimal RFC 8656 TURN client exercised against a local fake relay.
+// The fake server enforces the parts that matter for real interoperability:
+// a fresh transaction id for the authenticated Allocate, long-term credentials
+// on every authenticated request, and a Stale Nonce retry.
+#include "support/test_helpers.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "foundation/diagnostics/test.hpp"
+#include "foundation/text/checksum.hpp"
+#include "platform/discovery.hpp"
+
+namespace {
+
+using apparch::platform::Endpoint;
+using apparch::platform::IoStatus;
+using apparch::platform::TurnOptions;
+using apparch::platform::TurnSession;
+using apparch::platform::UdpSocket;
+
+constexpr std::uint16_t kAllocate = 0x0003U;
+constexpr std::uint16_t kAllocateSuccess = 0x0103U;
+constexpr std::uint16_t kRefresh = 0x0004U;
+constexpr std::uint16_t kRefreshSuccess = 0x0104U;
+constexpr std::uint16_t kCreatePermission = 0x0008U;
+constexpr std::uint16_t kCreatePermissionSuccess = 0x0108U;
+constexpr std::uint16_t kChannelBind = 0x0009U;
+constexpr std::uint16_t kChannelBindSuccess = 0x0109U;
+constexpr std::uint16_t kSendIndication = 0x0016U;
+constexpr std::uint16_t kDataIndication = 0x0017U;
+constexpr std::uint16_t kAttrUsername = 0x0006U;
+constexpr std::uint16_t kAttrMessageIntegrity = 0x0008U;
+constexpr std::uint16_t kAttrErrorCode = 0x0009U;
+constexpr std::uint16_t kAttrChannelNumber = 0x000CU;
+constexpr std::uint16_t kAttrLifetime = 0x000DU;
+constexpr std::uint16_t kAttrXorPeerAddress = 0x0012U;
+constexpr std::uint16_t kAttrData = 0x0013U;
+constexpr std::uint16_t kAttrRealm = 0x0014U;
+constexpr std::uint16_t kAttrNonce = 0x0015U;
+constexpr std::uint16_t kAttrXorRelayedAddress = 0x0016U;
+constexpr std::uint16_t kAttrRequestedTransport = 0x0019U;
+constexpr std::array<std::uint8_t, 4> kMagic{0x21U, 0x12U, 0xA4U, 0x42U};
+
+constexpr char kRealm[] = "example.org";
+constexpr char kUsername[] = "alice";
+constexpr char kPassword[] = "secret";
+constexpr char kFirstNonce[] = "nonce-1";
+constexpr char kSecondNonce[] = "nonce-2";
+
+std::uint16_t read_u16(const std::uint8_t* data) {
+  return static_cast<std::uint16_t>(
+      (static_cast<std::uint16_t>(data[0]) << 8U) | data[1]);
+}
+
+void write_u16(std::uint8_t* data, std::uint16_t value) {
+  data[0] = static_cast<std::uint8_t>(value >> 8U);
+  data[1] = static_cast<std::uint8_t>(value & 0xFFU);
+}
+
+std::vector<std::uint8_t> message(
+    std::uint16_t type,
+    const std::array<std::uint8_t, 12>& transaction_id) {
+  std::vector<std::uint8_t> out(20U, 0U);
+  write_u16(out.data(), type);
+  std::copy(kMagic.begin(), kMagic.end(), out.begin() + 4U);
+  std::copy(transaction_id.begin(), transaction_id.end(), out.begin() + 8U);
+  return out;
+}
+
+void append_attribute(std::vector<std::uint8_t>* out, std::uint16_t type,
+                      std::string_view value) {
+  out->push_back(0U);
+  out->push_back(0U);
+  write_u16(out->data() + out->size() - 2U, type);
+  out->push_back(0U);
+  out->push_back(0U);
+  write_u16(out->data() + out->size() - 2U,
+            static_cast<std::uint16_t>(value.size()));
+  const std::size_t begin = out->size();
+  out->insert(out->end(), value.begin(), value.end());
+  while ((out->size() - begin) % 4U != 0U) out->push_back(0U);
+}
+
+std::string long_term_key() {
+  const std::string material =
+      std::string(kUsername) + ":" + kRealm + ":" + kPassword;
+  const apparch::foundation::Md5Digest digest =
+      apparch::foundation::md5(material);
+  return std::string(reinterpret_cast<const char*>(digest.bytes.data()),
+                     digest.bytes.size());
+}
+
+void sign(std::vector<std::uint8_t>* out, std::string_view key) {
+  write_u16(out->data() + 2U,
+            static_cast<std::uint16_t>(out->size() - 20U + 24U));
+  const apparch::foundation::Sha1Digest mac = apparch::foundation::hmac_sha1(
+      key, std::string_view(reinterpret_cast<const char*>(out->data()),
+                            out->size()));
+  append_attribute(out, kAttrMessageIntegrity,
+                   std::string_view(
+                       reinterpret_cast<const char*>(mac.bytes.data()),
+                       mac.bytes.size()));
+}
+
+struct Attribute {
+  std::uint16_t type = 0U;
+  std::size_t offset = 0U;
+  std::string_view value;
+};
+
+std::vector<Attribute> attributes(const std::uint8_t* data, std::size_t size) {
+  std::vector<Attribute> result;
+  std::size_t offset = 20U;
+  while (offset + 4U <= size) {
+    const std::uint16_t type = read_u16(data + offset);
+    const std::size_t length = read_u16(data + offset + 2U);
+    offset += 4U;
+    if (length > size - offset) break;
+    result.push_back({type, offset - 4U,
+                      std::string_view(
+                          reinterpret_cast<const char*>(data + offset),
+                          length)});
+    const std::size_t padded = (length + 3U) & ~std::size_t{3U};
+    if (padded > size - offset) break;
+    offset += padded;
+  }
+  return result;
+}
+
+std::string_view find(const std::vector<Attribute>& list,
+                      std::uint16_t type) {
+  for (const Attribute& attribute : list) {
+    if (attribute.type == type) return attribute.value;
+  }
+  return {};
+}
+
+std::size_t integrity_offset(const std::vector<Attribute>& list) {
+  for (const Attribute& attribute : list) {
+    if (attribute.type == kAttrMessageIntegrity) return attribute.offset;
+  }
+  return 0U;
+}
+
+bool verify(const std::uint8_t* data, std::size_t size,
+            const std::vector<Attribute>& list, std::string_view key) {
+  const std::size_t offset = integrity_offset(list);
+  if (offset == 0U || offset + 24U > size) return false;
+  std::vector<std::uint8_t> input(data, data + offset);
+  write_u16(input.data() + 2U,
+            static_cast<std::uint16_t>(offset - 20U + 24U));
+  const apparch::foundation::Sha1Digest expected =
+      apparch::foundation::hmac_sha1(
+          key, std::string_view(reinterpret_cast<const char*>(input.data()),
+                                input.size()));
+  return std::memcmp(expected.bytes.data(), data + offset + 4U,
+                     expected.bytes.size()) == 0;
+}
+
+bool has_credentials(const std::vector<Attribute>& list,
+                     std::string_view nonce) {
+  return find(list, kAttrUsername) == std::string_view(kUsername) &&
+         find(list, kAttrRealm) == std::string_view(kRealm) &&
+         find(list, kAttrNonce) == nonce && integrity_offset(list) != 0U;
+}
+
+std::string error_code(int code, std::string_view reason) {
+  std::string value(4U, '\0');
+  value[2] = static_cast<char>(code / 100);
+  value[3] = static_cast<char>(code % 100);
+  value.append(reason);
+  return value;
+}
+
+std::string lifetime_attribute(std::uint32_t seconds) {
+  std::string value(4U, '\0');
+  value[0] = static_cast<char>((seconds >> 24U) & 0xFFU);
+  value[1] = static_cast<char>((seconds >> 16U) & 0xFFU);
+  value[2] = static_cast<char>((seconds >> 8U) & 0xFFU);
+  value[3] = static_cast<char>(seconds & 0xFFU);
+  return value;
+}
+
+Endpoint decode_xor_address(std::string_view value,
+                            const std::uint8_t* transaction_id) {
+  Endpoint endpoint;
+  if (value.size() < 8U || value[1] != 1) return endpoint;
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(value.data());
+  endpoint.port = static_cast<std::uint16_t>(
+      read_u16(bytes + 2U) ^
+      (static_cast<std::uint16_t>(kMagic[0]) << 8U | kMagic[1]));
+  for (std::size_t i = 0U; i < 4U; ++i) {
+    if (i > 0U) endpoint.host += '.';
+    endpoint.host +=
+        std::to_string(static_cast<unsigned>(bytes[4U + i] ^ kMagic[i]));
+  }
+  (void)transaction_id;
+  return endpoint;
+}
+
+std::string xor_address(const Endpoint& endpoint,
+                        const std::array<std::uint8_t, 12>& transaction_id) {
+  std::array<unsigned, 4> parts{};
+  std::size_t part = 0U;
+  std::size_t begin = 0U;
+  while (part < 4U && begin <= endpoint.host.size()) {
+    const std::size_t dot = endpoint.host.find('.', begin);
+    const std::string segment = endpoint.host.substr(
+        begin, dot == std::string::npos ? std::string::npos : dot - begin);
+    parts[part++] = static_cast<unsigned>(std::stoul(segment));
+    if (dot == std::string::npos) break;
+    begin = dot + 1U;
+  }
+  std::string value(8U, '\0');
+  value[1] = 1;
+  const std::uint16_t port = static_cast<std::uint16_t>(
+      endpoint.port ^
+      (static_cast<std::uint16_t>(kMagic[0]) << 8U | kMagic[1]));
+  write_u16(reinterpret_cast<std::uint8_t*>(&value[2U]), port);
+  for (std::size_t i = 0U; i < 4U; ++i) {
+    value[4U + i] = static_cast<char>(static_cast<std::uint8_t>(parts[i]) ^
+                                      kMagic[i]);
+  }
+  (void)transaction_id;
+  return value;
+}
+
+struct FakeTurnState {
+  std::atomic<bool> done{false};
+  std::atomic<bool> transaction_id_reused{false};
+};
+
+void send_message(UdpSocket& socket, const Endpoint& to,
+                  const std::vector<std::uint8_t>& data) {
+  const auto sent = socket.send_to(to, data.data(), data.size());
+  if (!sent.ok() || sent.value() != data.size()) {
+    APPARCH_CHECK(false);
+  }
+}
+
+void serve_turn(UdpSocket& socket, FakeTurnState& state) {
+  const std::string key = long_term_key();
+  std::array<std::uint8_t, 12> initial_txid{};
+  bool have_initial = false;
+  std::string_view nonce(kFirstNonce);
+  bool stale_sent = false;
+  std::string permitted_peer;
+  std::uint16_t bound_channel = 0U;
+
+  while (!state.done.load()) {
+    std::array<char, 1500> buffer{};
+    Endpoint from;
+    const auto received =
+        socket.receive_from(buffer.data(), buffer.size(), 100, &from);
+    if (received.status != IoStatus::kOk || received.bytes < 20U) continue;
+    const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
+    const std::uint16_t type = read_u16(data);
+    std::array<std::uint8_t, 12> txid{};
+    std::copy(data + 8U, data + 20U, txid.begin());
+    const std::vector<Attribute> list =
+        attributes(data, received.bytes);
+
+    if (type == kAllocate) {
+      if (integrity_offset(list) == 0U) {
+        if (have_initial) {
+          state.transaction_id_reused.store(
+              std::equal(txid.begin(), txid.end(), initial_txid.begin()));
+        } else {
+          initial_txid = txid;
+          have_initial = true;
+        }
+        std::vector<std::uint8_t> response =
+            message(0x0113U, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(401, "Unauthorized"));
+        append_attribute(&response, kAttrRealm, kRealm);
+        append_attribute(&response, kAttrNonce, nonce);
+        send_message(socket, from, response);
+        continue;
+      }
+      if (!verify(data, received.bytes, list, key) ||
+          !has_credentials(list, nonce) ||
+          find(list, kAttrRequestedTransport).size() < 4U) {
+        std::vector<std::uint8_t> response = message(0x0113U, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(400, "Bad Request"));
+        send_message(socket, from, response);
+        continue;
+      }
+      if (have_initial) {
+        state.transaction_id_reused.store(
+            std::equal(txid.begin(), txid.end(), initial_txid.begin()));
+      }
+      std::vector<std::uint8_t> response = message(kAllocateSuccess, txid);
+      append_attribute(&response, kAttrXorRelayedAddress,
+                       xor_address({"198.51.100.10", 50001U}, txid));
+      append_attribute(&response, kAttrLifetime, lifetime_attribute(600U));
+      append_attribute(&response, kAttrRealm, kRealm);
+      append_attribute(&response, kAttrNonce, nonce);
+      sign(&response, key);
+      send_message(socket, from, response);
+      continue;
+    }
+
+    if (type == kCreatePermission) {
+      const std::string_view peer = find(list, kAttrXorPeerAddress);
+      if (!verify(data, received.bytes, list, key) ||
+          !has_credentials(list, nonce) || peer.size() < 8U) {
+        std::vector<std::uint8_t> response = message(0x0118U, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(400, "Bad Request"));
+        send_message(socket, from, response);
+        continue;
+      }
+      permitted_peer.assign(peer);
+      std::vector<std::uint8_t> response =
+          message(kCreatePermissionSuccess, txid);
+      sign(&response, key);
+      send_message(socket, from, response);
+      continue;
+    }
+
+    if (type == kChannelBind) {
+      const std::string_view peer = find(list, kAttrXorPeerAddress);
+      if (!verify(data, received.bytes, list, key) ||
+          !has_credentials(list, nonce) || peer.size() < 8U ||
+          peer != std::string_view(permitted_peer)) {
+        std::vector<std::uint8_t> response = message(0x0119U, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(400, "Bad Request"));
+        send_message(socket, from, response);
+        continue;
+      }
+      if (!stale_sent) {
+        stale_sent = true;
+        nonce = kSecondNonce;
+        std::vector<std::uint8_t> response = message(0x0119U, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(438, "Stale Nonce"));
+        append_attribute(&response, kAttrNonce, nonce);
+        sign(&response, key);
+        send_message(socket, from, response);
+        continue;
+      }
+      const std::string_view channel = find(list, kAttrChannelNumber);
+      if (channel.size() >= 2U) {
+        bound_channel = read_u16(
+            reinterpret_cast<const std::uint8_t*>(channel.data()));
+      }
+      std::vector<std::uint8_t> response =
+          message(kChannelBindSuccess, txid);
+      sign(&response, key);
+      send_message(socket, from, response);
+      continue;
+    }
+
+    if (type == kRefresh) {
+      if (!verify(data, received.bytes, list, key) ||
+          !has_credentials(list, nonce)) {
+        std::vector<std::uint8_t> response = message(0x0114U, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(400, "Bad Request"));
+        send_message(socket, from, response);
+        continue;
+      }
+      std::vector<std::uint8_t> response = message(kRefreshSuccess, txid);
+      append_attribute(&response, kAttrLifetime, lifetime_attribute(300U));
+      sign(&response, key);
+      send_message(socket, from, response);
+      continue;
+    }
+
+    if (type == kSendIndication) {
+      const std::string_view peer = find(list, kAttrXorPeerAddress);
+      const std::string_view payload = find(list, kAttrData);
+      if (peer.size() < 8U || peer != std::string_view(permitted_peer)) {
+        continue;
+      }
+      const Endpoint peer_endpoint = decode_xor_address(peer, data + 8U);
+      if (bound_channel != 0U) {
+        std::vector<std::uint8_t> channel_data;
+        channel_data.push_back(static_cast<std::uint8_t>(bound_channel >> 8U));
+        channel_data.push_back(
+            static_cast<std::uint8_t>(bound_channel & 0xFFU));
+        channel_data.push_back(0U);
+        channel_data.push_back(0U);
+        write_u16(&channel_data[2U],
+                  static_cast<std::uint16_t>(payload.size()));
+        channel_data.insert(channel_data.end(), payload.begin(),
+                            payload.end());
+        send_message(socket, from, channel_data);
+      } else {
+        const std::array<std::uint8_t, 12> zero_txid{};
+        std::vector<std::uint8_t> indication =
+            message(kDataIndication, zero_txid);
+        append_attribute(&indication, kAttrXorPeerAddress,
+                         xor_address(peer_endpoint, zero_txid));
+        append_attribute(&indication, kAttrData, payload);
+        send_message(socket, from, indication);
+      }
+    }
+  }
+}
+
+struct ServerGuard {
+  FakeTurnState& state;
+  std::thread& thread;
+
+  ~ServerGuard() {
+    state.done.store(true);
+    if (thread.joinable()) thread.join();
+  }
+};
+
+}  // namespace
+
+APPARCH_TEST_CASE("TURN client relays indications and channel data") {
+  auto created = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  auto server_socket = std::move(created).take();
+
+  Endpoint server;
+  server.host = "127.0.0.1";
+  server.port = server_socket->port();
+
+  FakeTurnState state;
+  std::thread server_thread([&] { serve_turn(*server_socket, state); });
+  ServerGuard guard{state, server_thread};
+
+  TurnOptions options;
+  options.username = kUsername;
+  options.password = kPassword;
+  options.timeout_ms = 1000;
+  auto allocated = TurnSession::allocate(server, options);
+  APPARCH_CHECK(allocated.ok());
+  if (!allocated.ok()) return;
+  TurnSession session = std::move(allocated).take();
+
+  APPARCH_CHECK_EQ(session.allocation().relayed.host, std::string("198.51.100.10"));
+  APPARCH_CHECK_EQ(session.allocation().relayed.port,
+                   static_cast<std::uint16_t>(50001));
+  APPARCH_CHECK(session.allocation().expires_at_ms > 0);
+
+  Endpoint peer;
+  peer.host = "203.0.113.20";
+  peer.port = 60000U;
+
+  APPARCH_CHECK(session.send_to(peer, "via-indication").ok());
+  auto indication = session.receive(1000);
+  APPARCH_CHECK(indication.ok());
+  if (indication.ok()) {
+    APPARCH_CHECK(indication.value().has_value());
+    if (indication.value().has_value()) {
+      APPARCH_CHECK_EQ(indication.value()->payload,
+                       std::string("via-indication"));
+      APPARCH_CHECK_EQ(indication.value()->peer.host, peer.host);
+      APPARCH_CHECK_EQ(indication.value()->peer.port, peer.port);
+    }
+  }
+
+  APPARCH_CHECK(session.bind_channel(peer, 0x4001U).ok());
+  APPARCH_CHECK(session.send_to(peer, "via-channel").ok());
+  auto channel_data = session.receive(1000);
+  APPARCH_CHECK(channel_data.ok());
+  if (channel_data.ok()) {
+    APPARCH_CHECK(channel_data.value().has_value());
+    if (channel_data.value().has_value()) {
+      APPARCH_CHECK_EQ(channel_data.value()->payload,
+                       std::string("via-channel"));
+      APPARCH_CHECK_EQ(channel_data.value()->peer.host, peer.host);
+    }
+  }
+
+  APPARCH_CHECK(session.refresh(300).ok());
+  APPARCH_CHECK(!state.transaction_id_reused.load());
+}
+
+APPARCH_TEST_CASE("TURN client rejects missing credentials") {
+  TurnOptions options;
+  auto missing = TurnSession::allocate({"127.0.0.1", 3478U}, options);
+  APPARCH_CHECK(!missing.ok());
+}
