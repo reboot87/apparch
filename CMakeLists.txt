@@ -157,6 +157,8 @@ add_executable(apparch_tests
   tests/test_proxy.cpp
   tests/test_discovery.cpp
   tests/test_turn.cpp
+  tests/test_rtp.cpp
+  tests/test_net_player.cpp
   tests/test_net_media.cpp
   tests/test_remote_store.cpp
   tests/test_remote_store_server.cpp

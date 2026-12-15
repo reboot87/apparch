@@ -84,6 +84,12 @@ class MediaPlayer final {
       const std::filesystem::path& path,
       const platform::MediaSourceOptions& options = {});
 
+  // Installs an already-created source (for example a live RTP source). The
+  // player still owns it and creates the platform audio output, treating an
+  // unavailable output as audio-free playback rather than an error.
+  foundation::Result<void> open(std::unique_ptr<platform::MediaSource> source,
+                                std::string name);
+
   foundation::Result<void> play();
   void pause();
   void stop();

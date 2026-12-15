@@ -55,6 +55,8 @@ add_library(apparch_platform STATIC
   discovery.cpp
   http.cpp
   net_media.cpp
+  rtp.cpp
+  net_player.cpp
   proxy.cpp
   remote_store.cpp
   remote_store_server.cpp

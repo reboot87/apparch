@@ -452,6 +452,23 @@ foundation::Result<void> MediaPlayer::open(
     return foundation::Result<void>(opened.error());
   }
 
+  // u8string(), not string(): on Windows the latter returns the active code
+  // page, while every consumer of PlayerView::media_name (and the logger)
+  // expects UTF-8. A Chinese file name would otherwise reach the view as
+  // mojibake.
+  return open(std::move(opened.value()), path.filename().u8string());
+}
+
+foundation::Result<void> MediaPlayer::open(
+    std::unique_ptr<platform::MediaSource> source, std::string name) {
+  if (source == nullptr) {
+    const foundation::Error error(
+        foundation::ErrorCode::kInvalidArgument,
+        "MediaPlayer::open: source must not be null");
+    impl_->fail(error);
+    return foundation::Result<void>(error);
+  }
+
   std::unique_ptr<platform::AudioOutput> audio;
   foundation::Result<std::unique_ptr<platform::AudioOutput>> created =
       platform::AudioOutput::create();
@@ -462,12 +479,7 @@ foundation::Result<void> MediaPlayer::open(
     return foundation::Result<void>(created.error());
   }
 
-  // u8string(), not string(): on Windows the latter returns the active code
-  // page, while every consumer of PlayerView::media_name (and the logger)
-  // expects UTF-8. A Chinese file name would otherwise reach the view as
-  // mojibake.
-  impl_->install(std::move(opened.value()), std::move(audio),
-                 path.filename().u8string());
+  impl_->install(std::move(source), std::move(audio), std::move(name));
   return foundation::Result<void>();
 }
 
