@@ -50,6 +50,7 @@ add_library(apparch_foundation STATIC
   ${APPARCH_LOG_SOURCE}
   diagnostics/log_registry.cpp
   diagnostics/metrics.cpp
+  diagnostics/metrics_export.cpp
   text/format.cpp
   text/json_common.cpp
   text/glob.cpp

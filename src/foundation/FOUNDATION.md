@@ -66,7 +66,8 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 | `diagnostics/log_spdlog.cpp` | spdlog 后端适配器 |
 | `diagnostics/event.hpp` | 线程安全 `Event` / `ScopedConnection` |
 | `diagnostics/test.hpp` | 轻量自测框架(`APPARCH_TEST_CASE`)，内部全局注册表是 **test-only 例外** |
-| `diagnostics/metrics.hpp` | `MetricsRegistry` 显式实例：increment/set/get/snapshot |
+| `diagnostics/metrics.hpp` | `MetricsRegistry` 显式实例：increment/set/get/snapshot（Snapshot 带 counter/gauge 类型） |
+| `diagnostics/metrics_export.hpp` | Prometheus 文本 exposition / OpenTelemetry OTLP JSON 导出 |
 | `diagnostics/stopwatch.hpp` | RAII 计时器(新) |
 
 ## 约定
