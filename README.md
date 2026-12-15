@@ -89,6 +89,7 @@ ctest --test-dir <build-dir> --output-on-failure
 ```
 
 - `apparch_tests` 是主测试二进制，按模块拆成多个 translation unit。
+- `tests/test_fuzz_stress.cpp` 提供确定性 fuzz smoke（随机/变异输入覆盖协议、HTTP URL/Cookie、multipart、PAC、媒体包、服务公告解析）和长连接压力测试（250 次 HTTP keep-alive 请求、1000 次 TCP 往返、4096 包乱序/重复媒体流）；不是 libFuzzer 目标，但每次 CI 都跑且可复现。
 - `apparch_crash_tests` 单独验证真实崩溃转储与报告生成。
 - 插件测试使用 `build/<preset>/plugins` 下的有效插件与错误 ABI 夹具。
 - 符号归档写入 `build/<preset>/symbols/manifest.json`，CI 按平台/架构上传。
