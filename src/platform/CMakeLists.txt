@@ -41,6 +41,14 @@ else()
   set(APPARCH_TLS_SOURCE detail/tls_null.cpp)
 endif()
 
+# DTLS needs OpenSSL's DTLS state machine. SChannel and no-TLS builds link the
+# explicit-failure adapter so callers get kNotConfigured instead of plaintext.
+if(APPARCH_TLS_OPENSSL)
+  set(APPARCH_DTLS_SOURCE dtls_openssl.cpp)
+else()
+  set(APPARCH_DTLS_SOURCE dtls_null.cpp)
+endif()
+
 add_library(apparch_platform STATIC
   file_kv_store.cpp
   store_factory.cpp
@@ -52,6 +60,7 @@ add_library(apparch_platform STATIC
   socket.cpp
   secret_store.cpp
   ${APPARCH_TLS_SOURCE}
+  ${APPARCH_DTLS_SOURCE}
   media_source.cpp
   audio_output.cpp
 )

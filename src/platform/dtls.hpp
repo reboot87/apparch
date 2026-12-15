@@ -1,0 +1,84 @@
+#pragma once
+
+// Datagram TLS session over an existing UdpSocket.
+//
+// The OpenSSL backend implements DTLS 1.2 client/server handshakes and record
+// protection over a caller-owned UDP socket. The SChannel and no-TLS builds
+// return kNotConfigured from connect()/accept() rather than silently sending
+// plaintext. This is a session API, not a reliability layer: application
+// messages are still datagrams and must fit the DTLS MTU (the backend caps
+// records at 1200 bytes by default).
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include "foundation/core/result.hpp"
+#include "platform/socket.hpp"
+
+namespace apparch::platform {
+
+enum class DtlsMode { kClient, kServer };
+
+struct DtlsOptions {
+  // Client: verify the server chain and server_name. Server: verify a client
+  // chain when request_client_cert is set. Disable only for local fixtures.
+  bool verify_peer = true;
+  // Client host-name check / SNI. Empty means no explicit host-name check.
+  std::string server_name;
+  // Server: require a client certificate (and verify it if verify_peer).
+  bool request_client_cert = false;
+  std::string ca_file;
+  std::string ca_certificate_pem;
+  std::string cert_file;
+  std::string key_file;
+  std::string certificate_pem;
+  std::string private_key_pem;
+  int handshake_timeout_ms = 5000;
+};
+
+// True when a real DTLS backend was compiled in.
+bool dtls_available() noexcept;
+const char* dtls_backend_name() noexcept;
+
+class DtlsSession final {
+ public:
+  DtlsSession();
+  ~DtlsSession();
+
+  DtlsSession(const DtlsSession&) = delete;
+  DtlsSession& operator=(const DtlsSession&) = delete;
+  DtlsSession(DtlsSession&&) noexcept;
+  DtlsSession& operator=(DtlsSession&&) noexcept;
+
+  // Client handshake to a known peer endpoint. The socket must stay alive and
+  // remain bound for the session lifetime.
+  foundation::Result<void> connect(UdpSocket& socket, const Endpoint& peer,
+                                   const DtlsOptions& options);
+
+  // Server handshake: waits for a ClientHello from any source on the socket,
+  // records that peer, and completes the handshake.
+  foundation::Result<void> accept(UdpSocket& socket,
+                                  const DtlsOptions& options);
+
+  // Sends one application datagram through SSL_write. Payloads larger than the
+  // configured MTU are rejected rather than fragmented.
+  foundation::Result<void> send(std::string_view payload);
+
+  // Receives one application datagram. Empty optional means timeout; a closed
+  // or failed session returns an error.
+  foundation::Result<std::optional<std::string>> receive(int timeout_ms);
+
+  bool peer_certificate_present() const noexcept;
+  bool open() const noexcept;
+  Endpoint peer() const;
+  void close();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace apparch::platform

@@ -158,6 +158,7 @@ add_executable(apparch_tests
   tests/test_discovery.cpp
   tests/test_net_media.cpp
   tests/test_remote_store.cpp
+  tests/test_dtls.cpp
   tests/test_auth.cpp
   tests/test_web_auth.cpp
   tests/test_web_ui.cpp)
