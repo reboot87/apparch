@@ -5,9 +5,10 @@
 // STUN Binding discovery follows RFC 5389 for IPv4/IPv6 MAPPED-ADDRESS and
 // XOR-MAPPED-ADDRESS. UDP hole punching only sends keep-alives to a peer's
 // observed endpoint; it cannot defeat symmetric NAT and never relays traffic.
-// Service discovery is a small authenticated-by-network-scope UDP announcement
-// protocol: it has no encryption or signing, so callers must restrict it to a
-// trusted LAN/VPN or their own overlay.
+// Service discovery carries optional HMAC-SHA-256 announcements: a shared
+// secret gives authentication, timestamp skew checks and nonce replay
+// suppression, but payloads are still cleartext and need a trusted LAN/VPN or
+// an encrypted overlay when confidentiality matters.
 
 #include <cstdint>
 #include <memory>
@@ -52,14 +53,29 @@ struct ServiceInfo {
   Endpoint endpoint;     // where peers should connect
   std::vector<ServiceAttribute> attributes;
   std::int64_t expires_at_ms = 0;  // steady-clock deadline, 0 = unknown
+  // Set only on signed announcements: Unix millisecond timestamp and the
+  // random nonce used by ServiceDiscovery for replay suppression.
+  std::int64_t signed_at_ms = 0;
+  std::string nonce;
+};
+
+// Empty shared_secret keeps the legacy unsigned protocol. When set, both
+// encode and decode require HMAC-SHA-256, a fresh Unix timestamp and a nonce;
+// ServiceDiscovery additionally drops repeated nonces within replay_window_ms.
+struct ServiceDiscoverySecurity {
+  std::string shared_secret;
+  std::int64_t max_clock_skew_ms = 5LL * 60LL * 1000LL;
+  std::int64_t replay_window_ms = 10LL * 60LL * 1000LL;
 };
 
 // Encodes/decodes one discovery datagram. Exposed for tests and for callers
 // that want to carry announcements over another transport.
-std::string encode_service_announcement(const ServiceInfo& info,
-                                        int ttl_seconds);
+std::string encode_service_announcement(
+    const ServiceInfo& info, int ttl_seconds,
+    std::string_view shared_secret = {});
 foundation::Result<ServiceInfo> decode_service_announcement(
-    std::string_view datagram);
+    std::string_view datagram, std::string_view shared_secret = {},
+    std::int64_t max_clock_skew_ms = 5LL * 60LL * 1000LL);
 
 class ServiceDiscovery final {
  public:
@@ -75,18 +91,22 @@ class ServiceDiscovery final {
   // be unicast peers or the subnet broadcast address; the socket enables
   // SO_BROADCAST so broadcast targets work on all supported platforms.
   static foundation::Result<ServiceDiscovery> create(
-      const Endpoint& bind, std::vector<Endpoint> targets = {});
+      const Endpoint& bind, std::vector<Endpoint> targets = {},
+      ServiceDiscoverySecurity security = {});
 
   void set_targets(std::vector<Endpoint> targets);
   const std::vector<Endpoint>& targets() const;
+  void set_security(ServiceDiscoverySecurity security);
+  const ServiceDiscoverySecurity& security() const;
   std::uint16_t port() const noexcept;
 
   // Publishes one announcement to every target. `ttl_seconds` is carried in
   // the datagram and used by receivers to expire stale entries.
   foundation::Result<void> announce(const ServiceInfo& info, int ttl_seconds);
 
-  // Reads available datagrams until `timeout_ms` elapses. Malformed or
-  // already-expired datagrams are ignored rather than failing the poll.
+  // Reads available datagrams until `timeout_ms` elapses. Malformed,
+  // already-expired, wrongly signed and replayed datagrams are ignored rather
+  // than failing the poll.
   foundation::Result<std::size_t> poll(int timeout_ms);
 
   // Removes expired entries. A service filter of empty string returns all.

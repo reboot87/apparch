@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "foundation/system/random.hpp"
+#include "foundation/text/checksum.hpp"
 #include "foundation/text/json.hpp"
 #include "foundation/text/string.hpp"
 
@@ -31,6 +33,7 @@ constexpr std::uint16_t kStunAttrMappedAddress = 0x0001U;
 constexpr std::uint16_t kStunAttrXorMappedAddress = 0x0020U;
 constexpr std::uint16_t kStunAttrSoftware = 0x8022U;
 constexpr char kDiscoveryType[] = "apparch.service";
+constexpr char kDiscoveryAlg[] = "hmac-sha256";
 
 Error invalid_error(const char* function, std::string text) {
   return Error(ErrorCode::kInvalidArgument,
@@ -50,6 +53,29 @@ std::int64_t now_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+std::int64_t now_unix_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+char hex_digit(unsigned value) noexcept {
+  return value < 10U ? static_cast<char>('0' + value)
+                     : static_cast<char>('a' + (value - 10U));
+}
+
+std::string random_hex(std::size_t byte_count) {
+  auto bytes = foundation::secure_random_bytes(byte_count);
+  if (!bytes || bytes.value().size() != byte_count) return {};
+  std::string out;
+  out.reserve(byte_count * 2U);
+  for (const std::uint8_t byte : bytes.value()) {
+    out.push_back(hex_digit(byte >> 4U));
+    out.push_back(hex_digit(byte & 0x0FU));
+  }
+  return out;
 }
 
 std::uint16_t read_u16(const std::uint8_t* data) {
@@ -217,8 +243,9 @@ Result<void> punch_udp_endpoint(UdpSocket& socket, const Endpoint& peer,
   return {};
 }
 
-std::string encode_service_announcement(const ServiceInfo& info,
-                                        int ttl_seconds) {
+Result<std::string> encode_announcement(const ServiceInfo& info,
+                                        int ttl_seconds,
+                                        std::string_view shared_secret) {
   foundation::JsonValue root = foundation::JsonValue::object();
   root.set("type", foundation::JsonValue(kDiscoveryType));
   root.set("version", foundation::JsonValue(1));
@@ -234,10 +261,32 @@ std::string encode_service_announcement(const ServiceInfo& info,
     attributes.set(attribute.key, foundation::JsonValue(attribute.value));
   }
   root.set("attributes", std::move(attributes));
+  if (!shared_secret.empty()) {
+    const std::string nonce = random_hex(16U);
+    if (nonce.empty()) {
+      return io_error(__func__, "secure random failed for discovery nonce");
+    }
+    root.set("alg", foundation::JsonValue(kDiscoveryAlg));
+    root.set("ts", foundation::JsonValue(now_unix_ms()));
+    root.set("nonce", foundation::JsonValue(nonce));
+    const std::string signed_payload = root.dump();
+    root.set("sig", foundation::JsonValue(
+                        foundation::hmac_sha256_hex(shared_secret,
+                                                    signed_payload)));
+  }
   return root.dump();
 }
 
-Result<ServiceInfo> decode_service_announcement(std::string_view datagram) {
+std::string encode_service_announcement(const ServiceInfo& info,
+                                        int ttl_seconds,
+                                        std::string_view shared_secret) {
+  auto encoded = encode_announcement(info, ttl_seconds, shared_secret);
+  return encoded ? std::move(encoded).take() : std::string{};
+}
+
+Result<ServiceInfo> decode_service_announcement(
+    std::string_view datagram, std::string_view shared_secret,
+    std::int64_t max_clock_skew_ms) {
   auto parsed = foundation::JsonValue::parse(datagram);
   if (!parsed) return parsed.error();
   const foundation::JsonValue& root = parsed.value();
@@ -268,6 +317,36 @@ Result<ServiceInfo> decode_service_announcement(std::string_view datagram) {
   const std::int64_t ttl =
       std::min<std::int64_t>(root["ttl"].as_int(0), 86400);
   info.expires_at_ms = now_ms() + std::max<std::int64_t>(0, ttl) * 1000;
+
+  if (!shared_secret.empty()) {
+    const std::string signature = root["sig"].as_string();
+    if (signature.size() != 64U ||
+        root["alg"].as_string() != kDiscoveryAlg) {
+      return format_error(__func__,
+                          "service announcement is missing a signature");
+    }
+    const std::int64_t signed_at = root["ts"].as_int(0);
+    const std::string nonce = root["nonce"].as_string();
+    if (signed_at <= 0 || nonce.empty()) {
+      return format_error(__func__, "signed announcement has invalid freshness");
+    }
+    const std::int64_t now = now_unix_ms();
+    const std::int64_t skew = std::max<std::int64_t>(0, max_clock_skew_ms);
+    const std::int64_t delta = now >= signed_at ? now - signed_at
+                                                : signed_at - now;
+    if (delta > skew) {
+      return format_error(__func__, "signed announcement is outside the time window");
+    }
+    foundation::JsonValue unsigned_root = root;
+    unsigned_root.erase("sig");
+    const std::string expected = foundation::hmac_sha256_hex(
+        shared_secret, unsigned_root.dump());
+    if (!foundation::constant_time_equal(signature, expected)) {
+      return format_error(__func__, "service announcement signature mismatch");
+    }
+    info.signed_at_ms = signed_at;
+    info.nonce = nonce;
+  }
   return info;
 }
 
@@ -275,6 +354,8 @@ struct ServiceDiscovery::Impl {
   std::unique_ptr<UdpSocket> socket;
   std::vector<Endpoint> targets;
   std::vector<ServiceInfo> services;
+  ServiceDiscoverySecurity security;
+  std::map<std::string, std::int64_t> seen_nonces;
 };
 
 ServiceDiscovery::ServiceDiscovery() = default;
@@ -284,13 +365,15 @@ ServiceDiscovery& ServiceDiscovery::operator=(ServiceDiscovery&&) noexcept =
     default;
 
 Result<ServiceDiscovery> ServiceDiscovery::create(
-    const Endpoint& bind, std::vector<Endpoint> targets) {
+    const Endpoint& bind, std::vector<Endpoint> targets,
+    ServiceDiscoverySecurity security) {
   auto socket = UdpSocket::bind(bind);
   if (!socket) return socket.error();
   ServiceDiscovery discovery;
   discovery.impl_ = std::make_unique<Impl>();
   discovery.impl_->socket = std::move(socket).take();
   discovery.impl_->targets = std::move(targets);
+  discovery.impl_->security = std::move(security);
   return discovery;
 }
 
@@ -303,6 +386,17 @@ const std::vector<Endpoint>& ServiceDiscovery::targets() const {
   return impl_ ? impl_->targets : empty;
 }
 
+void ServiceDiscovery::set_security(ServiceDiscoverySecurity security) {
+  if (!impl_) return;
+  impl_->security = std::move(security);
+  impl_->seen_nonces.clear();
+}
+
+const ServiceDiscoverySecurity& ServiceDiscovery::security() const {
+  static const ServiceDiscoverySecurity empty;
+  return impl_ ? impl_->security : empty;
+}
+
 std::uint16_t ServiceDiscovery::port() const noexcept {
   return impl_ && impl_->socket ? impl_->socket->port() : 0U;
 }
@@ -312,10 +406,13 @@ Result<void> ServiceDiscovery::announce(const ServiceInfo& info,
   if (!impl_ || !impl_->socket) {
     return invalid_error(__func__, "discovery is not open");
   }
-  const std::string datagram = encode_service_announcement(info, ttl_seconds);
+  auto datagram = encode_announcement(info, ttl_seconds,
+                                      impl_->security.shared_secret);
+  if (!datagram) return datagram.error();
   for (const Endpoint& target : impl_->targets) {
-    auto sent = impl_->socket->send_to(target, datagram.data(),
-                                       datagram.size());
+    const std::string& payload = datagram.value();
+    auto sent = impl_->socket->send_to(target, payload.data(),
+                                       payload.size());
     if (!sent) return sent.error();
   }
   return {};
@@ -336,18 +433,43 @@ Result<std::size_t> ServiceDiscovery::poll(int timeout_ms) {
         buffer.data(), buffer.size(),
         static_cast<int>(std::min<std::int64_t>(remaining, 60000)), &from);
     if (received.status == IoStatus::kTimeout || received.bytes == 0U) break;
-    auto decoded = decode_service_announcement(std::string_view(
-        buffer.data(), received.bytes));
+    auto decoded = decode_service_announcement(
+        std::string_view(buffer.data(), received.bytes),
+        impl_->security.shared_secret, impl_->security.max_clock_skew_ms);
     if (!decoded || decoded.value().expires_at_ms <= now_ms()) continue;
+    ServiceInfo announcement = std::move(decoded).take();
+    if (!impl_->security.shared_secret.empty()) {
+      const std::int64_t replay_now = now_unix_ms();
+      const std::int64_t window =
+          std::max<std::int64_t>(0, impl_->security.replay_window_ms);
+      for (auto it = impl_->seen_nonces.begin();
+           it != impl_->seen_nonces.end();) {
+        const std::int64_t age = replay_now >= it->second
+                                     ? replay_now - it->second
+                                     : it->second - replay_now;
+        if (age > window) {
+          it = impl_->seen_nonces.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      const std::string key =
+          announcement.service + "\n" + announcement.instance + "\n" +
+          announcement.nonce;
+      if (announcement.nonce.empty() || announcement.signed_at_ms <= 0 ||
+          !impl_->seen_nonces.emplace(key, announcement.signed_at_ms).second) {
+        continue;
+      }
+    }
     bool replaced = false;
     for (ServiceInfo& known : impl_->services) {
-      if (same_service(known, decoded.value())) {
-        known = std::move(decoded).take();
+      if (same_service(known, announcement)) {
+        known = std::move(announcement);
         replaced = true;
         break;
       }
     }
-    if (!replaced) impl_->services.push_back(std::move(decoded).take());
+    if (!replaced) impl_->services.push_back(std::move(announcement));
     ++received_count;
   }
   expire();

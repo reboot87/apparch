@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "foundation/diagnostics/test.hpp"
+#include "foundation/text/checksum.hpp"
+#include "foundation/text/json.hpp"
 #include "platform/discovery.hpp"
 
 namespace {
@@ -189,4 +191,127 @@ APPARCH_TEST_CASE("malformed service datagrams are ignored") {
   auto polled = discovery.poll(100);
   APPARCH_CHECK(polled.ok());
   if (polled.ok()) APPARCH_CHECK_EQ(polled.value(), std::size_t{0});
+}
+
+APPARCH_TEST_CASE("signed service announcements authenticate publishers") {
+  ServiceInfo info;
+  info.service = "apparch.secure";
+  info.instance = "signed";
+  info.endpoint.host = "127.0.0.1";
+  info.endpoint.port = 9000U;
+  info.attributes.push_back({"role", "leader"});
+
+  const std::string secret = "shared-secret";
+  const std::string datagram =
+      apparch::platform::encode_service_announcement(info, 30, secret);
+  APPARCH_CHECK(!datagram.empty());
+
+  auto decoded =
+      apparch::platform::decode_service_announcement(datagram, secret);
+  APPARCH_CHECK(decoded.ok());
+  if (decoded.ok()) {
+    APPARCH_CHECK(decoded.value().signed_at_ms > 0);
+    APPARCH_CHECK_EQ(decoded.value().nonce.size(), std::size_t{32});
+    APPARCH_CHECK_EQ(decoded.value().instance, std::string("signed"));
+  }
+
+  auto wrong_key =
+      apparch::platform::decode_service_announcement(datagram, "not-the-key");
+  APPARCH_CHECK(!wrong_key.ok());
+  auto legacy_reader =
+      apparch::platform::decode_service_announcement(datagram);
+  APPARCH_CHECK(legacy_reader.ok());
+
+  std::string tampered = datagram;
+  const std::size_t host = tampered.find("127.0.0.1");
+  APPARCH_CHECK(host != std::string::npos);
+  if (host != std::string::npos) tampered[host + 6U] = '2';
+  auto rejected =
+      apparch::platform::decode_service_announcement(tampered, secret);
+  APPARCH_CHECK(!rejected.ok());
+}
+
+APPARCH_TEST_CASE("stale signed announcements are rejected") {
+  const std::string secret = "shared-secret";
+  const std::int64_t old =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count() -
+      600000;
+
+  apparch::foundation::JsonValue root =
+      apparch::foundation::JsonValue::object();
+  root.set("type", apparch::foundation::JsonValue("apparch.service"));
+  root.set("version", apparch::foundation::JsonValue(1));
+  root.set("service", apparch::foundation::JsonValue("apparch.secure"));
+  root.set("instance", apparch::foundation::JsonValue("stale"));
+  root.set("host", apparch::foundation::JsonValue("127.0.0.1"));
+  root.set("port", apparch::foundation::JsonValue(std::int64_t{9001}));
+  root.set("ttl", apparch::foundation::JsonValue(std::int64_t{30}));
+  root.set("attributes", apparch::foundation::JsonValue::object());
+  root.set("alg", apparch::foundation::JsonValue("hmac-sha256"));
+  root.set("ts", apparch::foundation::JsonValue(old));
+  root.set("nonce", apparch::foundation::JsonValue("stale-nonce"));
+  root.set("sig", apparch::foundation::JsonValue(
+                      apparch::foundation::hmac_sha256_hex(secret,
+                                                           root.dump())));
+  const std::string datagram = root.dump();
+
+  auto decoded = apparch::platform::decode_service_announcement(
+      datagram, secret, 1000);
+  APPARCH_CHECK(!decoded.ok());
+}
+
+APPARCH_TEST_CASE("secured discovery drops unsigned and replayed datagrams") {
+  const std::string secret = "discovery-key";
+  apparch::platform::ServiceDiscoverySecurity security;
+  security.shared_secret = secret;
+  auto created = ServiceDiscovery::create({"127.0.0.1", 0U}, {}, security);
+  auto sender = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(created.ok());
+  APPARCH_CHECK(sender.ok());
+  if (!created.ok() || !sender.ok()) return;
+  ServiceDiscovery observer = std::move(created).take();
+  auto sender_socket = std::move(sender).take();
+
+  Endpoint target;
+  target.host = "127.0.0.1";
+  target.port = observer.port();
+
+  ServiceInfo unsigned_info;
+  unsigned_info.service = "apparch.secure";
+  unsigned_info.instance = "unsigned";
+  unsigned_info.endpoint.host = "127.0.0.1";
+  unsigned_info.endpoint.port = 9100U;
+  const std::string unsigned_datagram =
+      apparch::platform::encode_service_announcement(unsigned_info, 30);
+  auto sent_unsigned = sender_socket->send_to(
+      target, unsigned_datagram.data(), unsigned_datagram.size());
+  APPARCH_CHECK(sent_unsigned.ok());
+  auto ignored = observer.poll(200);
+  APPARCH_CHECK(ignored.ok());
+  if (ignored.ok()) APPARCH_CHECK_EQ(ignored.value(), std::size_t{0});
+
+  ServiceInfo signed_info;
+  signed_info.service = "apparch.secure";
+  signed_info.instance = "signed-peer";
+  signed_info.endpoint.host = "127.0.0.1";
+  signed_info.endpoint.port = 9101U;
+  const std::string signed_datagram =
+      apparch::platform::encode_service_announcement(signed_info, 30, secret);
+  for (int i = 0; i < 2; ++i) {
+    auto sent = sender_socket->send_to(target, signed_datagram.data(),
+                                       signed_datagram.size());
+    APPARCH_CHECK(sent.ok());
+  }
+  auto accepted = observer.poll(500);
+  APPARCH_CHECK(accepted.ok());
+  if (accepted.ok()) APPARCH_CHECK_EQ(accepted.value(), std::size_t{1});
+
+  auto found = observer.services("apparch.secure");
+  APPARCH_CHECK_EQ(found.size(), std::size_t{1});
+  if (!found.empty()) {
+    APPARCH_CHECK_EQ(found[0].instance, std::string("signed-peer"));
+    APPARCH_CHECK_EQ(found[0].nonce.size(), std::size_t{32});
+  }
 }
