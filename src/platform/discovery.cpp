@@ -88,6 +88,13 @@ char hex_digit(unsigned value) noexcept {
                      : static_cast<char>('a' + (value - 10U));
 }
 
+int hex_value(char ch) noexcept {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+
 std::string random_hex(std::size_t byte_count) {
   auto bytes = foundation::secure_random_bytes(byte_count);
   if (!bytes || bytes.value().size() != byte_count) return {};
@@ -296,21 +303,114 @@ bool parse_ipv4_text(std::string_view text, std::uint8_t* bytes) {
   return false;
 }
 
+// Parses a textual IPv6 address (with at most one "::") into 16 bytes. IPv4
+// mapped tails are not needed for TURN peer literals and are left unsupported.
+bool parse_ipv6_text(std::string_view text, std::uint8_t* out) {
+  if (out == nullptr || text.empty()) return false;
+  std::array<std::uint16_t, 8> groups{};
+  const std::size_t compressed = text.find("::");
+  if (compressed != std::string_view::npos &&
+      text.find("::", compressed + 2U) != std::string_view::npos) {
+    return false;
+  }
+  auto parse_group = [](std::string_view part, std::uint16_t* value) {
+    if (part.empty() || part.size() > 4U) return false;
+    unsigned result = 0U;
+    for (const char ch : part) {
+      const int digit = hex_value(ch);
+      if (digit < 0) return false;
+      result = result * 16U + static_cast<unsigned>(digit);
+    }
+    *value = static_cast<std::uint16_t>(result);
+    return true;
+  };
+
+  std::size_t left_count = 0U;
+  std::size_t right_count = 0U;
+  if (compressed == std::string_view::npos) {
+    std::size_t start = 0U;
+    for (;;) {
+      const std::size_t colon = text.find(':', start);
+      const std::string_view part =
+          text.substr(start, colon == std::string_view::npos
+                                 ? std::string_view::npos
+                                 : colon - start);
+      if (!parse_group(part, &groups[left_count++])) return false;
+      if (colon == std::string_view::npos) break;
+      start = colon + 1U;
+    }
+    if (left_count != 8U) return false;
+  } else {
+    const std::string_view left = text.substr(0U, compressed);
+    const std::string_view right = text.substr(compressed + 2U);
+    std::size_t start = 0U;
+    if (!left.empty()) {
+      for (;;) {
+        const std::size_t colon = left.find(':', start);
+        const std::string_view part =
+            left.substr(start, colon == std::string_view::npos
+                                   ? std::string_view::npos
+                                   : colon - start);
+        if (!parse_group(part, &groups[left_count++])) return false;
+        if (colon == std::string_view::npos) break;
+        start = colon + 1U;
+      }
+    }
+    start = 0U;
+    std::array<std::uint16_t, 8> right_groups{};
+    if (!right.empty()) {
+      for (;;) {
+        const std::size_t colon = right.find(':', start);
+        const std::string_view part =
+            right.substr(start, colon == std::string_view::npos
+                                    ? std::string_view::npos
+                                    : colon - start);
+        if (!parse_group(part, &right_groups[right_count++])) return false;
+        if (right_count == 8U) return false;
+        if (colon == std::string_view::npos) break;
+        start = colon + 1U;
+      }
+    }
+    if (left_count + right_count >= 8U) return false;
+    for (std::size_t i = 0U; i < right_count; ++i) {
+      groups[8U - right_count + i] = right_groups[i];
+    }
+  }
+  for (std::size_t i = 0U; i < groups.size(); ++i) {
+    out[i * 2U] = static_cast<std::uint8_t>(groups[i] >> 8U);
+    out[i * 2U + 1U] = static_cast<std::uint8_t>(groups[i] & 0xFFU);
+  }
+  return true;
+}
+
 std::vector<std::uint8_t> encode_xor_address(
     const Endpoint& endpoint, const std::array<std::uint8_t, 12>& transaction_id) {
-  std::array<std::uint8_t, 4> address{};
-  if (!parse_ipv4_text(endpoint.host, address.data())) return {};
-  std::vector<std::uint8_t> value(8U, 0U);
-  value[1] = 1U;
-  set_u16(&value, 2U,
-          static_cast<std::uint16_t>(
-              endpoint.port ^ (static_cast<std::uint16_t>(kStunMagic[0]) << 8U |
-                               static_cast<std::uint16_t>(kStunMagic[1]))));
-  for (std::size_t i = 0U; i < address.size(); ++i) {
-    value[4U + i] = static_cast<std::uint8_t>(address[i] ^ kStunMagic[i]);
+  const std::uint16_t xor_port = static_cast<std::uint16_t>(
+      endpoint.port ^ (static_cast<std::uint16_t>(kStunMagic[0]) << 8U |
+                       static_cast<std::uint16_t>(kStunMagic[1])));
+  std::array<std::uint8_t, 4> ipv4{};
+  if (parse_ipv4_text(endpoint.host, ipv4.data())) {
+    std::vector<std::uint8_t> value(8U, 0U);
+    value[1] = 1U;
+    set_u16(&value, 2U, xor_port);
+    for (std::size_t i = 0U; i < ipv4.size(); ++i) {
+      value[4U + i] = static_cast<std::uint8_t>(ipv4[i] ^ kStunMagic[i]);
+    }
+    return value;
   }
-  (void)transaction_id;  // IPv4 XOR uses only the magic cookie.
-  return value;
+  std::array<std::uint8_t, 16> ipv6{};
+  if (parse_ipv6_text(endpoint.host, ipv6.data())) {
+    std::vector<std::uint8_t> value(20U, 0U);
+    value[1] = 2U;
+    set_u16(&value, 2U, xor_port);
+    for (std::size_t i = 0U; i < ipv6.size(); ++i) {
+      const std::uint8_t mask =
+          i < 4U ? kStunMagic[i] : transaction_id[i - 4U];
+      value[4U + i] = static_cast<std::uint8_t>(ipv6[i] ^ mask);
+    }
+    return value;
+  }
+  return {};
 }
 
 std::string long_term_key(std::string_view username, std::string_view realm,
@@ -613,8 +713,10 @@ Result<void> TurnSession::allow_peer(const Endpoint& peer) {
   if (!impl_ || !impl_->socket) {
     return invalid_error(__func__, "TURN session is not open");
   }
+  auto refreshed = ensure_fresh();
+  if (!refreshed) return refreshed.error();
   if (encode_xor_address(peer, std::array<std::uint8_t, 12>{}).empty()) {
-    return invalid_error(__func__, "TURN permission supports IPv4 peers only");
+    return invalid_error(__func__, "TURN permission supports IPv4 or IPv6 peers");
   }
   const std::string peer_key =
       peer.host + ":" + std::to_string(peer.port);
@@ -652,7 +754,7 @@ Result<void> TurnSession::bind_channel(const Endpoint& peer,
     return invalid_error(__func__, "TURN channel must be 0x4000..0x4fff");
   }
   if (encode_xor_address(peer, std::array<std::uint8_t, 12>{}).empty()) {
-    return invalid_error(__func__, "TURN ChannelBind supports IPv4 peers only");
+    return invalid_error(__func__, "TURN ChannelBind supports IPv4 or IPv6 peers");
   }
   auto permitted = allow_peer(peer);
   if (!permitted) return permitted.error();
@@ -696,7 +798,7 @@ Result<void> TurnSession::send_to(const Endpoint& peer,
   std::copy(random.value().begin(), random.value().end(), txid.begin());
   const std::vector<std::uint8_t> address = encode_xor_address(peer, txid);
   if (address.empty()) {
-    return invalid_error(__func__, "TURN Send supports IPv4 peers only");
+    return invalid_error(__func__, "TURN Send supports IPv4 or IPv6 peers");
   }
   auto permitted = allow_peer(peer);
   if (!permitted) return permitted.error();
@@ -718,6 +820,8 @@ Result<std::optional<TurnData>> TurnSession::receive(int timeout_ms) {
   if (!impl_ || !impl_->socket) {
     return invalid_error(__func__, "TURN session is not open");
   }
+  auto refreshed = ensure_fresh();
+  if (!refreshed) return refreshed.error();
   const std::int64_t deadline = now_ms() + std::max(1, timeout_ms);
   std::array<char, 4096> buffer{};
   while (now_ms() < deadline) {
@@ -785,6 +889,18 @@ Result<void> TurnSession::refresh(std::int64_t lifetime_seconds) {
         now_ms() + std::min<std::int64_t>(lifetime_seconds, 86400) * 1000;
   }
   return {};
+}
+
+Result<void> TurnSession::ensure_fresh() {
+  if (!impl_ || !impl_->socket) {
+    return invalid_error(__func__, "TURN session is not open");
+  }
+  const std::int64_t margin = impl_->options.auto_refresh_margin_seconds;
+  if (margin <= 0) return {};
+  const std::int64_t remaining =
+      impl_->allocation.expires_at_ms - now_ms();
+  if (remaining > margin * 1000) return {};
+  return refresh(impl_->options.lifetime_seconds);
 }
 
 Result<NatBinding> discover_nat_binding(const Endpoint& stun_server,

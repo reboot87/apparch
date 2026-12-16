@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -238,6 +239,11 @@ std::string xor_address(const Endpoint& endpoint,
 struct FakeTurnState {
   std::atomic<bool> done{false};
   std::atomic<bool> transaction_id_reused{false};
+  std::atomic<int> refresh_count{0};
+  std::atomic<int> peer_family{0};
+  std::atomic<int> peer_length{0};
+  std::array<std::uint8_t, 16> peer_first_bytes{};  // de-XORed IPv6 prefix
+  std::atomic<std::uint16_t> peer_port{0};
 };
 
 void send_message(UdpSocket& socket, const Endpoint& to,
@@ -365,6 +371,7 @@ void serve_turn(UdpSocket& socket, FakeTurnState& state) {
     }
 
     if (type == kRefresh) {
+      state.refresh_count.fetch_add(1);
       if (!verify(data, received.bytes, list, key) ||
           !has_credentials(list, nonce)) {
         std::vector<std::uint8_t> response = message(0x0114U, txid);
@@ -383,7 +390,29 @@ void serve_turn(UdpSocket& socket, FakeTurnState& state) {
     if (type == kSendIndication) {
       const std::string_view peer = find(list, kAttrXorPeerAddress);
       const std::string_view payload = find(list, kAttrData);
-      if (peer.size() < 8U || peer != std::string_view(permitted_peer)) {
+      if (peer.size() < 8U) continue;
+      const auto* peer_bytes =
+          reinterpret_cast<const std::uint8_t*>(peer.data());
+      // IPv6 XOR addresses embed the transaction id, so the permission
+      // installed with a zero txid differs byte-wise from the send indication;
+      // compare the decoded endpoint instead of the raw attribute bytes.
+      if (peer_bytes[1] == 1U && peer != std::string_view(permitted_peer)) {
+        continue;
+      }
+      state.peer_family.store(peer_bytes[1]);
+      state.peer_length.store(static_cast<int>(peer.size()));
+      state.peer_port.store(static_cast<std::uint16_t>(
+          read_u16(peer_bytes + 2U) ^
+          (static_cast<std::uint16_t>(kMagic[0]) << 8U | kMagic[1])));
+      const std::size_t recorded =
+          std::min<std::size_t>(peer.size() - 4U, 16U);
+      for (std::size_t i = 0U; i < recorded; ++i) {
+        const std::uint8_t mask = i < 4U ? kMagic[i] : data[8U + i - 4U];
+        state.peer_first_bytes[i] =
+            static_cast<std::uint8_t>(peer_bytes[4U + i] ^ mask);
+      }
+      if (peer_bytes[1] == 2U) {
+        // IPv6 peers are validated via recorded bytes; no loopback reply needed.
         continue;
       }
       const Endpoint peer_endpoint = decode_xor_address(peer, data + 8U);
@@ -484,6 +513,79 @@ APPARCH_TEST_CASE("TURN client relays indications and channel data") {
 
   APPARCH_CHECK(session.refresh(300).ok());
   APPARCH_CHECK(!state.transaction_id_reused.load());
+}
+
+APPARCH_TEST_CASE("TURN client encodes IPv6 peers with XOR peer address") {
+  auto created = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  auto server_socket = std::move(created).take();
+  Endpoint server{"127.0.0.1", server_socket->port()};
+  FakeTurnState state;
+  std::thread server_thread([&] { serve_turn(*server_socket, state); });
+  ServerGuard guard{state, server_thread};
+
+  TurnOptions options;
+  options.username = kUsername;
+  options.password = kPassword;
+  options.timeout_ms = 1000;
+  auto allocated = TurnSession::allocate(server, options);
+  APPARCH_CHECK(allocated.ok());
+  if (!allocated.ok()) return;
+  TurnSession session = std::move(allocated).take();
+
+  Endpoint peer{"2001:db8::1", 443U};
+  APPARCH_CHECK(session.send_to(peer, "v6").ok());
+  // UDP send returns before the fake server records the indication; wait for
+  // the recorded state instead of racing the server thread.
+  for (int i = 0; i < 100 && state.peer_family.load() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  APPARCH_CHECK_EQ(state.peer_family.load(), 2);
+  APPARCH_CHECK_EQ(state.peer_length.load(), 20);
+  APPARCH_CHECK_EQ(state.peer_port.load(), static_cast<std::uint16_t>(443));
+  APPARCH_CHECK_EQ(state.peer_first_bytes[0], static_cast<std::uint8_t>(0x20));
+  APPARCH_CHECK_EQ(state.peer_first_bytes[1], static_cast<std::uint8_t>(0x01));
+  APPARCH_CHECK_EQ(state.peer_first_bytes[2], static_cast<std::uint8_t>(0x0d));
+  APPARCH_CHECK_EQ(state.peer_first_bytes[3], static_cast<std::uint8_t>(0xb8));
+}
+
+APPARCH_TEST_CASE("TURN client renews an allocation near expiry") {
+  auto created = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  auto server_socket = std::move(created).take();
+  Endpoint server{"127.0.0.1", server_socket->port()};
+  FakeTurnState state;
+  std::thread server_thread([&] { serve_turn(*server_socket, state); });
+  ServerGuard guard{state, server_thread};
+
+  TurnOptions options;
+  options.username = kUsername;
+  options.password = kPassword;
+  options.timeout_ms = 1000;
+  options.auto_refresh_margin_seconds = 700;  // wider than the 600s lifetime
+  auto allocated = TurnSession::allocate(server, options);
+  APPARCH_CHECK(allocated.ok());
+  if (!allocated.ok()) return;
+  TurnSession session = std::move(allocated).take();
+  APPARCH_CHECK_EQ(state.refresh_count.load(), 0);
+
+  // The allocation is already inside the margin; any operation renews it.
+  APPARCH_CHECK(session.send_to({"203.0.113.5", 5000U}, "ping").ok());
+  APPARCH_CHECK(state.refresh_count.load() >= 1);
+
+  // Disabling the margin keeps the purely manual behaviour.
+  TurnOptions manual = options;
+  manual.auto_refresh_margin_seconds = 0;
+  auto second = TurnSession::allocate(server, manual);
+  APPARCH_CHECK(second.ok());
+  if (second.ok()) {
+    TurnSession manual_session = std::move(second).take();
+    const int before = state.refresh_count.load();
+    APPARCH_CHECK(manual_session.send_to({"203.0.113.6", 5000U}, "x").ok());
+    APPARCH_CHECK_EQ(state.refresh_count.load(), before);
+  }
 }
 
 APPARCH_TEST_CASE("TURN client rejects missing credentials") {

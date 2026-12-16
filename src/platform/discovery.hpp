@@ -40,6 +40,11 @@ struct TurnOptions {
   std::string password;
   int timeout_ms = 5000;
   std::int64_t lifetime_seconds = 600;
+  // When set (>0), operations refresh the allocation automatically once less
+  // than this many seconds remain. 0 disables automatic renewal; manual
+  // refresh() is always available. The renewal is opportunistic (per call),
+  // with no background thread.
+  std::int64_t auto_refresh_margin_seconds = 60;
 };
 
 struct TurnAllocation {
@@ -54,10 +59,13 @@ struct TurnData {
   std::string payload;
 };
 
-// Minimal RFC 8656 TURN client over UDP. Only IPv4 peer addresses, UDP relay
-// transport, long-term credentials, CreatePermission, Send/Data Indications
-// and ChannelData are implemented. Send Indications are unauthenticated by
-// design, so peers must secure application payloads themselves.
+// Minimal RFC 8656 TURN client over UDP. UDP relay transport, long-term
+// credentials, CreatePermission, ChannelBind, Send/Data Indications and
+// ChannelData are implemented; peers may be IPv4 or IPv6 literals. Send
+// Indications are unauthenticated by design, so peers must secure application
+// payloads themselves. Automatic renewal is opportunistic (checked on each
+// operation, no background thread). TCP relay, TLS/DTLS to the TURN server and
+// automatic expiry-driven re-allocation are not implemented.
 class TurnSession final {
  public:
   ~TurnSession();
@@ -81,6 +89,8 @@ class TurnSession final {
 
  private:
   TurnSession();
+  // Refreshes the allocation if it is within the configured margin of expiry.
+  foundation::Result<void> ensure_fresh();
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
