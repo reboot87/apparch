@@ -38,9 +38,54 @@ std::vector<MetricsRegistry::Snapshot> sorted_snapshots(
   std::sort(sorted.begin(), sorted.end(),
             [](const MetricsRegistry::Snapshot& left,
                const MetricsRegistry::Snapshot& right) {
-              return left.name < right.name;
+              if (left.name != right.name) return left.name < right.name;
+              if (left.labels.size() != right.labels.size()) {
+                return left.labels.size() < right.labels.size();
+              }
+              for (std::size_t i = 0; i < left.labels.size(); ++i) {
+                if (left.labels[i].key != right.labels[i].key) {
+                  return left.labels[i].key < right.labels[i].key;
+                }
+                if (left.labels[i].value != right.labels[i].value) {
+                  return left.labels[i].value < right.labels[i].value;
+                }
+              }
+              return false;
             });
   return sorted;
+}
+
+// Escapes a label value for the Prometheus text format: backslash, double
+// quote and newline must be escaped so the sample stays parseable.
+std::string escape_label_value(std::string_view value) {
+  std::string out;
+  out.reserve(value.size());
+  for (const char ch : value) {
+    if (ch == '\\' || ch == '"') {
+      out.push_back('\\');
+      out.push_back(ch);
+    } else if (ch == '\n') {
+      out += "\\n";
+    } else {
+      out.push_back(ch);
+    }
+  }
+  return out;
+}
+
+std::string labels_suffix(const MetricLabels& labels) {
+  std::string out = "{";
+  bool first = true;
+  for (const MetricLabel& label : labels) {
+    if (!first) out += ',';
+    first = false;
+    out += sanitize_metric_name(label.key);
+    out += "=\"";
+    out += escape_label_value(label.value);
+    out += '"';
+  }
+  out.push_back('}');
+  return out;
 }
 
 std::string prefixed_name(const MetricsRegistry::Snapshot& snapshot,
@@ -64,12 +109,24 @@ std::string export_prometheus(
     const std::vector<MetricsRegistry::Snapshot>& snapshots,
     std::string_view prefix) {
   std::string output;
+  std::string last_name;
+  bool have_last = false;
   for (const MetricsRegistry::Snapshot& snapshot : sorted_snapshots(snapshots)) {
     const std::string name = prefixed_name(snapshot, prefix);
-    output += "# TYPE ";
+    if (!have_last || name != last_name) {
+      // HELP/TYPE describe the metric family; emit them once per name even
+      // when several label combinations share it.
+      output += "# HELP ";
+      output += name;
+      output += " Metrics exported by apparch.\n";
+      output += "# TYPE ";
+      output += name;
+      output += snapshot.kind == MetricKind::kCounter ? " counter\n" : " gauge\n";
+      last_name = name;
+      have_last = true;
+    }
     output += name;
-    output += snapshot.kind == MetricKind::kCounter ? " counter\n" : " gauge\n";
-    output += name;
+    if (!snapshot.labels.empty()) output += labels_suffix(snapshot.labels);
     output += ' ';
     output += std::to_string(snapshot.value);
     output += '\n';
@@ -112,6 +169,16 @@ std::string export_otlp_json(
     JsonValue point = JsonValue::object();
     point.set("timeUnixNano", JsonValue(time_text));
     point.set("asInt", JsonValue(std::to_string(snapshot.value)));
+    JsonValue attributes = JsonValue::array();
+    for (const MetricLabel& label : snapshot.labels) {
+      JsonValue attribute = JsonValue::object();
+      attribute.set("key", JsonValue(label.key));
+      JsonValue value = JsonValue::object();
+      value.set("stringValue", JsonValue(label.value));
+      attribute.set("value", std::move(value));
+      attributes.push_back(std::move(attribute));
+    }
+    point.set("attributes", std::move(attributes));
     JsonValue points = JsonValue::array();
     points.push_back(std::move(point));
 

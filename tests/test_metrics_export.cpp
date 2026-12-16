@@ -2,6 +2,7 @@
 // to keep the main diagnostics suite small.
 #include "foundation/diagnostics/metrics_export.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -82,6 +83,65 @@ APPARCH_TEST_CASE("OTLP JSON export carries resource, scope and typed points") {
   }
   APPARCH_CHECK(saw_counter);
   APPARCH_CHECK(saw_gauge);
+}
+
+APPARCH_TEST_CASE("labelled metrics export dimensions and deterministic order") {
+  using apparch::foundation::MetricLabel;
+  MetricsRegistry registry;
+  registry.increment("http_requests_total",
+                     {{"method", "GET"}, {"status", "200"}}, 3);
+  registry.increment("http_requests_total",
+                     {{"status", "500"}, {"method", "GET"}}, 1);
+  registry.increment("http_requests_total",
+                     {{"method", "POST"}, {"status", "200"}}, 2);
+
+  const auto snapshot = registry.snapshot();
+  APPARCH_CHECK_EQ(snapshot.size(), std::size_t{3});
+  APPARCH_CHECK_EQ(registry.get("http_requests_total",
+                                {{"method", "GET"}, {"status", "200"}}),
+                   3);
+
+  const std::string text = apparch::foundation::export_prometheus(registry);
+  APPARCH_CHECK(text.find("# HELP http_requests_total") != std::string::npos);
+  APPARCH_CHECK_EQ(std::count(text.begin(), text.end(), '#'),
+                   2);  // one HELP + one TYPE, not one pair per label set
+  APPARCH_CHECK(text.find("http_requests_total{method=\"GET\",status=\"200\"} 3\n") !=
+                std::string::npos);
+  APPARCH_CHECK(text.find("http_requests_total{method=\"GET\",status=\"500\"} 1\n") !=
+                std::string::npos);
+  APPARCH_CHECK(text.find("http_requests_total{method=\"POST\",status=\"200\"} 2\n") !=
+                std::string::npos);
+  APPARCH_CHECK(text.find("http_requests_total{status=\"200\",method=\"GET\"}") ==
+                std::string::npos);  // sorted by key
+
+  const std::string json =
+      apparch::foundation::export_otlp_json(registry, "svc", "scope", 1);
+  auto parsed = JsonValue::parse(json);
+  APPARCH_CHECK(parsed.ok());
+  if (!parsed.ok()) return;
+  const JsonValue& metrics =
+      parsed.value()["resourceMetrics"][0]["scopeMetrics"][0]["metrics"];
+  APPARCH_CHECK_EQ(metrics.size(), std::size_t{3});
+  const JsonValue& point = metrics[0]["sum"]["dataPoints"][0];
+  APPARCH_CHECK_EQ(point["attributes"][0]["key"].as_string(),
+                   std::string("method"));
+  APPARCH_CHECK_EQ(point["attributes"][0]["value"]["stringValue"].as_string(),
+                   std::string("GET"));
+  APPARCH_CHECK_EQ(point["attributes"][1]["key"].as_string(),
+                   std::string("status"));
+
+  // get() on an unseen label set returns 0 but creates a distinct series.
+  APPARCH_CHECK_EQ(registry.get("http_requests_total",
+                                {{"status", "404"}, {"method", "GET"}}),
+                   0);
+  APPARCH_CHECK_EQ(registry.snapshot().size(), std::size_t{4});
+}
+
+APPARCH_TEST_CASE("label values are escaped in Prometheus output") {
+  MetricsRegistry registry;
+  registry.increment("events", {{"path", "a\"b\\c\n"}}, 1);
+  const std::string text = apparch::foundation::export_prometheus(registry);
+  APPARCH_CHECK(text.find("path=\"a\\\"b\\\\c\\n\"") != std::string::npos);
 }
 
 APPARCH_TEST_CASE("OTLP export handles an empty registry") {

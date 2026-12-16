@@ -75,6 +75,39 @@ std::string login_token(const std::string& base, const std::string& user,
 
 }  // namespace
 
+APPARCH_TEST_CASE("metrics pull endpoint exposes Prometheus text with view permission") {
+  const auto users_path = write_two_users();
+  APPARCH_CHECK(!users_path.empty());
+  if (users_path.empty()) return;
+  apparch::foundation::MetricsRegistry metrics;
+  metrics.increment("web_requests_total", {{"route", "view"}}, 7);
+  apparch::application::NetConsole console;
+  apparch::ui::WebConsoleOptions options;
+  options.auth_users_path = users_path;
+  options.metrics = &metrics;
+  apparch::ui::WebConsoleServer server(console);
+  const auto started = server.start(options);
+  APPARCH_CHECK(started.ok());
+  if (!started.ok()) {
+    std::filesystem::remove(users_path);
+    return;
+  }
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(server.port());
+  APPARCH_CHECK_EQ(call(base, "GET", "/api/metrics").status, 401);
+  const std::string viewer_token = login_token(base, "viewer", "viewpw");
+  APPARCH_CHECK(!viewer_token.empty());
+  auto response = call(base, "GET", "/api/metrics", viewer_token);
+  APPARCH_CHECK_EQ(response.status, 200);
+  APPARCH_CHECK(response.body.find("# TYPE web_requests_total counter") !=
+                std::string::npos);
+  APPARCH_CHECK(response.body.find(
+                    "web_requests_total{route=\"view\"} 7\n") !=
+                std::string::npos);
+  server.stop();
+  std::filesystem::remove(users_path);
+}
+
 APPARCH_TEST_CASE("login sessions survive a restart without clear-text tokens") {
   if (!apparch::platform::secret_store_available()) return;
   const auto users_path = write_two_users();

@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "foundation/diagnostics/metrics_export.hpp"
 #include "foundation/system/file.hpp"
 #include "foundation/text/json.hpp"
 #include "platform/secret_store.hpp"
@@ -430,6 +431,7 @@ struct WebConsoleServer::Impl {
   std::string config_path;
   std::filesystem::path session_path;
   bool sessions_persistent = false;
+  foundation::MetricsRegistry* metrics = nullptr;
   std::string auth_token;
   std::unique_ptr<application::AuthStore> auth_store;
   std::unique_ptr<application::SessionManager> sessions;
@@ -547,6 +549,14 @@ struct WebConsoleServer::Impl {
     if (method == "GET" && target == "/api/view") {
       JsonValue root = ok_json();
       root.set("view", view_json(console.view()));
+      return root;
+    }
+    if (method == "GET" && target == "/api/metrics") {
+      const std::string text = metrics
+                                   ? foundation::export_prometheus(*metrics)
+                                   : std::string{};
+      JsonValue root = ok_json();
+      root.set("text", JsonValue(text));
       return root;
     }
     // Public: exchanges user+password for an in-memory session token.
@@ -904,7 +914,8 @@ struct WebConsoleServer::Impl {
       application::Permission needed = application::Permission::kNone;
       std::string audit_action(target);
       std::string audit_target;
-      if (target == "/api/view" || target == "/api/events") {
+      if (target == "/api/view" || target == "/api/events" ||
+          target == "/api/metrics") {
         needed = application::Permission::kView;
       } else if (target == "/api/config") {
         needed = application::Permission::kConfigure;
@@ -955,6 +966,13 @@ struct WebConsoleServer::Impl {
       const std::string html = result["html"].as_string();
       const std::string response =
           json_response(200, html, "text/html; charset=utf-8");
+      channel.send(response.data(), response.size());
+      return;
+    }
+    if (target == "/api/metrics") {
+      const std::string text = result["text"].as_string();
+      const std::string response = json_response(
+          200, text, "text/plain; version=0.0.4; charset=utf-8");
       channel.send(response.data(), response.size());
       return;
     }
@@ -1073,6 +1091,7 @@ Result<void> WebConsoleServer::start(const WebConsoleOptions& options) {
   impl_->bound_port = impl_->listener->port();
   impl_->receive_timeout_ms = options.receive_timeout_ms;
   impl_->config_path = options.config_path;
+  impl_->metrics = options.metrics;
   impl_->auth_token = options.auth_token;
   impl_->tls_enabled = options.tls_enabled;
   impl_->tls_options = platform::TlsOptions{};

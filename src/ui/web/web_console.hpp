@@ -14,6 +14,7 @@
 #include "application/auth.hpp"
 #include "application/net_console.hpp"
 #include "foundation/core/result.hpp"
+#include "foundation/diagnostics/metrics.hpp"
 
 namespace apparch::ui {
 
@@ -37,6 +38,10 @@ struct WebConsoleOptions {
   // Optional sink for audit records; without it the in-memory /api/audit ring
   // is the only copy. Lifetime is owned by the caller.
   foundation::LoggerPtr auth_logger;
+  // Optional metrics source exposed at GET /api/metrics in Prometheus text
+  // format (requires kView). Lifetime is owned by the caller; when unset the
+  // endpoint returns an empty document.
+  foundation::MetricsRegistry* metrics = nullptr;
   // Session lifetime. Tokens are in-memory only unless session_path is set.
   std::int64_t session_ttl_seconds = application::kDefaultSessionTtlSeconds;
   // Optional file that keeps login sessions alive across a process restart.
