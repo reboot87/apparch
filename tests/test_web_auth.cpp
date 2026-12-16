@@ -4,8 +4,10 @@
 #include "application/net_console.hpp"
 #include "foundation/diagnostics/test.hpp"
 #include "foundation/system/config.hpp"
+#include "foundation/system/file.hpp"
 #include "foundation/text/json.hpp"
 #include "platform/http.hpp"
+#include "platform/secret_store.hpp"
 #include "ui/web/web_console.hpp"
 
 #include <chrono>
@@ -72,6 +74,62 @@ std::string login_token(const std::string& base, const std::string& user,
 }
 
 }  // namespace
+
+APPARCH_TEST_CASE("login sessions survive a restart without clear-text tokens") {
+  if (!apparch::platform::secret_store_available()) return;
+  const auto users_path = write_two_users();
+  APPARCH_CHECK(!users_path.empty());
+  if (users_path.empty()) return;
+  const auto sessions_path = std::filesystem::temp_directory_path() /
+      ("apparch_sessions_" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+       ".json");
+  std::filesystem::remove(sessions_path);
+
+  apparch::application::NetConsole console;
+  apparch::ui::WebConsoleOptions options;
+  options.auth_users_path = users_path;
+  options.session_path = sessions_path;
+  std::string token;
+  {
+    apparch::ui::WebConsoleServer server(console);
+    const auto started = server.start(options);
+    APPARCH_CHECK(started.ok());
+    if (started.ok()) {
+      const std::string base =
+          "http://127.0.0.1:" + std::to_string(server.port());
+      token = login_token(base, "admin", "adminpw");
+      APPARCH_CHECK(!token.empty());
+    }
+  }
+  if (token.empty()) {
+    std::filesystem::remove(users_path);
+    std::filesystem::remove(sessions_path);
+    return;
+  }
+
+  // The persisted file must not contain the bearer token in clear text.
+  auto content = apparch::foundation::read_file(sessions_path);
+  APPARCH_CHECK(content.ok());
+  if (content.ok()) {
+    APPARCH_CHECK(content.value().find(token) == std::string::npos);
+    APPARCH_CHECK(content.value().find("\"token\"") != std::string::npos);
+  }
+
+  {
+    apparch::ui::WebConsoleServer server(console);
+    const auto started = server.start(options);
+    APPARCH_CHECK(started.ok());
+    if (started.ok()) {
+      const std::string base =
+          "http://127.0.0.1:" + std::to_string(server.port());
+      APPARCH_CHECK_EQ(call(base, "GET", "/api/view", token).status, 200);
+      APPARCH_CHECK_EQ(call(base, "GET", "/api/identity", token).status, 200);
+    }
+  }
+  std::filesystem::remove(users_path);
+  std::filesystem::remove(sessions_path);
+}
 
 APPARCH_TEST_CASE("user database login enforces roles and writes audits") {
   const auto users_path = write_two_users();

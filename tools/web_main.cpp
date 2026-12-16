@@ -7,6 +7,8 @@
 //   apparch_web --config file.ini   enable the /api/config persistence
 //   apparch_web --auth-users users.ini
 //                                   per-user login with roles and permissions
+//   apparch_web --auth-users users.ini --session-file sessions.json
+//                                   keep logins across a restart (OS secret store)
 //   apparch_web --host 0.0.0.0 --auth-token secret --tls-pfx cert.p12
 //                                   non-loopback bindings require auth and TLS
 
@@ -28,11 +30,13 @@ int usage() {
       "用法:\n"
       "  apparch_web [--port N] [--host 127.0.0.1] [--config file.ini]\n"
       "              [--auth-token token] [--auth-users users.ini\n"
-      "               --session-hours N]\n"
+      "               --session-hours N --session-file sessions.json]\n"
       "              [--tls-cert cert.pem --tls-key key.pem]\n"
       "              [--tls-pfx cert.p12 --tls-pfx-password pw]\n"
       "非回环 --host 必须提供 --auth-token 或 --auth-users，以及 TLS 证书。\n"
-      "用户库只存 PBKDF2 摘要；初始管理员需先用配置工具或 ini 文件创建。\n");
+      "用户库只存 PBKDF2 摘要；初始管理员需先用配置工具或 ini 文件创建。\n"
+      "--session-file 让登录会话跨进程重启续接，令牌用系统密钥库加密，\n"
+      "无系统密钥库的平台会拒绝该选项。\n");
   return 2;
 }
 
@@ -70,6 +74,10 @@ int main(int argc, char** argv) {
           static_cast<std::int64_t>(std::strtoll(args.text[++index].c_str(),
                                                  nullptr, 10)) *
           60 * 60;
+      continue;
+    }
+    if (arg == "--session-file" && index + 1U < args.size()) {
+      options.session_path = args.text[++index];
       continue;
     }
     if (arg == "--tls-cert" && index + 1U < args.size()) {

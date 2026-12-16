@@ -112,8 +112,18 @@ class AuthStore final {
   std::unique_ptr<Impl> impl_;
 };
 
-// Opaque, in-memory login sessions. Tokens come from secure_random_hex and are
-// never written to disk; restarting the process invalidates all sessions.
+// One live session in a portable form. Tokens are still secret; the caller is
+// responsible for protecting them before writing to disk (see the web console,
+// which uses platform::protect_secret).
+struct PersistedSession {
+  std::string token;
+  std::string user;
+  std::int64_t expires_at_ms = 0;
+};
+
+// Opaque login sessions. Tokens come from secure_random_hex. By default the
+// manager is memory-only; export_sessions/import_sessions let a caller persist
+// them across restarts, provided the tokens are protected on disk.
 class SessionManager final {
  public:
   explicit SessionManager(std::int64_t ttl_seconds =
@@ -131,6 +141,13 @@ class SessionManager final {
   std::size_t size() const;
   void set_ttl_seconds(std::int64_t seconds);
   std::int64_t ttl_seconds() const;
+
+  // Snapshot of every session that is still live, with its absolute expiry.
+  // The caller must protect tokens before persisting them.
+  std::vector<PersistedSession> export_sessions() const;
+  // Restores sessions, skipping expired or duplicate tokens. Existing tokens
+  // are left untouched, so repeated imports are harmless.
+  void import_sessions(const std::vector<PersistedSession>& sessions);
 
  private:
   struct Impl;

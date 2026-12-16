@@ -37,8 +37,14 @@ struct WebConsoleOptions {
   // Optional sink for audit records; without it the in-memory /api/audit ring
   // is the only copy. Lifetime is owned by the caller.
   foundation::LoggerPtr auth_logger;
-  // Session lifetime. Tokens are in-memory only and die with the process.
+  // Session lifetime. Tokens are in-memory only unless session_path is set.
   std::int64_t session_ttl_seconds = application::kDefaultSessionTtlSeconds;
+  // Optional file that keeps login sessions alive across a process restart.
+  // Tokens are encrypted with platform::protect_secret before being written,
+  // so the file never contains a usable bearer token in clear text. Setting a
+  // path on a platform without an OS secret store returns kUnsupported from
+  // start(); leaving it empty keeps the purely in-memory behaviour.
+  std::filesystem::path session_path;
   // Optional HTTPS listener. A non-loopback binding must enable TLS; bind to
   // loopback and use a reverse proxy or SSH tunnel when TLS is terminated
   // elsewhere. PEM fields work with OpenSSL; PFX works with SChannel.

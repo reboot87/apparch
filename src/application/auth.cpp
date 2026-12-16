@@ -512,6 +512,37 @@ std::int64_t SessionManager::ttl_seconds() const {
   return impl_->ttl_seconds;
 }
 
+std::vector<PersistedSession> SessionManager::export_sessions() const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->purge();
+  std::vector<PersistedSession> out;
+  out.reserve(impl_->sessions.size());
+  for (const auto& entry : impl_->sessions) {
+    out.push_back(
+        PersistedSession{entry.first, entry.second.user, entry.second.expires_ms});
+  }
+  return out;
+}
+
+void SessionManager::import_sessions(
+    const std::vector<PersistedSession>& sessions) {
+  const std::int64_t now = foundation::unix_millis();
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  for (const PersistedSession& session : sessions) {
+    if (session.token.empty() || session.user.empty() ||
+        session.expires_at_ms <= now) {
+      continue;
+    }
+    auto inserted = impl_->sessions.emplace(
+        session.token, Impl::Session{session.user, session.expires_at_ms});
+    if (!inserted.second && inserted.first->second.expires_ms <
+                                session.expires_at_ms) {
+      inserted.first->second = Impl::Session{session.user,
+                                             session.expires_at_ms};
+    }
+  }
+}
+
 AuditLog::AuditLog(std::size_t capacity, foundation::LoggerPtr logger)
     : capacity_(capacity == 0U ? 1U : capacity), logger_(std::move(logger)) {}
 

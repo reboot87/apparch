@@ -159,6 +159,37 @@ APPARCH_TEST_CASE("sessions expire and can be revoked") {
   }
 }
 
+APPARCH_TEST_CASE("sessions round-trip through export and import") {
+  using namespace apparch::application;
+  SessionManager source(3600);
+  auto alice = source.create("alice");
+  auto bob = source.create("bob");
+  APPARCH_CHECK(alice.ok());
+  APPARCH_CHECK(bob.ok());
+  if (!alice.ok() || !bob.ok()) return;
+
+  const std::vector<PersistedSession> exported = source.export_sessions();
+  APPARCH_CHECK_EQ(exported.size(), std::size_t{2});
+
+  SessionManager restored(3600);
+  restored.import_sessions(exported);
+  APPARCH_CHECK_EQ(restored.authenticate(alice.value()).value_or(""),
+                   std::string("alice"));
+  APPARCH_CHECK_EQ(restored.authenticate(bob.value()).value_or(""),
+                   std::string("bob"));
+  APPARCH_CHECK_EQ(restored.size(), std::size_t{2});
+
+  // Re-import is idempotent, and expired entries are dropped.
+  restored.import_sessions(exported);
+  APPARCH_CHECK_EQ(restored.size(), std::size_t{2});
+  std::vector<PersistedSession> stale = exported;
+  stale[0].expires_at_ms = 1;
+  stale.push_back(PersistedSession{"", "ghost", 9999999999999LL});
+  SessionManager filtered(3600);
+  filtered.import_sessions(stale);
+  APPARCH_CHECK_EQ(filtered.size(), std::size_t{1});
+}
+
 APPARCH_TEST_CASE("audit log keeps a bounded oldest-to-newest ring") {
   using namespace apparch::application;
   AuditLog log(3);

@@ -16,7 +16,9 @@
 #include <utility>
 #include <vector>
 
+#include "foundation/system/file.hpp"
 #include "foundation/text/json.hpp"
+#include "platform/secret_store.hpp"
 #include "platform/socket.hpp"
 #include "platform/tls.hpp"
 
@@ -253,12 +255,16 @@ const AUTH_REQUIRED=__APPARCH_AUTH_REQUIRED__;
 let API_TOKEN=sessionStorage.getItem('apparchToken')||'';
 if(AUTH_REQUIRED&&!API_TOKEN){API_TOKEN=prompt('请输入访问令牌（也可留空后用下方登录）')||'';
 if(API_TOKEN)sessionStorage.setItem('apparchToken',API_TOKEN)}
-let lastSeq=0;
+let lastSeq=0,unauthorized=false;
 async function api(path,body){const headers={};if(API_TOKEN)headers['X-AppArch-Token']=API_TOKEN;
 if(body)headers['Content-Type']='application/json';
-const r=await fetch(path,body?{method:'POST',headers,body:JSON.stringify(body)}:{headers});return r.json()}
-async function login(){const r=await api('/api/login',{user:$('login_user').value,password:$('login_pass').value});
-if(r.ok&&r.token){API_TOKEN=r.token;sessionStorage.setItem('apparchToken',r.token);$('login_pass').value='';await loadIdentity()}else alert(r.error||'登录失败')}
+const r=await fetch(path,body?{method:'POST',headers,body:JSON.stringify(body)}:{headers});
+if(r.status===401||r.status===403){unauthorized=true;API_TOKEN='';sessionStorage.removeItem('apparchToken');
+$('status').textContent='会话已失效，请重新登录';throw new Error('unauthorized')}
+return r.json()}
+async function login(){try{const r=await api('/api/login',{user:$('login_user').value,password:$('login_pass').value});
+if(r.ok&&r.token){API_TOKEN=r.token;unauthorized=false;sessionStorage.setItem('apparchToken',r.token);$('login_pass').value='';
+await loadIdentity();if(!window.__eventsStarted)window.__eventsStarted=startEvents()}else alert(r.error||'登录失败')}catch(e){}}
 async function logout(){await api('/api/logout',{});API_TOKEN='';sessionStorage.removeItem('apparchToken');await loadIdentity()}
 function setToken(){API_TOKEN=$('access_token').value;if(API_TOKEN)sessionStorage.setItem('apparchToken',API_TOKEN);else sessionStorage.removeItem('apparchToken');loadIdentity()}
 async function loadIdentity(){const r=await api('/api/identity');if(r.ok){$('identity').textContent=r.user+' / '+r.role+' ['+r.permissions+']';$('account').textContent=r.bearer?'共享令牌':(r.user||'未登录')}}
@@ -284,14 +290,17 @@ d.className=line.kind;d.textContent=line.time+' ['+line.kind+'] '+line.text;$('l
 $('log').scrollTop=$('log').scrollHeight}
 async function refresh(){const r=await api('/api/view');if(r.ok)applyView(r.view);else $('status').textContent=r.error}
 function startEvents(){if(!window.fetch||!window.TextDecoder)return false;
-async function run(){try{const r=await fetch('/api/events',{headers:{'X-AppArch-Token':API_TOKEN}});
+async function run(){if(unauthorized)return;
+try{const r=await fetch('/api/events',{headers:{'X-AppArch-Token':API_TOKEN}});
+if(r.status===401||r.status===403){unauthorized=true;API_TOKEN='';sessionStorage.removeItem('apparchToken');
+$('status').textContent='会话已失效，请重新登录';return}
 if(!r.ok||!r.body)throw new Error('sse');const reader=r.body.getReader();const decoder=new TextDecoder();let buffer='';
 for(;;){const part=await reader.read();if(part.done)break;buffer+=decoder.decode(part.value,{stream:true});
 let cut;while((cut=buffer.indexOf('\n\n'))>=0){const block=buffer.slice(0,cut);buffer=buffer.slice(cut+2);
 for(const line of block.split('\n'))if(line.startsWith('data: ')){try{applyView(JSON.parse(line.slice(6)))}catch(e){}}}}}
-catch(e){}setTimeout(run,1000)}
+catch(e){}if(!unauthorized)setTimeout(run,1000)}
 run();return true}
-loadIdentity();refresh().then(()=>{if(!startEvents())setInterval(refresh,1000)});
+loadIdentity().catch(()=>{});refresh().catch(()=>{}).then(()=>{if(!startEvents())setInterval(refresh,1000)});
 </script></body></html>)HTML";
   const std::string placeholder = "__APPARCH_AUTH_REQUIRED__";
   const std::size_t at = page.find(placeholder);
@@ -419,6 +428,8 @@ struct WebConsoleServer::Impl {
   std::uint16_t bound_port = 0;
   int receive_timeout_ms = 250;
   std::string config_path;
+  std::filesystem::path session_path;
+  bool sessions_persistent = false;
   std::string auth_token;
   std::unique_ptr<application::AuthStore> auth_store;
   std::unique_ptr<application::SessionManager> sessions;
@@ -436,6 +447,55 @@ struct WebConsoleServer::Impl {
 
   bool auth_required() const noexcept {
     return !auth_token.empty() || auth_store != nullptr;
+  }
+
+  // Writes all live sessions to `session_path`, encrypting each token with the
+  // OS secret store so the file never holds a usable bearer token. Failures are
+  // surfaced to the caller; a session already created in memory stays valid.
+  Result<void> save_sessions() const {
+    if (!sessions_persistent || !sessions) return {};
+    JsonValue root;
+    root.set("version", JsonValue(1));
+    JsonValue array;
+    for (const application::PersistedSession& session :
+         sessions->export_sessions()) {
+      auto protected_token = platform::protect_secret(session.token);
+      if (!protected_token) return protected_token.error();
+      JsonValue entry;
+      entry.set("token", JsonValue(std::move(protected_token).take()));
+      entry.set("user", JsonValue(session.user));
+      entry.set("expires", JsonValue(session.expires_at_ms));
+      array.push_back(std::move(entry));
+    }
+    root.set("sessions", std::move(array));
+    return foundation::atomic_write(session_path, root.dump());
+  }
+
+  // Restores previously persisted sessions. A missing file is an empty store.
+  // Any bad entry is skipped rather than aborting all sessions.
+  Result<void> load_sessions() {
+    if (!sessions_persistent || !sessions) return {};
+    auto exists = foundation::file_exists(session_path);
+    if (!exists) return exists.error();
+    if (!exists.value()) return {};
+    auto text = foundation::read_file(session_path);
+    if (!text) return text.error();
+    if (text.value().empty()) return {};
+    auto parsed = JsonValue::parse(text.value());
+    if (!parsed) return parsed.error();
+    std::vector<application::PersistedSession> restored;
+    const JsonValue& array = parsed.value()["sessions"];
+    const std::size_t count = array.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      const JsonValue& entry = array[i];
+      auto token = platform::unprotect_secret(entry["token"].as_string());
+      if (!token) continue;  // cipher text from another user/machine or corrupt
+      restored.push_back(application::PersistedSession{
+          std::move(token).take(), entry["user"].as_string(),
+          entry["expires"].as_int()});
+    }
+    sessions->import_sessions(restored);
+    return {};
   }
 
   // Resolve a presented token to a caller. The legacy bearer token maps to an
@@ -501,6 +561,11 @@ struct WebConsoleServer::Impl {
       }
       auto session = sessions->create(user);
       if (!session) return error_json(session.error().message);
+      auto saved = save_sessions();
+      if (!saved) {
+        audit_access(Identity{}, "session-save", user, false,
+                     saved.error().message);
+      }
       Identity logged_in;
       logged_in.user = user;
       const auto stored = auth_store->find(user);
@@ -517,6 +582,11 @@ struct WebConsoleServer::Impl {
     }
     if (method == "POST" && target == "/api/logout") {
       if (sessions) sessions->revoke(token);
+      auto saved = save_sessions();
+      if (!saved) {
+        audit_access(identity, "session-save", identity.user, false,
+                     saved.error().message);
+      }
       audit_access(identity, "logout", identity.user, true);
       return ok_json();
     }
@@ -980,6 +1050,20 @@ Result<void> WebConsoleServer::start(const WebConsoleOptions& options) {
   }
   impl_->sessions =
       std::make_unique<application::SessionManager>(options.session_ttl_seconds);
+  impl_->session_path = options.session_path;
+  impl_->sessions_persistent = !options.session_path.empty();
+  if (impl_->sessions_persistent && !platform::secret_store_available()) {
+    return Error(ErrorCode::kUnsupported,
+                 "start: session persistence requires an OS secret store");
+  }
+  if (impl_->sessions_persistent) {
+    auto loaded = impl_->load_sessions();
+    if (!loaded) {
+      Error error = loaded.error();
+      error.message = "start: load sessions failed: " + error.message;
+      return error;
+    }
+  }
   impl_->audit = std::make_unique<application::AuditLog>(
       200U, options.auth_logger);
 
