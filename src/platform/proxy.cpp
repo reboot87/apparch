@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "foundation/text/base64.hpp"
 #include "foundation/text/string.hpp"
 #include "platform/socket.hpp"
 
@@ -932,6 +933,113 @@ Result<std::unique_ptr<TcpConnection>> socks5_connect(
   auto port_read = read_exact(*channel, bound_port.data(), bound_port.size(),
                               timeout_ms);
   if (!port_read) return port_read.error();
+  return channel;
+}
+
+// Reads bytes one at a time until the CRLFCRLF that ends the CONNECT response
+// head. Reading byte-wise avoids swallowing tunnel bytes that a proxy may send
+// immediately after the head (TLS servers normally wait for the client, but a
+// proxy can coalesce data). Anything read past the delimiter is returned in
+// `prefix` so the caller can hand it to the TLS layer.
+Result<std::string> read_connect_head(ByteChannel& channel, int timeout_ms,
+                                      std::string* prefix) {
+  std::string head;
+  head.reserve(512U);
+  std::array<char, 1> byte{};
+  const std::int64_t deadline = now_ms() + std::max(1, timeout_ms);
+  for (;;) {
+    const std::int64_t remaining = deadline - now_ms();
+    if (remaining <= 0) return io_error(__func__, "timed out");
+    auto read = read_exact(
+        channel, byte.data(), byte.size(),
+        static_cast<int>(std::min<std::int64_t>(remaining, 60000)));
+    if (!read) return read.error();
+    head.push_back(byte[0]);
+    if (head.size() < 4U) continue;
+    const std::size_t end = head.size() - 4U;
+    if (head[end] != '\r' || head[end + 1U] != '\n' ||
+        head[end + 2U] != '\r' || head[end + 3U] != '\n') {
+      continue;
+    }
+    if (prefix != nullptr) prefix->clear();
+    if (head.size() > end + 4U) {
+      const std::string extra(head.data() + end + 4U, head.size() - end - 4U);
+      if (prefix != nullptr) *prefix = extra;
+      head.erase(end + 4U);
+    }
+    return head;
+  }
+}
+
+int connect_status_code(std::string_view head) {
+  const std::size_t space = head.find(' ');
+  if (space == std::string_view::npos || space + 3U > head.size()) return 0;
+  int code = 0;
+  for (std::size_t i = 0; i < 3U; ++i) {
+    const char c = head[space + 1U + i];
+    if (c < '0' || c > '9') return 0;
+    code = code * 10 + (c - '0');
+  }
+  return code;
+}
+
+Result<std::unique_ptr<TcpConnection>> http_connect(
+    std::string_view proxy_url, std::string_view target_host,
+    std::uint16_t target_port, int timeout_ms, std::string* prefix) {
+  if (prefix != nullptr) prefix->clear();
+  auto scheme = proxy_scheme(proxy_url);
+  if (!scheme) return scheme.error();
+  if (scheme.value() != "http") {
+    return invalid_error(__func__, "expected an http:// proxy URL");
+  }
+  if (target_host.empty()) return invalid_error(__func__, "empty target host");
+  if (target_port == 0U) return invalid_error(__func__, "invalid target port");
+
+  ProxyCredentials credentials;
+  auto proxy = parse_proxy_endpoint(proxy_url, &credentials);
+  if (!proxy) return proxy.error();
+
+  auto connected = tcp_connect(proxy.value(), timeout_ms);
+  if (!connected) return connected.error();
+  auto channel = std::move(connected).take();
+
+  // CONNECT uses authority-form: host:port. Bracket IPv6 literals; the caller
+  // passes the bare address without brackets, matching socks5_connect().
+  std::string authority;
+  std::array<std::uint8_t, 16> ipv6{};
+  if (target_host.find(':') != std::string_view::npos &&
+      parse_ipv6(target_host, &ipv6)) {
+    authority = '[';
+    authority += target_host;
+    authority += ']';
+  } else {
+    authority = std::string(target_host);
+  }
+  authority += ':';
+  authority += std::to_string(target_port);
+
+  std::string request = "CONNECT " + authority + " HTTP/1.1\r\nHost: " +
+                        authority + "\r\n";
+  const bool use_auth = !credentials.username.empty() ||
+                        !credentials.password.empty();
+  if (use_auth) {
+    const std::string token =
+        credentials.username + ":" + credentials.password;
+    request += "Proxy-Authorization: Basic " +
+               foundation::base64_encode(token) + "\r\n";
+  }
+  request += "\r\n";
+  if (!send_all(*channel, request.data(), request.size())) {
+    return io_error(__func__, "failed to send HTTP CONNECT");
+  }
+
+  auto head = read_connect_head(*channel, timeout_ms, prefix);
+  if (!head) return head.error();
+  const int code = connect_status_code(head.value());
+  if (code < 200 || code >= 300) {
+    return format_error(__func__, "HTTP CONNECT failed with status " +
+                                      std::to_string(code));
+  }
   return channel;
 }
 

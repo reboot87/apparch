@@ -3,6 +3,7 @@
 #include "support/test_helpers.hpp"
 
 #include "foundation/diagnostics/test.hpp"
+#include "foundation/text/base64.hpp"
 #include "platform/http.hpp"
 #include "platform/proxy.hpp"
 #include "platform/socket.hpp"
@@ -233,7 +234,205 @@ class FakeSocks5Server {
   std::thread thread_;
 };
 
+// Minimal HTTP CONNECT proxy: reads the CONNECT request line and headers,
+// optionally requires Basic auth, replies 200/407 and then relays one HTTP
+// response on the established tunnel.
+class FakeConnectProxy {
+ public:
+  FakeConnectProxy() = default;
+  ~FakeConnectProxy() { stop(); }
+  FakeConnectProxy(const FakeConnectProxy&) = delete;
+  FakeConnectProxy& operator=(const FakeConnectProxy&) = delete;
+
+  bool start(std::string tunnel_response = {}, bool require_auth = false,
+             std::string expected_user = {}, std::string expected_password = {}) {
+    auto bound = TcpListener::bind({"127.0.0.1", 0});
+    if (!bound) return false;
+    listener_ = std::shared_ptr<TcpListener>(std::move(bound).take());
+    port_ = listener_->port();
+    tunnel_response_ = std::move(tunnel_response);
+    require_auth_ = require_auth;
+    expected_user_ = std::move(expected_user);
+    expected_password_ = std::move(expected_password);
+    thread_ = std::thread([this] { serve(); });
+    return true;
+  }
+
+  std::uint16_t port() const noexcept { return port_; }
+
+  std::string connect_line() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return connect_line_;
+  }
+
+  std::string authorization() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return authorization_;
+  }
+
+  std::string request() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return request_;
+  }
+
+  void stop() {
+    if (listener_) listener_->close();
+    if (thread_.joinable()) thread_.join();
+  }
+
+ private:
+  void serve() {
+    auto accepted = listener_->accept(3000);
+    if (accepted.status != apparch::platform::AcceptStatus::kAccepted ||
+        !accepted.connection) {
+      return;
+    }
+    ByteChannel& channel = *accepted.connection;
+    std::string head;
+    char buffer[1024] = {};
+    while (head.find("\r\n\r\n") == std::string::npos) {
+      const auto result = channel.receive(buffer, sizeof(buffer), 3000);
+      if (result.status != apparch::platform::IoStatus::kOk ||
+          result.bytes == 0U) {
+        return;
+      }
+      head.append(buffer, result.bytes);
+    }
+    const std::size_t line_end = head.find("\r\n");
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      connect_line_ = head.substr(0U, line_end);
+    }
+    for (const std::string_view header :
+         {std::string_view("Proxy-Authorization: ")}) {
+      const std::size_t at = head.find(header);
+      if (at == std::string::npos) continue;
+      std::size_t end = head.find("\r\n", at);
+      if (end == std::string::npos) end = head.size();
+      std::lock_guard<std::mutex> lock(mutex_);
+      authorization_ = head.substr(at + header.size(), end - at - header.size());
+    }
+    if (require_auth_) {
+      std::string observed;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        observed = authorization_;
+      }
+      const bool ok = observed ==
+                      "Basic " + apparch::foundation::base64_encode(
+                                     expected_user_ + ":" + expected_password_);
+      if (!ok) {
+        const std::string reply =
+            "HTTP/1.1 407 Proxy Authentication Required\r\n"
+            "Proxy-Authenticate: Basic realm=\"proxy\"\r\n"
+            "Content-Length: 0\r\n\r\n";
+        channel.send(reply.data(), reply.size());
+        return;
+      }
+    }
+    const std::string reply =
+        "HTTP/1.1 200 Connection established\r\n\r\n";
+    if (!channel.send(reply.data(), reply.size()).ok()) return;
+
+    std::string tunnel;
+    while (tunnel.find("\r\n\r\n") == std::string::npos) {
+      const auto result = channel.receive(buffer, sizeof(buffer), 3000);
+      if (result.status != apparch::platform::IoStatus::kOk ||
+          result.bytes == 0U) {
+        return;
+      }
+      tunnel.append(buffer, result.bytes);
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      request_ = tunnel;
+    }
+    if (!tunnel_response_.empty()) {
+      channel.send(tunnel_response_.data(), tunnel_response_.size());
+    }
+  }
+
+  std::shared_ptr<TcpListener> listener_;
+  std::uint16_t port_ = 0;
+  std::string tunnel_response_;
+  bool require_auth_ = false;
+  std::string expected_user_;
+  std::string expected_password_;
+  mutable std::mutex mutex_;
+  std::string connect_line_;
+  std::string authorization_;
+  std::string request_;
+  std::thread thread_;
+};
+
 }  // namespace
+
+APPARCH_TEST_CASE("HTTP CONNECT builds a tunnel with authority-form target") {
+  FakeConnectProxy proxy;
+  APPARCH_CHECK(proxy.start("tunnel-ok"));
+  if (!proxy.port()) return;
+
+  auto connected = apparch::platform::http_connect(
+      "http://127.0.0.1:" + std::to_string(proxy.port()), "example.test", 8443,
+      3000);
+  APPARCH_CHECK(connected.ok());
+  if (!connected.ok()) {
+    proxy.stop();
+    return;
+  }
+  APPARCH_CHECK_EQ(proxy.connect_line(),
+                   std::string("CONNECT example.test:8443 HTTP/1.1"));
+  auto channel = std::move(connected).take();
+  const std::string payload = "GET /inside HTTP/1.1\r\nHost: x\r\n\r\n";
+  APPARCH_CHECK(channel->send(payload.data(), payload.size()).ok());
+  proxy.stop();
+}
+
+APPARCH_TEST_CASE("HTTP CONNECT sends Basic credentials and reports 407") {
+  FakeConnectProxy proxy;
+  APPARCH_CHECK(proxy.start({}, true, "alice", "s@cret"));
+  if (!proxy.port()) return;
+
+  const std::string url =
+      "http://alice:s%40cret@127.0.0.1:" + std::to_string(proxy.port());
+  auto connected = apparch::platform::http_connect(url, "example.test", 443, 3000);
+  APPARCH_CHECK(connected.ok());
+  if (connected.ok()) {
+    APPARCH_CHECK_EQ(
+        proxy.authorization(),
+        "Basic " + apparch::foundation::base64_encode("alice:s@cret"));
+    connected.value()->close();
+  }
+  proxy.stop();
+
+  FakeConnectProxy rejecting;
+  APPARCH_CHECK(rejecting.start({}, true, "bob", "wrong"));
+  if (!rejecting.port()) return;
+  auto rejected = apparch::platform::http_connect(
+      "http://alice:secret@127.0.0.1:" + std::to_string(rejecting.port()),
+      "example.test", 443, 3000);
+  APPARCH_CHECK(!rejected.ok());
+  rejecting.stop();
+}
+
+APPARCH_TEST_CASE("HTTPS requests use an HTTP CONNECT proxy") {
+  // No TLS server here; assert that the session routes https through a CONNECT
+  // tunnel by observing the CONNECT line before the handshake fails.
+  FakeConnectProxy proxy;
+  APPARCH_CHECK(proxy.start());
+  if (!proxy.port()) return;
+
+  HttpRequest request;
+  request.url = "https://127.0.0.1:9/";
+  request.proxy_url = "http://127.0.0.1:" + std::to_string(proxy.port());
+  request.timeout_millis = 2000;
+  HttpSession session;
+  auto response = session.request(request);
+  APPARCH_CHECK(!response.ok());
+  APPARCH_CHECK_EQ(proxy.connect_line(),
+                   std::string("CONNECT 127.0.0.1:9 HTTP/1.1"));
+  proxy.stop();
+}
 
 APPARCH_TEST_CASE("PAC resolves shExpMatch, direct rules and the default") {
   const std::string pac =

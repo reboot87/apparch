@@ -86,8 +86,10 @@ struct HttpRequest {
   std::size_t timeout_millis = 10000;
   // Response body cap; a larger body is an error rather than an allocation.
   std::size_t max_body_bytes = 16U * 1024U * 1024U;
-  // Optional HTTP forward proxy. Only http:// proxies are supported; the
-  // request target is sent in absolute form, as HTTP/1.1 requires.
+  // Optional HTTP forward proxy (http:// only). Plain HTTP requests use the
+  // absolute-form target; https requests use CONNECT and then handshake end to
+  // end through the tunnel. Credentials in the URL are sent as Basic
+  // Proxy-Authorization.
   std::string proxy_url;
   // Optional SOCKS5 forward proxy (`socks5://host:port`, credentials allowed).
   // The target is tunnelled with CONNECT, so HTTPS works through SOCKS5.

@@ -1132,7 +1132,8 @@ struct HttpSession::Impl {
 
   static std::string pool_key(const Endpoint& endpoint, bool tls,
                               const HttpRequest& request,
-                              const std::string& socks_target) {
+                              const std::string& socks_target,
+                              const std::string& connect_target) {
     // TLS settings are part of the key: a session must never reuse a
     // connection that was established with different trust or identity
     // settings. Hash in-memory PFX blobs so the key stays log-safe.
@@ -1165,14 +1166,19 @@ struct HttpSession::Impl {
     key += ":httpproxy=" + request.proxy_url;
     key += ":socksproxy=" + request.socks5_proxy_url;
     key += ":sockstarget=" + socks_target;
+    // A CONNECT tunnel is bound to one origin; a pooled tunnel must never be
+    // reused for a different target even though the proxy endpoint is shared.
+    key += ":connecttarget=" + connect_target;
     return key;
   }
 
   Result<std::unique_ptr<ByteChannel>> acquire(
       const Endpoint& endpoint, std::string* prefix, int timeout_ms, bool tls,
       const HttpRequest& request, const std::string& server_name,
-      const std::string& socks_target, std::uint16_t target_port) {
-    const std::string key = pool_key(endpoint, tls, request, socks_target);
+      const std::string& socks_target, std::uint16_t target_port,
+      const std::string& connect_target) {
+    const std::string key =
+        pool_key(endpoint, tls, request, socks_target, connect_target);
     auto found = connections.find(key);
     if (found != connections.end()) {
       if (!found->second.channel->closed()) {
@@ -1188,6 +1194,12 @@ struct HttpSession::Impl {
       if (!request.socks5_proxy_url.empty()) {
         return socks5_connect(request.socks5_proxy_url, socks_target,
                               target_port, timeout_ms);
+      }
+      if (tls && !request.proxy_url.empty()) {
+        // CONNECT returns a tunnel positioned at the TLS handshake. The head
+        // reader stops exactly at CRLFCRLF, so no handshake bytes are consumed.
+        return http_connect(request.proxy_url, server_name, target_port,
+                            timeout_ms);
       }
       return tcp_connect(endpoint, timeout_ms);
     }();
@@ -1358,14 +1370,18 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
 
     std::string request_target = target.target;
     std::string socks_target;
+    std::string connect_target;
     if (!request.proxy_url.empty()) {
-      if (use_tls) {
-        return invalid_error(__func__, "https through an HTTP proxy is not supported; use SOCKS5");
-      }
       auto proxy = parse_proxy_endpoint(request.proxy_url);
       if (!proxy) return proxy.error();
       endpoint = proxy.value();
-      request_target = "http://" + authority_text(target) + target.target;
+      if (use_tls) {
+        // CONNECT establishes a tunnel; inside it the request is origin-form
+        // and TLS is end-to-end to the origin, not to the proxy.
+        connect_target = authority_text(target);
+      } else {
+        request_target = "http://" + authority_text(target) + target.target;
+      }
     } else if (!request.socks5_proxy_url.empty()) {
       auto proxy = parse_proxy_endpoint(request.socks5_proxy_url);
       if (!proxy) return proxy.error();
@@ -1376,10 +1392,11 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
     const int timeout = static_cast<int>(std::min<std::size_t>(
         request.timeout_millis, 60000U));
     std::string prefix;
-    const std::string pool_key =
-        HttpSession::Impl::pool_key(endpoint, use_tls, request, socks_target);
+    const std::string pool_key = HttpSession::Impl::pool_key(
+        endpoint, use_tls, request, socks_target, connect_target);
     auto acquired = impl_->acquire(endpoint, &prefix, timeout, use_tls, request,
-                                   target.host, socks_target, target_port);
+                                   target.host, socks_target, target_port,
+                                   connect_target);
     if (!acquired) {
       return Error(ErrorCode::kIo,
                    __func__ + std::string(": connect to ") + endpoint.host +
@@ -1775,14 +1792,16 @@ Result<HttpResponseStream> HttpSession::open_stream_impl(
 
   std::string request_target = target.target;
   std::string socks_target;
+  std::string connect_target;
   if (!request.proxy_url.empty()) {
-    if (use_tls) {
-      return invalid_error(__func__, "https through an HTTP proxy is not supported; use SOCKS5");
-    }
     auto proxy = parse_proxy_endpoint(request.proxy_url);
     if (!proxy) return proxy.error();
     endpoint = proxy.value();
-    request_target = "http://" + authority_text(target) + target.target;
+    if (use_tls) {
+      connect_target = authority_text(target);
+    } else {
+      request_target = "http://" + authority_text(target) + target.target;
+    }
   } else if (!request.socks5_proxy_url.empty()) {
     auto proxy = parse_proxy_endpoint(request.socks5_proxy_url);
     if (!proxy) return proxy.error();
@@ -1793,10 +1812,11 @@ Result<HttpResponseStream> HttpSession::open_stream_impl(
   const int timeout = static_cast<int>(std::min<std::size_t>(
       request.timeout_millis, 60000U));
   std::string prefix;
-  const std::string key =
-      HttpSession::Impl::pool_key(endpoint, use_tls, request, socks_target);
+  const std::string key = HttpSession::Impl::pool_key(
+      endpoint, use_tls, request, socks_target, connect_target);
   auto acquired = impl_->acquire(endpoint, &prefix, timeout, use_tls, request,
-                                 target.host, socks_target, target_port);
+                                 target.host, socks_target, target_port,
+                                 connect_target);
   if (!acquired) {
     return Error(ErrorCode::kIo, __func__ + std::string(": connect to ") +
                                      endpoint.host + ":" +

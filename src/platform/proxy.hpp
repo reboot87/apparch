@@ -1,6 +1,7 @@
 #pragma once
 
-// Forward-proxy support: SOCKS5 CONNECT and a deterministic subset of PAC.
+// Forward-proxy support: HTTP CONNECT, SOCKS5 CONNECT and a deterministic
+// subset of PAC.
 //
 // SOCKS5 follows RFC 1928/1929 with username/password authentication. PAC is
 // deliberately *not* a JavaScript interpreter: it understands the common
@@ -49,6 +50,18 @@ foundation::Result<std::string> proxy_scheme(std::string_view url);
 foundation::Result<std::unique_ptr<TcpConnection>> socks5_connect(
     std::string_view proxy_url, std::string_view target_host,
     std::uint16_t target_port, int timeout_ms);
+
+// Opens a TCP connection to an http:// proxy, performs an HTTP/1.1 CONNECT for
+// `target_host:target_port` and returns a byte channel positioned at the start
+// of the tunnelled protocol (normally a TLS handshake). Proxy credentials from
+// the URL are sent as a Basic Proxy-Authorization header. A non-2xx status is
+// an error; the response head is read up to CRLFCRLF and any bytes already
+// delivered after it are preserved for the caller through `prefix`.
+// `target_host` may be a DNS name, an IPv4 literal or a bracket-free IPv6
+// literal; bracketed IPv6 is added for the CONNECT authority line.
+foundation::Result<std::unique_ptr<TcpConnection>> http_connect(
+    std::string_view proxy_url, std::string_view target_host,
+    std::uint16_t target_port, int timeout_ms, std::string* prefix = nullptr);
 
 // Evaluates a PAC script for `url` and `host`. The first matching rule wins,
 // and the final return statement is the default. See the file header for the
