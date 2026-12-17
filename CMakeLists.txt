@@ -157,6 +157,10 @@ add_executable(apparch_tests
   tests/test_proxy.cpp
   tests/test_discovery.cpp
   tests/test_turn.cpp
+  tests/test_ice.cpp
+  tests/test_mdns.cpp
+  tests/test_http_transfer.cpp
+  tests/test_network_watch.cpp
   tests/test_rtp.cpp
   tests/test_net_player.cpp
   tests/test_net_media.cpp

@@ -155,6 +155,16 @@ class UdpSocket {
   virtual std::uint16_t port() const = 0;
   virtual IoDescriptor io_descriptor() const noexcept = 0;
 
+  // Joins an IPv4 multicast group (for example "224.0.0.251" for mDNS).
+  // `local` selects the interface to listen on; empty means the default
+  // interface. Call after bind(), before receiving group traffic.
+  virtual foundation::Result<void> join_multicast(
+      std::string_view group, std::string_view local = {}) = 0;
+
+  // Sets the TTL of outbound multicast datagrams. 1 keeps traffic on the
+  // local link, which is the default for mDNS/DNS-SD.
+  virtual foundation::Result<void> set_multicast_ttl(int ttl) = 0;
+
   static foundation::Result<std::unique_ptr<UdpSocket>> bind(
       const Endpoint& endpoint);
 };
@@ -231,5 +241,12 @@ foundation::Result<Endpoint> parse_endpoint(std::string_view text);
 
 // True when the local networking stack came up. Cheap to call repeatedly.
 bool network_available();
+
+// Enumerates up, non-loopback local unicast addresses (IPv4 and IPv6). Useful
+// for ICE host candidates and for detecting network changes. Loopback and
+// link-local addresses are omitted so callers do not advertise endpoints that
+// peers cannot reach. An empty result on a healthy stack is not an error; it
+// just means the machine has only loopback connectivity.
+foundation::Result<std::vector<Endpoint>> local_interfaces();
 
 }  // namespace apparch::platform

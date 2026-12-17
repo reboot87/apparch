@@ -11,11 +11,14 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <sddl.h>
+#include <iphlpapi.h>
 #else
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <netdb.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/select.h>
@@ -207,6 +210,114 @@ Endpoint endpoint_of(const sockaddr_storage& storage, SockLen length) {
   endpoint.host = numeric_host(storage, length);
   endpoint.port = port_of(storage);
   return endpoint;
+}
+
+// True for addresses that peers on other hosts can reach: not loopback, link
+// local (169.254.* / fe80::) or unspecified. Used by local_interfaces() so ICE
+// does not advertise useless candidates.
+bool routable_local_address(const sockaddr_storage& storage) {
+  if (storage.ss_family == AF_INET) {
+    const auto* addr = reinterpret_cast<const sockaddr_in*>(&storage);
+    const std::uint8_t first = reinterpret_cast<const std::uint8_t*>(
+        &addr->sin_addr)[0];
+    const std::uint8_t second = reinterpret_cast<const std::uint8_t*>(
+        &addr->sin_addr)[1];
+    return first != 127U && !(first == 169U && second == 254U);
+  }
+  if (storage.ss_family == AF_INET6) {
+    const auto* addr = reinterpret_cast<const sockaddr_in6*>(&storage);
+    const std::uint8_t* bytes =
+        reinterpret_cast<const std::uint8_t*>(&addr->sin6_addr);
+    const bool loopback = addr->sin6_addr.s6_addr[15U] == 1U &&
+        std::all_of(bytes, bytes + 15U,
+                    [](std::uint8_t b) { return b == 0U; });
+    const bool link_local = bytes[0] == 0xFEU && (bytes[1] & 0xC0U) == 0x80U;
+    return !loopback && !link_local && !IN6_IS_ADDR_UNSPECIFIED(&addr->sin6_addr);
+  }
+  return false;
+}
+
+Result<std::vector<Endpoint>> enumerate_local_interfaces() {
+  std::vector<Endpoint> result;
+#if defined(_WIN32)
+  ULONG size = 15'000U;
+  std::vector<std::uint8_t> buffer(size);
+  const DWORD flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                      GAA_FLAG_SKIP_DNS_SERVER;
+  ULONG attempt = 0;
+  DWORD status;
+  while ((status = ::GetAdaptersAddresses(AF_UNSPEC, flags, nullptr,
+                        reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()),
+                        &size)) == ERROR_BUFFER_OVERFLOW &&
+         attempt++ < 3U) {
+    buffer.resize(size);
+  }
+  if (status != NO_ERROR) {
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": GetAdaptersAddresses failed");
+  }
+  auto* adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+  for (; adapter != nullptr; adapter = adapter->Next) {
+    if (adapter->OperStatus != IfOperStatusUp) continue;
+    if (adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+    for (auto* address = adapter->FirstUnicastAddress; address != nullptr;
+         address = address->Next) {
+      sockaddr_storage storage{};
+      if (address->Address.lpSockaddr == nullptr) continue;
+      if (address->Address.iSockaddrLength > static_cast<int>(sizeof(storage)))
+        continue;
+      std::memcpy(&storage, address->Address.lpSockaddr,
+                  address->Address.iSockaddrLength);
+      if (!routable_local_address(storage)) continue;
+      const SockLen length =
+          static_cast<SockLen>(address->Address.iSockaddrLength);
+      const std::string host = numeric_host(storage, length);
+      if (host.empty()) continue;
+      Endpoint endpoint;
+      endpoint.host = host;
+      result.push_back(std::move(endpoint));
+    }
+  }
+#else
+  ifaddrs* addresses = nullptr;
+  if (::getifaddrs(&addresses) != 0) {
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": getifaddrs failed");
+  }
+  struct IfAddrsGuard {
+    ifaddrs* pointer;
+    ~IfAddrsGuard() { ::freeifaddrs(pointer); }
+  } guard{addresses};
+  for (ifaddrs* item = addresses; item != nullptr; item = item->ifa_next) {
+    if (item->ifa_addr == nullptr || item->ifa_flags == 0U) continue;
+    if ((item->ifa_flags & IFF_UP) == 0U ||
+        (item->ifa_flags & IFF_LOOPBACK) != 0U) continue;
+    const sa_family_t family = item->ifa_addr->sa_family;
+    if (family != AF_INET && family != AF_INET6) continue;
+    const SockLen length = family == AF_INET
+        ? static_cast<SockLen>(sizeof(sockaddr_in))
+        : static_cast<SockLen>(sizeof(sockaddr_in6));
+    sockaddr_storage storage{};
+    std::memcpy(&storage, item->ifa_addr, length);
+    if (!routable_local_address(storage)) continue;
+    const std::string host = numeric_host(storage, length);
+    if (host.empty()) continue;
+    Endpoint endpoint;
+    endpoint.host = host;
+    result.push_back(std::move(endpoint));
+  }
+#endif
+  // De-duplicate interfaces that share an address (common with virtual NICs).
+  std::sort(result.begin(), result.end(), [](const Endpoint& a,
+                                             const Endpoint& b) {
+    return a.host < b.host;
+  });
+  result.erase(std::unique(result.begin(), result.end(),
+                           [](const Endpoint& a, const Endpoint& b) {
+                             return a.host == b.host;
+                           }),
+               result.end());
+  return result;
 }
 
 // One candidate address plus its sockaddr length.
@@ -555,6 +666,56 @@ class UdpSocketImpl final : public UdpSocket {
   IoDescriptor io_descriptor() const noexcept override {
     if (handle_ == kInvalidSocket) return {};
     return {static_cast<std::uintptr_t>(handle_), 1};
+  }
+
+  Result<void> join_multicast(std::string_view group,
+                              std::string_view local) override {
+    if (handle_ == kInvalidSocket) {
+      return Error(ErrorCode::kInvalidState,
+                   std::string(__func__) + ": socket already closed");
+    }
+    const std::string group_text(group);
+    const std::string local_text(local);
+    ip_mreq membership{};
+    if (::inet_pton(AF_INET, group_text.c_str(), &membership.imr_multiaddr) !=
+        1) {
+      return Error(ErrorCode::kInvalidArgument,
+                   std::string(__func__) + ": invalid multicast group " +
+                       group_text);
+    }
+    membership.imr_interface.s_addr = htonl(INADDR_ANY);
+    if (!local.empty()) {
+      if (::inet_pton(AF_INET, local_text.c_str(),
+                      &membership.imr_interface) != 1) {
+        return Error(ErrorCode::kInvalidArgument,
+                     std::string(__func__) + ": invalid local interface " +
+                         local_text);
+      }
+    }
+    if (::setsockopt(handle_, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                     reinterpret_cast<const char*>(&membership),
+                     sizeof(membership)) != 0) {
+      return Error(ErrorCode::kIo, std::string(__func__) +
+                                       ": cannot join multicast group " +
+                                       std::string(group));
+    }
+    return {};
+  }
+
+  Result<void> set_multicast_ttl(int ttl) override {
+    if (handle_ == kInvalidSocket) {
+      return Error(ErrorCode::kInvalidState,
+                   std::string(__func__) + ": socket already closed");
+    }
+    const unsigned char value = static_cast<unsigned char>(
+        std::clamp(ttl, 0, 255));
+    if (::setsockopt(handle_, IPPROTO_IP, IP_MULTICAST_TTL,
+                     reinterpret_cast<const char*>(&value), sizeof(value)) !=
+        0) {
+      return Error(ErrorCode::kIo,
+                   std::string(__func__) + ": cannot set multicast TTL");
+    }
+    return {};
   }
 
  private:
@@ -1409,6 +1570,14 @@ class IoReactorImpl final : public IoReactor {
 }  // namespace
 
 bool network_available() { return ensure_stack(); }
+
+Result<std::vector<Endpoint>> local_interfaces() {
+  if (!ensure_stack()) {
+    return Error(ErrorCode::kIo,
+                 std::string(__func__) + ": network stack unavailable");
+  }
+  return enumerate_local_interfaces();
+}
 
 Result<std::unique_ptr<IoReactor>> IoReactor::create() {
   return std::unique_ptr<IoReactor>(new IoReactorImpl());

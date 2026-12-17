@@ -53,7 +53,11 @@ add_library(apparch_platform STATIC
   file_kv_store.cpp
   store_factory.cpp
   discovery.cpp
+  ice.cpp
+  mdns.cpp
   http.cpp
+  http_transfer.cpp
+  network_watch.cpp
   net_media.cpp
   rtp.cpp
   net_player.cpp
@@ -87,6 +91,7 @@ if(WIN32)
   target_link_libraries(apparch_platform PRIVATE
     advapi32
     crypt32
+    iphlpapi
     ws2_32
     mf mfplat mfreadwrite mfuuid
     d3d11 dxgi
