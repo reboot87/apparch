@@ -132,7 +132,6 @@ APPARCH_TEST_CASE("mDNS SRV, TXT and A RDATA round-trip") {
   auto decoded_a = mdns_decode_a_rdata(a);
   APPARCH_CHECK(decoded_a.ok());
   APPARCH_CHECK_EQ(decoded_a.value(), std::string("192.0.2.10"));
-  (void)mdns_encode_name;  // already covered above; keep includes honest
 }
 
 APPARCH_TEST_CASE("mDNS daemons discover a service over loopback unicast") {
