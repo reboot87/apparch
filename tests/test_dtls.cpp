@@ -155,8 +155,10 @@ APPARCH_TEST_CASE("DTLS exporter derives matching SRTP keys on both peers") {
       APPARCH_CHECK(client_keys.ok());
       APPARCH_CHECK(server_keys.ok());
       if (client_keys.ok() && server_keys.ok()) {
+        // Client-to-server traffic uses the client write key on both ends:
+        // the sender protects with it and the server receiver verifies with it.
         apparch::platform::SrtpContext sender(client_keys.value());
-        apparch::platform::SrtpContext receiver(server_keys.value());
+        apparch::platform::SrtpContext receiver(client_keys.value());
         apparch::platform::RtpPacket packet;
         packet.payload_type = 96U;
         packet.sequence = 1U;
@@ -171,6 +173,21 @@ APPARCH_TEST_CASE("DTLS exporter derives matching SRTP keys on both peers") {
             auto plain = receiver.unprotect_rtp(srtp.value());
             APPARCH_CHECK(plain.ok());
             if (plain.ok()) APPARCH_CHECK_EQ(plain.value(), wire.value());
+          }
+        }
+        // Reverse direction (server->client) uses the server write key.
+        apparch::platform::SrtpContext server_sender(server_keys.value());
+        apparch::platform::SrtpContext client_receiver(server_keys.value());
+        packet.sequence = 2U;
+        auto reverse_wire = apparch::platform::encode_rtp(packet);
+        APPARCH_CHECK(reverse_wire.ok());
+        if (reverse_wire.ok()) {
+          auto srtp = server_sender.protect_rtp(reverse_wire.value());
+          APPARCH_CHECK(srtp.ok());
+          if (srtp.ok()) {
+            auto plain = client_receiver.unprotect_rtp(srtp.value());
+            APPARCH_CHECK(plain.ok());
+            if (plain.ok()) APPARCH_CHECK_EQ(plain.value(), reverse_wire.value());
           }
         }
       }
