@@ -29,6 +29,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace apparch::platform {
 
@@ -517,16 +518,16 @@ foundation::Result<std::string> DtlsSession::export_keying_material(
   if (label.empty() || length == 0U || length > 4096U) {
     return invalid_error(__func__, "invalid exporter label or length");
   }
-  std::string out(length, '\0');
+  std::vector<unsigned char> buffer(length, 0U);
   ERR_clear_error();
   const int exported = SSL_export_keying_material(
-      impl_->ssl, out.data(), length, label.data(), label.size(), nullptr, 0U,
-      0);
+      impl_->ssl, buffer.data(), length, label.data(), label.size(), nullptr,
+      0U, 0);
   if (exported != 1) {
     return io_error(__func__,
                     "SSL_export_keying_material failed: " + ssl_error_text());
   }
-  return out;
+  return std::string(reinterpret_cast<const char*>(buffer.data()), length);
 }
 
 bool DtlsSession::peer_certificate_present() const noexcept {
