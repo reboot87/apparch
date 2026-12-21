@@ -1,6 +1,7 @@
 #include "platform/net_player.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -223,6 +224,7 @@ struct RtpMediaSender::Impl {
   UdpSocket* socket = nullptr;
   Endpoint target;
   RtpMediaOptions options;
+  std::optional<SrtpContext> srtp;
   std::uint32_t ssrc = 0U;
   std::uint16_t sequence = 0U;
   std::uint32_t packet_count = 0U;
@@ -249,6 +251,9 @@ Result<RtpMediaSender> RtpMediaSender::create(
   sender.impl_->target = std::move(target);
   sender.impl_->options = options;
   sender.impl_->ssrc = options.ssrc == 0U ? random_ssrc() : options.ssrc;
+  if (options.srtp_keys.has_value()) {
+    sender.impl_->srtp.emplace(options.srtp_keys.value());
+  }
   return sender;
 }
 
@@ -276,6 +281,11 @@ Result<void> RtpMediaSender::send(const MediaSample& sample) {
 
   auto wire = encode_rtp(packet);
   if (!wire) return wire.error();
+  if (impl_->srtp.has_value()) {
+    auto protected_wire = impl_->srtp->protect_rtp(wire.value());
+    if (!protected_wire) return protected_wire.error();
+    wire = std::move(protected_wire);
+  }
   auto sent = impl_->socket->send_to(impl_->target, wire.value().data(),
                                      wire.value().size());
   if (!sent) return sent.error();
@@ -297,6 +307,11 @@ Result<void> RtpMediaSender::send_sender_report(std::int64_t unix_ms) {
   report.octet_count = impl_->octet_count;
   auto wire = encode_rtcp_sr(report);
   if (!wire) return wire.error();
+  if (impl_->srtp.has_value()) {
+    auto protected_wire = impl_->srtp->protect_rtcp(wire.value());
+    if (!protected_wire) return protected_wire.error();
+    wire = std::move(protected_wire);
+  }
   auto sent = impl_->socket->send_to(impl_->target, wire.value().data(),
                                      wire.value().size());
   if (!sent) return sent.error();
@@ -314,6 +329,9 @@ std::uint16_t RtpMediaSender::sequence() const noexcept {
 struct RtpMediaSource::Impl {
   std::unique_ptr<UdpSocket> socket;
   RtpMediaOptions options;
+  std::optional<SrtpContext> srtp;
+  JitterBuffer playout;
+  bool use_jitter = false;
   MediaInfo info;
   std::uint32_t ssrc = 0U;
   RtpReorder reorder;
@@ -372,6 +390,12 @@ struct RtpMediaSource::Impl {
     have_transit = true;
   }
 
+  // Pulls the media timestamp out of a decoded sample (video or audio).
+  static std::int64_t sample_timestamp(const MediaSample& sample) {
+    return sample.kind == SampleKind::kAudio ? sample.audio.timestamp_ms
+                                             : sample.video.timestamp_ms;
+  }
+
   void drain(Result<std::string>* error) {
     RtpPacket packet;
     while (reorder.next(&packet)) {
@@ -381,8 +405,17 @@ struct RtpMediaSource::Impl {
         if (error != nullptr && !error->ok()) *error = decoded.error();
         continue;
       }
-      ready.push_back(std::move(decoded.value()));
+      if (use_jitter) {
+        playout.push(decoded.value(), sample_timestamp(decoded.value()));
+      } else {
+        ready.push_back(std::move(decoded.value()));
+      }
     }
+  }
+
+  // Returns the next due sample from the jitter buffer at the current time.
+  std::optional<MediaSample> take_playout() {
+    return playout.next(steady_us() / 1000LL);
   }
 };
 
@@ -405,6 +438,15 @@ Result<std::unique_ptr<RtpMediaSource>> RtpMediaSource::bind(
   source->impl_->socket = std::move(socket).take();
   source->impl_->options = options;
   source->impl_->ssrc = options.ssrc == 0U ? random_ssrc() : options.ssrc;
+  if (options.srtp_keys.has_value()) {
+    source->impl_->srtp.emplace(options.srtp_keys.value());
+  }
+  if (options.jitter_delay_ms > 0) {
+    JitterBufferOptions jitter = options.jitter_options;
+    jitter.target_delay_ms = options.jitter_delay_ms;
+    source->impl_->playout = JitterBuffer(jitter);
+    source->impl_->use_jitter = true;
+  }
   source->impl_->reorder = RtpReorder(options.max_pending);
   source->impl_->info.duration_ms = 0;
   source->impl_->info.width = options.width;
@@ -437,26 +479,58 @@ Result<MediaSample> RtpMediaSource::read_next() {
       impl_->ready.pop_front();
       return sample;
     }
+    if (impl_->use_jitter) {
+      if (auto due = impl_->take_playout()) return due.value();
+    }
   }
 
-  const std::int64_t deadline =
+  const std::int64_t deadline_us =
       steady_us() + std::max(1, impl_->options.receive_timeout_ms) * 1000LL;
   std::array<char, 2048> buffer{};
   while (!impl_->cancelled.load()) {
-    const std::int64_t remaining_us = deadline - steady_us();
+    // Cap the socket wait by the jitter buffer's next due time so a buffered
+    // sample is not stranded until the full receive timeout expires.
+    int wait_ms = 1;
+    {
+      std::lock_guard<std::mutex> lock(impl_->mutex);
+      if (impl_->use_jitter) {
+        if (auto due = impl_->take_playout()) return due.value();
+        if (auto due_ms = impl_->playout.next_due_ms()) {
+          const std::int64_t now_ms = steady_us() / 1000LL;
+          wait_ms = static_cast<int>(std::max<std::int64_t>(
+              1, std::min<std::int64_t>(*due_ms - now_ms, 60000LL)));
+        }
+      }
+    }
+    const std::int64_t remaining_us = deadline_us - steady_us();
     if (remaining_us <= 0) break;
+    wait_ms = static_cast<int>(std::min<std::int64_t>(
+        wait_ms, (remaining_us + 999LL) / 1000LL));
+    wait_ms = std::max(1, wait_ms);
+
     Endpoint from;
     const IoResult received = impl_->socket->receive_from(
-        buffer.data(), buffer.size(),
-        static_cast<int>(std::min<std::int64_t>(
-            (remaining_us + 999LL) / 1000LL, 60000LL)),
-        &from);
+        buffer.data(), buffer.size(), wait_ms, &from);
     if (received.status != IoStatus::kOk || received.bytes == 0U) continue;
 
     Result<std::string> decode_error{std::string{}};
     {
       std::lock_guard<std::mutex> lock(impl_->mutex);
-      const std::string_view datagram(buffer.data(), received.bytes);
+      std::string plaintext;
+      std::string_view datagram(buffer.data(), received.bytes);
+      if (impl_->srtp.has_value()) {
+        // Try SRTP first, then SRTCP. A packet that fails both is dropped.
+        auto unprotected = impl_->srtp->unprotect_rtp(datagram);
+        if (!unprotected.ok()) {
+          unprotected = impl_->srtp->unprotect_rtcp(datagram);
+        }
+        if (!unprotected.ok()) {
+          ++impl_->dropped_samples;
+          continue;
+        }
+        plaintext = std::move(unprotected).take();
+        datagram = plaintext;
+      }
       auto rtp = decode_rtp(datagram);
       if (rtp.ok() &&
           (impl_->options.ssrc == 0U || rtp.value().ssrc == impl_->options.ssrc)) {
@@ -484,8 +558,19 @@ Result<MediaSample> RtpMediaSource::read_next() {
         impl_->ready.pop_front();
         return sample;
       }
+      if (impl_->use_jitter) {
+        // Establish the playout base on the first buffered sample; the loop
+        // top will release it once its due time arrives.
+        (void)impl_->take_playout();
+      }
     }
     if (!decode_error.ok()) return decode_error.error();
+  }
+
+  // One final playout attempt in case a sample became due at the deadline.
+  if (impl_->use_jitter) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (auto due = impl_->take_playout()) return due.value();
   }
 
   MediaSample timeout;
@@ -557,6 +642,11 @@ Result<void> RtpMediaSource::send_receiver_report() {
   report.delay_since_last_sr = delay;
   auto wire = encode_rtcp_rr(report);
   if (!wire) return wire.error();
+  if (impl_->srtp.has_value()) {
+    auto protected_wire = impl_->srtp->protect_rtcp(wire.value());
+    if (!protected_wire) return protected_wire.error();
+    wire = std::move(protected_wire);
+  }
   auto sent = impl_->socket->send_to(impl_->remote, wire.value().data(),
                                      wire.value().size());
   if (!sent) return sent.error();

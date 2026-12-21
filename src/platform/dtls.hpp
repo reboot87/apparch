@@ -9,6 +9,7 @@
 // messages are still datagrams and must fit the DTLS MTU (the backend caps
 // records at 1200 bytes by default).
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -70,6 +71,14 @@ class DtlsSession final {
   // Receives one application datagram. Empty optional means timeout; a closed
   // or failed session returns an error.
   foundation::Result<std::optional<std::string>> receive(int timeout_ms);
+
+  // RFC 5705 exporter: derives `length` bytes of keying material bound to this
+  // handshake, using `label` (e.g. "EXTRACTOR-dtls_srtp" for SRTP). The same
+  // call on both peers yields the same bytes; no context is used. Only valid
+  // after connect()/accept() succeeded. Returns kNotConfigured on builds
+  // without a DTLS backend.
+  foundation::Result<std::string> export_keying_material(
+      std::string_view label, std::size_t length);
 
   bool peer_certificate_present() const noexcept;
   bool open() const noexcept;

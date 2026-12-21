@@ -37,6 +37,11 @@ foundation::Result<std::optional<std::string>> DtlsSession::receive(int) {
   return unsupported_error();
 }
 
+foundation::Result<std::string> DtlsSession::export_keying_material(
+    std::string_view, std::size_t) {
+  return unsupported_error();
+}
+
 bool DtlsSession::peer_certificate_present() const noexcept { return false; }
 bool DtlsSession::open() const noexcept { return false; }
 Endpoint DtlsSession::peer() const { return {}; }

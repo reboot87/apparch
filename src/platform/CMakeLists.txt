@@ -60,6 +60,8 @@ add_library(apparch_platform STATIC
   network_watch.cpp
   net_media.cpp
   rtp.cpp
+  srtp.cpp
+  jitter_buffer.cpp
   net_player.cpp
   proxy.cpp
   remote_store.cpp

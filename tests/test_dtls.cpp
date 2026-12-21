@@ -9,7 +9,9 @@
 
 #include "foundation/diagnostics/test.hpp"
 #include "platform/dtls.hpp"
+#include "platform/rtp.hpp"
 #include "platform/socket.hpp"
+#include "platform/srtp.hpp"
 
 namespace {
 
@@ -98,4 +100,83 @@ APPARCH_TEST_CASE("DTLS handshake protects application datagrams") {
   server.join();
   APPARCH_CHECK(server_ok.load());
   APPARCH_CHECK_EQ(server_received, std::string("hello-dtls"));
+}
+
+APPARCH_TEST_CASE("DTLS exporter derives matching SRTP keys on both peers") {
+  if (!apparch::platform::dtls_available()) return;
+
+  auto server_socket_result = UdpSocket::bind({"127.0.0.1", 0U});
+  auto client_socket_result = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(server_socket_result.ok());
+  APPARCH_CHECK(client_socket_result.ok());
+  if (!server_socket_result.ok() || !client_socket_result.ok()) return;
+  auto server_socket = std::move(server_socket_result).take();
+  auto client_socket = std::move(client_socket_result).take();
+
+  std::string server_export;
+  std::thread server([&] {
+    DtlsSession session;
+    DtlsOptions options;
+    options.verify_peer = false;
+    options.certificate_pem = apparch::test_support::kTlsTestCertificate;
+    options.private_key_pem = apparch::test_support::kTlsTestPrivateKey;
+    options.handshake_timeout_ms = 4000;
+    if (!session.accept(*server_socket, options).ok()) return;
+    auto exported = session.export_keying_material("EXTRACTOR-dtls_srtp", 60U);
+    if (exported.ok()) server_export = exported.value();
+    session.close();
+  });
+
+  DtlsOptions client_options;
+  client_options.verify_peer = true;
+  client_options.server_name = "localhost";
+  client_options.ca_certificate_pem = apparch::test_support::kTlsTestCertificate;
+  client_options.handshake_timeout_ms = 4000;
+  DtlsSession client;
+  apparch::platform::Endpoint server_endpoint{"127.0.0.1",
+                                              server_socket->port()};
+  auto connected = client.connect(*client_socket, server_endpoint,
+                                  client_options);
+  APPARCH_CHECK(connected.ok());
+  if (connected.ok()) {
+    auto exported = client.export_keying_material("EXTRACTOR-dtls_srtp", 60U);
+    APPARCH_CHECK(exported.ok());
+    if (exported.ok()) {
+      APPARCH_CHECK_EQ(exported.value().size(), std::size_t{60});
+      server.join();
+      APPARCH_CHECK_EQ(exported.value(), server_export);
+
+      // Client keys protect in one direction, server keys unprotect in the
+      // other; verify the exporter split produces interoperable SRTP contexts.
+      auto client_keys = apparch::platform::srtp_keys_from_exporter(
+          exported.value(), true);
+      auto server_keys = apparch::platform::srtp_keys_from_exporter(
+          exported.value(), false);
+      APPARCH_CHECK(client_keys.ok());
+      APPARCH_CHECK(server_keys.ok());
+      if (client_keys.ok() && server_keys.ok()) {
+        apparch::platform::SrtpContext sender(client_keys.value());
+        apparch::platform::SrtpContext receiver(server_keys.value());
+        apparch::platform::RtpPacket packet;
+        packet.payload_type = 96U;
+        packet.sequence = 1U;
+        packet.ssrc = 0xCAFEU;
+        packet.payload = "dtls-srtp";
+        auto wire = apparch::platform::encode_rtp(packet);
+        APPARCH_CHECK(wire.ok());
+        if (wire.ok()) {
+          auto srtp = sender.protect_rtp(wire.value());
+          APPARCH_CHECK(srtp.ok());
+          if (srtp.ok()) {
+            auto plain = receiver.unprotect_rtp(srtp.value());
+            APPARCH_CHECK(plain.ok());
+            if (plain.ok()) APPARCH_CHECK_EQ(plain.value(), wire.value());
+          }
+        }
+      }
+      client.close();
+      return;
+    }
+  }
+  server.join();
 }

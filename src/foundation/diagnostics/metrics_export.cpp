@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -97,6 +98,54 @@ std::string prefixed_name(const MetricsRegistry::Snapshot& snapshot,
   return name;
 }
 
+// Labels suffix with one extra label appended (e.g. le="0.005" or
+// quantile="0.9"). Existing labels are already sorted by key; the extra label
+// is emitted last, which is valid for Prometheus.
+std::string labels_suffix_with(const MetricLabels& labels,
+                               std::string_view extra_key,
+                               std::string_view extra_value) {
+  std::string out = "{";
+  bool first = true;
+  for (const MetricLabel& label : labels) {
+    if (!first) out += ',';
+    first = false;
+    out += sanitize_metric_name(label.key);
+    out += "=\"";
+    out += escape_label_value(label.value);
+    out += '"';
+  }
+  if (!first) out += ',';
+  out += sanitize_metric_name(extra_key);
+  out += "=\"";
+  out += escape_label_value(extra_value);
+  out += "\"}";
+  return out;
+}
+
+std::string format_number(double value) {
+  if (value == 0.0) return "0";
+  // Prometheus accepts scientific notation; %g keeps bucket boundaries and
+  // quantile estimates compact. 10 significant digits is enough for typical
+  // latency/size values and avoids noise like 0.1 -> 0.10000000000000001.
+  char buffer[64] = {};
+  std::snprintf(buffer, sizeof(buffer), "%.10g", value);
+  return buffer;
+}
+
+// Linear interpolation of a quantile from cumulative histogram buckets.
+// Bucket counts are cumulative; the estimate is the upper bound of the first
+// bucket that reaches the target rank (a deterministic, documented choice).
+double quantile_estimate(const HistogramSnapshot& view, double q) {
+  if (view.count == 0U || view.bounds.empty()) return 0.0;
+  const double target = q * static_cast<double>(view.count);
+  for (std::size_t index = 0U; index < view.counts.size(); ++index) {
+    if (static_cast<double>(view.counts[index]) >= target) {
+      return view.bounds[index];
+    }
+  }
+  return view.bounds.back();
+}
+
 std::int64_t current_unix_nano() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::system_clock::now().time_since_epoch())
@@ -121,9 +170,53 @@ std::string export_prometheus(
       output += " Metrics exported by apparch.\n";
       output += "# TYPE ";
       output += name;
-      output += snapshot.kind == MetricKind::kCounter ? " counter\n" : " gauge\n";
+      switch (snapshot.kind) {
+        case MetricKind::kCounter:
+          output += " counter\n";
+          break;
+        case MetricKind::kGauge:
+          output += " gauge\n";
+          break;
+        case MetricKind::kHistogram:
+          output += " histogram\n";
+          break;
+        case MetricKind::kSummary:
+          output += " summary\n";
+          break;
+      }
       last_name = name;
       have_last = true;
+    }
+    if (snapshot.histogram.has_value() &&
+        (snapshot.kind == MetricKind::kHistogram ||
+         snapshot.kind == MetricKind::kSummary)) {
+      const HistogramSnapshot& view = snapshot.histogram.value();
+      const std::string suffix = snapshot.labels.empty()
+                                     ? std::string{}
+                                     : labels_suffix(snapshot.labels);
+      if (snapshot.kind == MetricKind::kHistogram) {
+        for (std::size_t index = 0U; index < view.bounds.size(); ++index) {
+          output += name + "_bucket" +
+                    labels_suffix_with(snapshot.labels, "le",
+                                       format_number(view.bounds[index])) +
+                    ' ' + std::to_string(view.counts[index]) + '\n';
+        }
+        output += name + "_bucket" +
+                  labels_suffix_with(snapshot.labels, "le", "+Inf") + ' ' +
+                  std::to_string(view.count) + '\n';
+      } else {
+        const double quantiles[] = {0.5, 0.9, 0.99};
+        for (double quantile : quantiles) {
+          output += name + labels_suffix_with(snapshot.labels, "quantile",
+                                              format_number(quantile)) +
+                    ' ' + format_number(quantile_estimate(view, quantile)) +
+                    '\n';
+        }
+      }
+      output += name + "_sum" + suffix + ' ' + format_number(view.sum) + '\n';
+      output += name + "_count" + suffix + ' ' +
+                std::to_string(view.count) + '\n';
+      continue;
     }
     output += name;
     if (!snapshot.labels.empty()) output += labels_suffix(snapshot.labels);
@@ -166,9 +259,8 @@ std::string export_otlp_json(
     JsonValue metric = JsonValue::object();
     metric.set("name", JsonValue(snapshot.name));
 
-    JsonValue point = JsonValue::object();
-    point.set("timeUnixNano", JsonValue(time_text));
-    point.set("asInt", JsonValue(std::to_string(snapshot.value)));
+    JsonValue common_point = JsonValue::object();
+    common_point.set("timeUnixNano", JsonValue(time_text));
     JsonValue attributes = JsonValue::array();
     for (const MetricLabel& label : snapshot.labels) {
       JsonValue attribute = JsonValue::object();
@@ -178,20 +270,71 @@ std::string export_otlp_json(
       attribute.set("value", std::move(value));
       attributes.push_back(std::move(attribute));
     }
-    point.set("attributes", std::move(attributes));
-    JsonValue points = JsonValue::array();
-    points.push_back(std::move(point));
+    common_point.set("attributes", std::move(attributes));
 
-    if (snapshot.kind == MetricKind::kCounter) {
-      JsonValue sum = JsonValue::object();
-      sum.set("dataPoints", std::move(points));
-      sum.set("aggregationTemporality", JsonValue(2));  // cumulative
-      sum.set("isMonotonic", JsonValue(true));
-      metric.set("sum", std::move(sum));
-    } else {
-      JsonValue gauge = JsonValue::object();
-      gauge.set("dataPoints", std::move(points));
-      metric.set("gauge", std::move(gauge));
+    const bool is_distribution =
+        snapshot.histogram.has_value() &&
+        (snapshot.kind == MetricKind::kHistogram ||
+         snapshot.kind == MetricKind::kSummary);
+
+    if (!is_distribution) {
+      JsonValue point = common_point;
+      point.set("asInt", JsonValue(std::to_string(snapshot.value)));
+      JsonValue points = JsonValue::array();
+      points.push_back(std::move(point));
+      if (snapshot.kind == MetricKind::kCounter) {
+        JsonValue sum = JsonValue::object();
+        sum.set("dataPoints", std::move(points));
+        sum.set("aggregationTemporality", JsonValue(2));  // cumulative
+        sum.set("isMonotonic", JsonValue(true));
+        metric.set("sum", std::move(sum));
+      } else {
+        JsonValue gauge = JsonValue::object();
+        gauge.set("dataPoints", std::move(points));
+        metric.set("gauge", std::move(gauge));
+      }
+    } else if (snapshot.kind == MetricKind::kHistogram) {
+      const HistogramSnapshot& view = snapshot.histogram.value();
+      JsonValue point = common_point;
+      JsonValue bounds = JsonValue::array();
+      for (double bound : view.bounds) {
+        bounds.push_back(JsonValue(format_number(bound)));
+      }
+      JsonValue bucket_counts = JsonValue::array();
+      std::uint64_t previous = 0U;
+      for (std::uint64_t cumulative : view.counts) {
+        bucket_counts.push_back(JsonValue(std::to_string(cumulative - previous)));
+        previous = cumulative;
+      }
+      point.set("explicitBounds", std::move(bounds));
+      point.set("bucketCounts", std::move(bucket_counts));
+      point.set("count", JsonValue(std::to_string(view.count)));
+      point.set("sum", JsonValue(format_number(view.sum)));
+      JsonValue points = JsonValue::array();
+      points.push_back(std::move(point));
+      JsonValue histogram = JsonValue::object();
+      histogram.set("dataPoints", std::move(points));
+      histogram.set("aggregationTemporality", JsonValue(2));  // cumulative
+      metric.set("histogram", std::move(histogram));
+    } else {  // summary
+      const HistogramSnapshot& view = snapshot.histogram.value();
+      JsonValue point = common_point;
+      JsonValue quantiles = JsonValue::array();
+      const double values[] = {0.5, 0.9, 0.99};
+      for (double quantile : values) {
+        JsonValue entry = JsonValue::object();
+        entry.set("quantile", JsonValue(format_number(quantile)));
+        entry.set("value", JsonValue(format_number(quantile_estimate(view, quantile))));
+        quantiles.push_back(std::move(entry));
+      }
+      point.set("quantileValues", std::move(quantiles));
+      point.set("count", JsonValue(std::to_string(view.count)));
+      point.set("sum", JsonValue(format_number(view.sum)));
+      JsonValue points = JsonValue::array();
+      points.push_back(std::move(point));
+      JsonValue summary = JsonValue::object();
+      summary.set("dataPoints", std::move(points));
+      metric.set("summary", std::move(summary));
     }
     metrics.push_back(std::move(metric));
   }

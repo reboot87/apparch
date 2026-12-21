@@ -55,6 +55,7 @@ add_library(apparch_foundation STATIC
   text/json_common.cpp
   text/glob.cpp
   text/checksum.cpp
+  text/aes.cpp
   text/unicode.cpp
   text/regex.cpp
   ${APPARCH_COMPRESS_SOURCE}

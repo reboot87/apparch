@@ -162,6 +162,8 @@ add_executable(apparch_tests
   tests/test_http_transfer.cpp
   tests/test_network_watch.cpp
   tests/test_rtp.cpp
+  tests/test_srtp.cpp
+  tests/test_jitter_buffer.cpp
   tests/test_net_player.cpp
   tests/test_net_media.cpp
   tests/test_remote_store.cpp

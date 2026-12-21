@@ -10,13 +10,16 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
 #include "foundation/core/result.hpp"
 #include "platform/media_source.hpp"
+#include "platform/jitter_buffer.hpp"
 #include "platform/rtp.hpp"
 #include "platform/socket.hpp"
+#include "platform/srtp.hpp"
 
 namespace apparch::platform {
 
@@ -34,6 +37,15 @@ struct RtpMediaOptions {
   int height = 0;
   int sample_rate = 0;
   int channels = 0;
+  // When set, RTP/RTCP packets are protected with SRTP (AES-128-CM +
+  // HMAC-SHA1-80). Both endpoints must be configured with matching keys.
+  // The sender's ROC starts at 0; the receiver estimates it per RFC 3711.
+  std::optional<SrtpKeys> srtp_keys;
+  // Non-zero enables the receiver playout jitter buffer with this target
+  // delay in milliseconds. 0 keeps the original "deliver as soon as decoded"
+  // behaviour. Only the receiving side uses it.
+  int jitter_delay_ms = 0;
+  JitterBufferOptions jitter_options;
 };
 
 // CRC-checked little-endian serialization of one decoded MediaSample.
