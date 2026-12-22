@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "foundation/diagnostics/test.hpp"
+#include "foundation/text/base64.hpp"
 #include "platform/http.hpp"
 #include "platform/http2.hpp"
 #include "platform/http2_hpack.hpp"
@@ -64,6 +65,25 @@ std::string hex(const std::string& data) {
     out.push_back(digits[c & 0x0FU]);
   }
   return out;
+}
+
+// SChannel cannot consume a detached PEM key; use the same fixture exported
+// as PKCS#12 there. Other backends use the PEM pair directly.
+TlsOptions test_server_tls_options(bool offer_alpn) {
+  TlsOptions options;
+  options.verify_peer = false;
+  if (std::string(apparch::platform::tls_backend_name()) == "schannel") {
+    if (!apparch::foundation::base64_decode(
+            apparch::test_support::kTlsTestPfxBase64,
+            options.certificate_pfx)) {
+      options.certificate_pfx.clear();
+    }
+  } else {
+    options.certificate_pem = apparch::test_support::kTlsTestCertificate;
+    options.private_key_pem = apparch::test_support::kTlsTestPrivateKey;
+  }
+  if (offer_alpn) options.alpn_protocols = {"h2"};
+  return options;
 }
 
 // A scripted HTTP/2 peer that speaks the wire protocol directly using the
@@ -132,11 +152,7 @@ class FakeHttp2Server {
     }
     std::unique_ptr<ByteChannel> channel = std::move(accepted.connection);
     if (use_tls_) {
-      TlsOptions options;
-      options.verify_peer = false;
-      options.certificate_pem = apparch::test_support::kTlsTestCertificate;
-      options.private_key_pem = apparch::test_support::kTlsTestPrivateKey;
-      if (offer_alpn_) options.alpn_protocols = {"h2"};
+      auto options = test_server_tls_options(offer_alpn_);
       auto wrapped = tls_wrap_server(std::move(channel), options);
       if (!wrapped) return;
       channel = std::move(wrapped).take();
