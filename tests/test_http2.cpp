@@ -450,7 +450,11 @@ APPARCH_TEST_CASE("HTTP/2 over TLS with ALPN h2") {
   if (!response.ok()) return;
   APPARCH_CHECK_EQ(response.value().status, 200);
   APPARCH_CHECK_EQ(response.value().body, std::string("secure-h2"));
-  APPARCH_CHECK_EQ(server.request_headers()[0].name, std::string(":method"));
+  const auto seen = server.request_headers();
+  APPARCH_CHECK(!seen.empty());
+  if (!seen.empty()) {
+    APPARCH_CHECK_EQ(seen[0].name, std::string(":method"));
+  }
 }
 
 APPARCH_TEST_CASE("HTTP/2 rejects TLS peers without ALPN h2 and streaming reads") {

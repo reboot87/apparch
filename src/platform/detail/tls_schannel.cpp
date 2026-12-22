@@ -198,19 +198,35 @@ class TlsChannelImpl final : public TlsChannel {
       out_buffers[0].BufferType = SECBUFFER_TOKEN;
       SecBufferDesc out_desc{SECBUFFER_VERSION, 1, out_buffers};
 
+      // On the client's first InitializeSecurityContext call, ALPN protocols
+      // are offered as the sole input buffer (no SECBUFFER_TOKEN): Schannel
+      // ignores an empty TOKEN buffer placed before the ALPN buffer and does
+      // not emit an ALPN extension. Without ALPN, pInput must be null on the
+      // first call. On the server's first AcceptSecurityContext call the
+      // ClientHello token is followed by the server's ALPN list. Subsequent
+      // calls carry TOKEN + EMPTY.
       SecBuffer in_buffers[3] = {};
-      in_buffers[0].BufferType = SECBUFFER_TOKEN;
-      in_buffers[0].pvBuffer = input.empty() ? nullptr : input.data();
-      in_buffers[0].cbBuffer = static_cast<ULONG>(input.size());
-      ULONG in_count = 2U;
-      if (first && !alpn_wire_.empty()) {
-        in_buffers[1].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
-        in_buffers[1].pvBuffer = alpn_wire_.data();
-        in_buffers[1].cbBuffer = static_cast<ULONG>(alpn_wire_.size());
-        in_buffers[2].BufferType = SECBUFFER_EMPTY;
-        in_count = 3U;
+      ULONG in_count = 0U;
+      if (client_ && first) {
+        if (!alpn_wire_.empty()) {
+          in_buffers[0].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+          in_buffers[0].pvBuffer = alpn_wire_.data();
+          in_buffers[0].cbBuffer = static_cast<ULONG>(alpn_wire_.size());
+          in_count = 1U;
+        }
       } else {
+        in_buffers[0].BufferType = SECBUFFER_TOKEN;
+        in_buffers[0].pvBuffer = input.empty() ? nullptr : input.data();
+        in_buffers[0].cbBuffer = static_cast<ULONG>(input.size());
         in_buffers[1].BufferType = SECBUFFER_EMPTY;
+        in_count = 2U;
+        if (!client_ && first && !alpn_wire_.empty()) {
+          in_buffers[1].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+          in_buffers[1].pvBuffer = alpn_wire_.data();
+          in_buffers[1].cbBuffer = static_cast<ULONG>(alpn_wire_.size());
+          in_buffers[2].BufferType = SECBUFFER_EMPTY;
+          in_count = 3U;
+        }
       }
       SecBufferDesc in_desc{SECBUFFER_VERSION, in_count, in_buffers};
 
@@ -228,8 +244,8 @@ class TlsChannelImpl final : public TlsChannel {
             server_name_.empty() ? nullptr
                                  : const_cast<char*>(server_name_.c_str()),
             request, 0U, SECURITY_NATIVE_DREP,
-            input.empty() ? nullptr : &in_desc, 0U, &context_, &out_desc,
-            &attributes, &expiry);
+            in_count == 0U ? nullptr : &in_desc,
+            0U, &context_, &out_desc, &attributes, &expiry);
       } else {
         status = ::AcceptSecurityContext(
             &credential_, first ? nullptr : &context_,
@@ -275,7 +291,8 @@ class TlsChannelImpl final : public TlsChannel {
       }
 
       std::size_t consumed = input.size();
-      for (const SecBuffer& buffer : in_buffers) {
+      for (ULONG i = 0U; i < in_count; ++i) {
+        const SecBuffer& buffer = in_buffers[i];
         if (buffer.BufferType == SECBUFFER_EXTRA) {
           consumed = input.size() - buffer.cbBuffer;
           break;
