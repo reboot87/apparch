@@ -56,6 +56,8 @@ add_library(apparch_platform STATIC
   ice.cpp
   mdns.cpp
   http.cpp
+  http2_hpack.cpp
+  http2.cpp
   http_transfer.cpp
   network_watch.cpp
   net_media.cpp

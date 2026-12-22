@@ -104,6 +104,12 @@ struct HttpRequest {
   // error rather than an infinite request stream.
   bool follow_redirects = true;
   int max_redirects = 5;
+  // Opt in to HTTP/2. For https:// the TLS handshake offers ALPN "h2" and
+  // fails if the peer does not select it (no silent downgrade to HTTP/1.1);
+  // for http:// it uses h2c prior knowledge. The request is sent through
+  // Http2Session on a dedicated connection (not pooled with HTTP/1.1).
+  // Streaming reads (open_stream) do not support HTTP/2.
+  bool http2 = false;
 };
 
 struct HttpResponse {

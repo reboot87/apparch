@@ -76,6 +76,13 @@ struct TlsOptions {
   // ticket keys here so several handshakes can resume. Reuse it only for the
   // same certificate/verification identity. SChannel ignores it.
   std::shared_ptr<void> session_context;
+  // Ordered ALPN (RFC 7301) protocol identifiers, most preferred first. The
+  // client offers this list during the handshake; the server selects the first
+  // protocol in its own list that the client also offered. Empty on a side
+  // disables ALPN negotiation for that side. Protocol IDs are byte strings up
+  // to 255 bytes (typically "h2" or "http/1.1"); an empty ID or one longer
+  // than 255 bytes is rejected before the handshake.
+  std::vector<std::string> alpn_protocols;
   int handshake_timeout_ms = 5000;
 };
 
@@ -96,6 +103,10 @@ class TlsChannel : public ByteChannel {
     return foundation::Error(foundation::ErrorCode::kUnsupported,
                              "TLS backend manages sessions internally");
   }
+
+  // The ALPN protocol selected by the handshake (RFC 7301), or empty when ALPN
+  // was not negotiated. Both peers observe the same identifier.
+  virtual std::string alpn_protocol() const { return {}; }
 };
 
 // True when a real TLS backend was compiled in. A "false" build returns
@@ -125,6 +136,10 @@ inline foundation::Result<TlsSession> tls_export_session(
 
 inline bool tls_session_resumed(const TlsChannel& channel) noexcept {
   return channel.session_resumed();
+}
+
+inline std::string tls_alpn_protocol(const TlsChannel& channel) {
+  return channel.alpn_protocol();
 }
 
 // Creates an opaque context that shares session state between handshakes when

@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "foundation/core/result.hpp"
 #include "foundation/text/checksum.hpp"
@@ -304,6 +305,58 @@ std::int64_t steady_ms() {
       .count();
 }
 
+// Encodes ALPN protocol IDs as the RFC 7301 wire list: one byte length per ID
+// followed by the ID bytes, in preference order. Rejects empty or >255-byte IDs.
+bool valid_alpn_protocols(const std::vector<std::string>& protocols) {
+  for (const std::string& id : protocols) {
+    if (id.empty() || id.size() > 255U) return false;
+  }
+  return true;
+}
+
+std::string encode_alpn_wire(const std::vector<std::string>& protocols) {
+  std::string wire;
+  for (const std::string& id : protocols) {
+    wire.push_back(static_cast<char>(id.size()));
+    wire.append(id);
+  }
+  return wire;
+}
+
+int alpn_ex_index() {
+  static const int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr,
+                                                nullptr);
+  return index;
+}
+
+// Server side: pick the first protocol in our own preference order that also
+// appears in the client's wire list. Returning SSL_TLSEXT_ERR_NOACK leaves ALPN
+// unnegotiated so the caller can see an empty alpn_protocol(). The per-SSL
+// ex_data keeps the argument correct even when a shared SSL_CTX is reused.
+int alpn_select_callback(SSL* ssl, const unsigned char** out,
+                         unsigned char* outlen, const unsigned char* in,
+                         unsigned int inlen, void*) {
+  const auto* server = static_cast<const std::vector<std::string>*>(
+      SSL_get_ex_data(ssl, alpn_ex_index()));
+  if (server == nullptr || server->empty()) return SSL_TLSEXT_ERR_NOACK;
+  for (const std::string& candidate : *server) {
+    unsigned int offset = 0;
+    while (offset < inlen) {
+      const unsigned int len = in[offset];
+      ++offset;
+      if (len == 0U || offset + len > inlen) break;
+      if (candidate.size() == len &&
+          std::memcmp(candidate.data(), in + offset, len) == 0) {
+        *out = in + offset;
+        *outlen = static_cast<unsigned char>(len);
+        return SSL_TLSEXT_ERR_OK;
+      }
+      offset += len;
+    }
+  }
+  return SSL_TLSEXT_ERR_NOACK;
+}
+
 class TlsChannelImpl final : public TlsChannel {
  public:
   TlsChannelImpl(std::unique_ptr<ByteChannel> transport, SSL_CTX* context,
@@ -433,6 +486,15 @@ class TlsChannelImpl final : public TlsChannel {
     return ssl_ != nullptr && SSL_session_reused(ssl_) == 1;
   }
 
+  std::string alpn_protocol() const override {
+    if (ssl_ == nullptr) return {};
+    const unsigned char* selected = nullptr;
+    unsigned int length = 0;
+    SSL_get0_alpn_selected(ssl_, &selected, &length);
+    if (selected == nullptr || length == 0U) return {};
+    return std::string(reinterpret_cast<const char*>(selected), length);
+  }
+
   Result<TlsSession> export_session() const override {
     if (ssl_ == nullptr) {
       return Error(ErrorCode::kInvalidArgument,
@@ -469,6 +531,14 @@ class TlsChannelImpl final : public TlsChannel {
   bool handshake_done() const noexcept { return handshake_done_; }
   void mark_handshake_done() noexcept { handshake_done_ = true; }
 
+  // Stable storage for the server-side ALPN selection callback argument.
+  void set_alpn_server_protocols(std::vector<std::string> protocols) {
+    alpn_server_protocols_ = std::move(protocols);
+  }
+  const std::vector<std::string>* alpn_server_protocols_ptr() const noexcept {
+    return &alpn_server_protocols_;
+  }
+
   BioState& state() noexcept { return *state_; }
   ByteChannel* transport_raw() noexcept { return transport_.get(); }
   TlsRevocationPolicy& revocation_policy() noexcept { return revocation_policy_; }
@@ -489,6 +559,7 @@ class TlsChannelImpl final : public TlsChannel {
   // Heap-owned because OpenSSL's BIO destroy callback frees it.
   BioState* state_ = new BioState;
   bool handshake_done_ = false;
+  std::vector<std::string> alpn_server_protocols_;
   TlsRevocationPolicy revocation_policy_ = TlsRevocationPolicy::kOff;
 };
 
@@ -502,6 +573,10 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
       !detail::valid_pins(options.pinned_public_key_sha256)) {
     return Error(ErrorCode::kInvalidArgument,
                  "tls_wrap: pin must be a 64-digit SHA-256 hex string");
+  }
+  if (!valid_alpn_protocols(options.alpn_protocols)) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "tls_wrap: ALPN protocol ID must be 1..255 bytes");
   }
   const bool client = mode == TlsMode::kClient;
   if (options.revocation_policy == TlsRevocationPolicy::kRequired &&
@@ -635,6 +710,24 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
   BIO_set_data(bio, &channel->state());
   BIO_set_init(bio, 1);
   SSL_set_bio(ssl, bio, bio);
+
+  if (client && !options.alpn_protocols.empty()) {
+    const std::string wire = encode_alpn_wire(options.alpn_protocols);
+    if (SSL_set_alpn_protos(
+            ssl, reinterpret_cast<const unsigned char*>(wire.data()),
+            static_cast<unsigned int>(wire.size())) != 0) {
+      return Error(ErrorCode::kExternal,
+                   "TLS ALPN offer setup failed: " + ssl_error_text());
+    }
+  } else if (!client && !options.alpn_protocols.empty()) {
+    // The list lives on the channel; ex_data points to it for this SSL only,
+    // so a shared SSL_CTX cannot cross-talk between concurrent handshakes.
+    channel->set_alpn_server_protocols(options.alpn_protocols);
+    SSL_set_ex_data(ssl, alpn_ex_index(),
+                    const_cast<std::vector<std::string>*>(
+                        channel->alpn_server_protocols_ptr()));
+    SSL_CTX_set_alpn_select_cb(context, alpn_select_callback, nullptr);
+  }
 
   channel->revocation_policy() = options.revocation_policy;
   if (options.revocation_policy != TlsRevocationPolicy::kOff) {

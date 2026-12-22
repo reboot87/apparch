@@ -106,6 +106,40 @@ std::string target_name(const std::string& configured,
   return numeric_port ? peer.substr(0U, colon) : peer;
 }
 
+// Builds the SEC_APPLICATION_PROTOCOLS blob expected in a SECBUFFER_APPLICATION_PROTOCOLS
+// buffer. Layout is a 4-byte ProtocolListsSize followed by one
+// SEC_APPLICATION_PROTOCOL_LIST (4-byte negotiation ext, 2-byte list size,
+// 1-byte-length-prefixed protocol IDs) in our preference order.
+std::vector<unsigned char> encode_schannel_alpn(
+    const std::vector<std::string>& protocols) {
+  std::vector<unsigned char> list;
+  for (const std::string& id : protocols) {
+    if (id.empty() || id.size() > 255U) continue;
+    list.push_back(static_cast<unsigned char>(id.size()));
+    list.insert(list.end(), id.begin(), id.end());
+  }
+  if (list.empty()) return {};
+  const unsigned long lists_size =
+      4UL + 2UL + static_cast<unsigned long>(list.size());
+  std::vector<unsigned char> blob;
+  blob.reserve(4U + lists_size);
+  const unsigned long prefix = lists_size;
+  const unsigned char* prefix_bytes =
+      reinterpret_cast<const unsigned char*>(&prefix);
+  blob.insert(blob.end(), prefix_bytes, prefix_bytes + 4U);
+  const unsigned long ext =
+      static_cast<unsigned long>(SecApplicationProtocolNegotiationExt_ALPN);
+  const unsigned char* ext_bytes =
+      reinterpret_cast<const unsigned char*>(&ext);
+  blob.insert(blob.end(), ext_bytes, ext_bytes + 4U);
+  const unsigned short list_size = static_cast<unsigned short>(list.size());
+  const unsigned char* size_bytes =
+      reinterpret_cast<const unsigned char*>(&list_size);
+  blob.insert(blob.end(), size_bytes, size_bytes + 2U);
+  blob.insert(blob.end(), list.begin(), list.end());
+  return blob;
+}
+
 class TokenGuard {
  public:
   explicit TokenGuard(SecBuffer& buffer) : buffer_(buffer) {}
@@ -130,7 +164,16 @@ class TlsChannelImpl final : public TlsChannel {
 
   ~TlsChannelImpl() override { close(); }
 
+  std::string alpn_protocol() const override { return alpn_protocol_; }
+
   Result<void> handshake(const TlsOptions& options) {
+    for (const std::string& id : options.alpn_protocols) {
+      if (id.empty() || id.size() > 255U) {
+        return Error(ErrorCode::kInvalidArgument,
+                     "tls_wrap: ALPN protocol ID must be 1..255 bytes");
+      }
+    }
+    alpn_wire_ = encode_schannel_alpn(options.alpn_protocols);
     verify_peer_ = options.verify_peer;
     request_client_cert_ = options.request_client_cert;
     pinned_certificate_ = options.pinned_certificate_sha256;
@@ -155,12 +198,21 @@ class TlsChannelImpl final : public TlsChannel {
       out_buffers[0].BufferType = SECBUFFER_TOKEN;
       SecBufferDesc out_desc{SECBUFFER_VERSION, 1, out_buffers};
 
-      SecBuffer in_buffers[2] = {};
+      SecBuffer in_buffers[3] = {};
       in_buffers[0].BufferType = SECBUFFER_TOKEN;
       in_buffers[0].pvBuffer = input.empty() ? nullptr : input.data();
       in_buffers[0].cbBuffer = static_cast<ULONG>(input.size());
-      in_buffers[1].BufferType = SECBUFFER_EMPTY;
-      SecBufferDesc in_desc{SECBUFFER_VERSION, 2, in_buffers};
+      ULONG in_count = 2U;
+      if (first && !alpn_wire_.empty()) {
+        in_buffers[1].BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+        in_buffers[1].pvBuffer = alpn_wire_.data();
+        in_buffers[1].cbBuffer = static_cast<ULONG>(alpn_wire_.size());
+        in_buffers[2].BufferType = SECBUFFER_EMPTY;
+        in_count = 3U;
+      } else {
+        in_buffers[1].BufferType = SECBUFFER_EMPTY;
+      }
+      SecBufferDesc in_desc{SECBUFFER_VERSION, in_count, in_buffers};
 
       ULONG attributes = 0;
       TimeStamp expiry{};
@@ -240,6 +292,19 @@ class TlsChannelImpl final : public TlsChannel {
         if (!sizes) return sizes.error();
         auto pins = verify_pins();
         if (!pins) return pins.error();
+        SecPkgContext_ApplicationProtocol alpn{};
+        if (::QueryContextAttributesA(
+                &context_, SECPKG_ATTR_APPLICATION_PROTOCOL, &alpn) ==
+                SEC_E_OK &&
+            alpn.ProtoNegoStatus ==
+                SecApplicationProtocolNegotiationStatus_Success &&
+            alpn.ProtoNegoExt ==
+                SecApplicationProtocolNegotiationExt_ALPN &&
+            alpn.ProtocolIdSize > 0U) {
+          alpn_protocol_.assign(
+              reinterpret_cast<const char*>(alpn.ProtocolId),
+              alpn.ProtocolIdSize);
+        }
         return {};
       }
       if (status == SEC_I_CONTINUE_NEEDED || status == SEC_I_COMPLETE_NEEDED ||
@@ -781,6 +846,8 @@ class TlsChannelImpl final : public TlsChannel {
   std::string inbound_cipher_;
   std::string decrypted_pending_;
   std::string outbound_pending_;
+  std::vector<unsigned char> alpn_wire_;
+  std::string alpn_protocol_;
 };
 
 }  // namespace

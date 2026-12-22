@@ -17,6 +17,7 @@
 #include "foundation/text/checksum.hpp"
 #include "foundation/text/compress.hpp"
 #include "foundation/text/string.hpp"
+#include "platform/http2.hpp"
 #include "platform/proxy.hpp"
 #include "platform/socket.hpp"
 #include "platform/tls.hpp"
@@ -1133,7 +1134,8 @@ struct HttpSession::Impl {
   static std::string pool_key(const Endpoint& endpoint, bool tls,
                               const HttpRequest& request,
                               const std::string& socks_target,
-                              const std::string& connect_target) {
+                              const std::string& connect_target,
+                              bool http2 = false) {
     // TLS settings are part of the key: a session must never reuse a
     // connection that was established with different trust or identity
     // settings. Hash in-memory PFX blobs so the key stays log-safe.
@@ -1169,6 +1171,7 @@ struct HttpSession::Impl {
     // A CONNECT tunnel is bound to one origin; a pooled tunnel must never be
     // reused for a different target even though the proxy endpoint is shared.
     key += ":connecttarget=" + connect_target;
+    key += http2 ? ":h2" : ":h1";
     return key;
   }
 
@@ -1176,9 +1179,9 @@ struct HttpSession::Impl {
       const Endpoint& endpoint, std::string* prefix, int timeout_ms, bool tls,
       const HttpRequest& request, const std::string& server_name,
       const std::string& socks_target, std::uint16_t target_port,
-      const std::string& connect_target) {
-    const std::string key =
-        pool_key(endpoint, tls, request, socks_target, connect_target);
+      const std::string& connect_target, bool http2 = false) {
+    const std::string key = pool_key(endpoint, tls, request, socks_target,
+                                     connect_target, http2);
     auto found = connections.find(key);
     if (found != connections.end()) {
       if (!found->second.channel->closed()) {
@@ -1222,8 +1225,17 @@ struct HttpSession::Impl {
     options.crl_file = request.tls_crl_file;
     options.revocation_policy = request.tls_revocation_policy;
     options.handshake_timeout_ms = timeout_ms;
+    if (http2) {
+      // Offer only "h2" and fail if the peer does not select it, so an HTTP/2
+      // request is never silently downgraded to HTTP/1.1 over a TLS channel.
+      options.alpn_protocols = {"h2"};
+    }
     auto wrapped = tls_wrap_client(std::move(connected).take(), options);
     if (!wrapped) return wrapped.error();
+    if (http2 && tls_alpn_protocol(*wrapped.value()) != "h2") {
+      return Error(ErrorCode::kNotConfigured,
+                   "HTTP/2: TLS peer did not negotiate ALPN h2");
+    }
     return std::unique_ptr<ByteChannel>(std::move(wrapped).take());
   }
 
@@ -1285,6 +1297,63 @@ const std::vector<HttpCookie>& HttpSession::cookies() const {
   return impl_->cookies;
 }
 
+// Runs one HTTP/2 exchange over an already-connected channel (TLS with ALPN
+// "h2" for https, or plain TCP for h2c prior knowledge). Returns a response
+// with status/headers/body; cookies, decompression and redirects are handled
+// by the caller just like the HTTP/1.1 path.
+Result<HttpResponse> http2_exchange(std::unique_ptr<ByteChannel> channel,
+                                    const HttpRequest& request,
+                                    const HttpUrl& target,
+                                    const std::string& cookies,
+                                    const std::string& multipart_type,
+                                    std::size_t body_size, int timeout) {
+  Http2Options options;
+  options.max_body_bytes = request.max_body_bytes;
+  options.timeout_ms = timeout;
+  auto session = Http2Session::create(std::move(channel), options);
+  if (!session) return session.error();
+
+  Http2Request h2;
+  h2.method = request.method.empty() ? std::string("GET") : request.method;
+  h2.scheme = target.scheme;
+  h2.authority = authority_text(target);
+  h2.path = target.target;
+  bool has_cookie = false;
+  for (const HttpHeader& header : request.headers) {
+    const std::string name = lower(header.name);
+    if (name == "host" || name == "connection" || name == "content-length" ||
+        name == "cookie" || name == "accept-encoding" ||
+        name == "transfer-encoding" || name == "proxy-connection") {
+      if (name == "cookie") has_cookie = true;
+      continue;
+    }
+    h2.headers.push_back({header.name, header.value});
+  }
+  if (!has_cookie && !cookies.empty()) {
+    h2.headers.push_back({"cookie", cookies});
+  }
+  if (!multipart_type.empty()) {
+    h2.headers.push_back({"content-type", multipart_type});
+  }
+  if (request.range_enabled) {
+    std::string range = "bytes=" + std::to_string(request.range_first) + '-';
+    if (request.range_has_last) range += std::to_string(request.range_last);
+    h2.headers.push_back({"range", std::move(range)});
+  }
+  (void)body_size;
+  h2.body = request.body;
+
+  auto response = session.value().request(h2);
+  if (!response) return response.error();
+  HttpResponse result;
+  result.status = response.value().status;
+  for (auto& header : response.value().headers) {
+    result.headers.push_back({std::move(header.name), std::move(header.value)});
+  }
+  result.body = std::move(response.value().body);
+  return result;
+}
+
 Result<HttpResponse> HttpSession::request(HttpRequest request) {
   const std::string method =
       request.method.empty() ? std::string("GET") : request.method;
@@ -1313,6 +1382,10 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
     }
     for (const HttpFormFile& file : request.form_files) {
       if (!file.path.empty()) streaming_multipart = true;
+    }
+    if (streaming_multipart && request.http2) {
+      return invalid_error(__func__,
+                           "streaming multipart upload is HTTP/1.1 only");
     }
     if (streaming_multipart) {
       if (!request.form_boundary.empty()) {
@@ -1393,10 +1466,11 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
         request.timeout_millis, 60000U));
     std::string prefix;
     const std::string pool_key = HttpSession::Impl::pool_key(
-        endpoint, use_tls, request, socks_target, connect_target);
+        endpoint, use_tls, request, socks_target, connect_target,
+        request.http2);
     auto acquired = impl_->acquire(endpoint, &prefix, timeout, use_tls, request,
                                    target.host, socks_target, target_port,
-                                   connect_target);
+                                   connect_target, request.http2);
     if (!acquired) {
       return Error(ErrorCode::kIo,
                    __func__ + std::string(": connect to ") + endpoint.host +
@@ -1405,69 +1479,79 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
     }
     auto channel = std::move(acquired).take();
 
-    std::string head;
-    head += method;
-    head += ' ';
-    head += request_target;
-    head += " HTTP/1.1\r\nHost: ";
-    head += authority_text(target);
-    head += "\r\nConnection: keep-alive\r\n";
-    bool has_cookie = false;
-    bool has_accept_encoding = false;
-    for (const HttpHeader& header : request.headers) {
-      const std::string name = lower(header.name);
-      if (name == "host" || name == "connection" || name == "content-length" ||
-          name == "cookie" || name == "accept-encoding" ||
-          name == "transfer-encoding" || name == "proxy-connection") {
-        if (name == "cookie") has_cookie = true;
-        if (name == "accept-encoding") has_accept_encoding = true;
-        continue;
-      }
-      head += header.name;
-      head += ": ";
-      head += header.value;
-      head += "\r\n";
-    }
-    if (!has_cookie) {
-      const std::string cookies = impl_->cookie_header(target);
-      if (!cookies.empty()) {
-        head += "Cookie: ";
-        head += cookies;
+    ReadResult result;
+    if (request.http2) {
+      auto h2 = http2_exchange(std::move(channel), request, target,
+                               impl_->cookie_header(target), multipart_type,
+                               streaming_multipart ? stream_length : body.size(),
+                               timeout);
+      if (!h2) return h2.error();
+      result.response = std::move(h2.value());
+    } else {
+      std::string head;
+      head += method;
+      head += ' ';
+      head += request_target;
+      head += " HTTP/1.1\r\nHost: ";
+      head += authority_text(target);
+      head += "\r\nConnection: keep-alive\r\n";
+      bool has_cookie = false;
+      bool has_accept_encoding = false;
+      for (const HttpHeader& header : request.headers) {
+        const std::string name = lower(header.name);
+        if (name == "host" || name == "connection" || name == "content-length" ||
+            name == "cookie" || name == "accept-encoding" ||
+            name == "transfer-encoding" || name == "proxy-connection") {
+          if (name == "cookie") has_cookie = true;
+          if (name == "accept-encoding") has_accept_encoding = true;
+          continue;
+        }
+        head += header.name;
+        head += ": ";
+        head += header.value;
         head += "\r\n";
       }
-    }
-    if (!has_accept_encoding) head += "Accept-Encoding: gzip, deflate\r\n";
-    if (!multipart_type.empty()) {
-      head += "Content-Type: ";
-      head += multipart_type;
-      head += "\r\n";
-    }
-    if (request.range_enabled) {
-      head += "Range: bytes=";
-      head += std::to_string(request.range_first);
-      head += '-';
-      if (request.range_has_last) head += std::to_string(request.range_last);
-      head += "\r\n";
-    }
-    head += "Content-Length: ";
-    head += std::to_string(streaming_multipart ? stream_length : body.size());
-    head += "\r\n\r\n";
-    if (!streaming_multipart) head += body;
+      if (!has_cookie) {
+        const std::string cookies = impl_->cookie_header(target);
+        if (!cookies.empty()) {
+          head += "Cookie: ";
+          head += cookies;
+          head += "\r\n";
+        }
+      }
+      if (!has_accept_encoding) head += "Accept-Encoding: gzip, deflate\r\n";
+      if (!multipart_type.empty()) {
+        head += "Content-Type: ";
+        head += multipart_type;
+        head += "\r\n";
+      }
+      if (request.range_enabled) {
+        head += "Range: bytes=";
+        head += std::to_string(request.range_first);
+        head += '-';
+        if (request.range_has_last) head += std::to_string(request.range_last);
+        head += "\r\n";
+      }
+      head += "Content-Length: ";
+      head += std::to_string(streaming_multipart ? stream_length : body.size());
+      head += "\r\n\r\n";
+      if (!streaming_multipart) head += body;
 
-    auto written = channel->send(head.data(), head.size());
-    if (!written) {
-      return io_error(__func__, "send failed: " + written.error().message);
+      auto written = channel->send(head.data(), head.size());
+      if (!written) {
+        return io_error(__func__, "send failed: " + written.error().message);
+      }
+      if (streaming_multipart) {
+        auto streamed = send_multipart_stream(
+            *channel, request.form_fields, request.form_files, stream_boundary);
+        if (!streamed) return streamed.error();
+      }
+      const std::int64_t deadline = now_ms() + timeout;
+      auto read = read_response(*channel, std::move(prefix), deadline,
+                                request.max_body_bytes, method);
+      if (!read) return read.error();
+      result = std::move(read.value());
     }
-    if (streaming_multipart) {
-      auto streamed = send_multipart_stream(
-          *channel, request.form_fields, request.form_files, stream_boundary);
-      if (!streamed) return streamed.error();
-    }
-    const std::int64_t deadline = now_ms() + timeout;
-    auto read = read_response(*channel, std::move(prefix), deadline,
-                              request.max_body_bytes, method);
-    if (!read) return read.error();
-    ReadResult& result = read.value();
 
     bool reused = false;
     if (result.reusable) {
@@ -1749,6 +1833,10 @@ Result<HttpResponseStream> HttpSession::open_stream(HttpRequest request) {
 
 Result<HttpResponseStream> HttpSession::open_stream_impl(
     HttpRequest request, int hop, std::vector<std::string> redirect_chain) {
+  if (request.http2) {
+    return Error(ErrorCode::kUnsupported,
+                 "HTTP/2 streaming reads are not supported; use request()");
+  }
   const std::string method =
       request.method.empty() ? std::string("GET") : request.method;
   const std::string url = request.url;
