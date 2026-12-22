@@ -43,6 +43,10 @@ foundation::Result<std::string> DtlsSession::export_keying_material(
 }
 
 bool DtlsSession::peer_certificate_present() const noexcept { return false; }
+foundation::Result<std::string>
+DtlsSession::peer_certificate_fingerprint_sha256() const {
+  return unsupported_error();
+}
 bool DtlsSession::open() const noexcept { return false; }
 Endpoint DtlsSession::peer() const { return {}; }
 void DtlsSession::close() {}

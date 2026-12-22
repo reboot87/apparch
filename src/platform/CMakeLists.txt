@@ -63,6 +63,8 @@ add_library(apparch_platform STATIC
   net_media.cpp
   rtp.cpp
   srtp.cpp
+  sdp.cpp
+  dtls_srtp.cpp
   jitter_buffer.cpp
   net_player.cpp
   proxy.cpp

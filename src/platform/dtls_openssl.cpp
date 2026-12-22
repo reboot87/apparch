@@ -160,6 +160,18 @@ X509* peer_certificate(SSL* ssl) {
 #endif
 }
 
+std::string format_fingerprint(const unsigned char* bytes, unsigned int size) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(size * 3U);
+  for (unsigned int i = 0U; i < size; ++i) {
+    if (i > 0U) out.push_back(':');
+    out.push_back(kHex[(bytes[i] >> 4U) & 0x0FU]);
+    out.push_back(kHex[bytes[i] & 0x0FU]);
+  }
+  return out;
+}
+
 bool add_pem_ca(SSL_CTX* context, const std::string& pem) {
   BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
   if (bio == nullptr) return false;
@@ -532,6 +544,25 @@ foundation::Result<std::string> DtlsSession::export_keying_material(
 
 bool DtlsSession::peer_certificate_present() const noexcept {
   return impl_ && impl_->peer_certificate_present;
+}
+
+foundation::Result<std::string>
+DtlsSession::peer_certificate_fingerprint_sha256() const {
+  if (!impl_ || !impl_->open || impl_->ssl == nullptr) {
+    return invalid_error(__func__, "DTLS session is not open");
+  }
+  X509* certificate = peer_certificate(impl_->ssl);
+  if (certificate == nullptr) {
+    return io_error(__func__, "DTLS peer did not present a certificate");
+  }
+  unsigned char digest[EVP_MAX_MD_SIZE] = {};
+  unsigned int length = 0U;
+  const int ok = X509_digest(certificate, EVP_sha256(), digest, &length);
+  X509_free(certificate);
+  if (ok != 1 || length != 32U) {
+    return io_error(__func__, "cannot compute peer certificate fingerprint");
+  }
+  return format_fingerprint(digest, length);
 }
 
 bool DtlsSession::open() const noexcept { return impl_ && impl_->open; }

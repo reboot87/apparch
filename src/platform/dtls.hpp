@@ -81,6 +81,9 @@ class DtlsSession final {
       std::string_view label, std::size_t length);
 
   bool peer_certificate_present() const noexcept;
+  // SHA-256 fingerprint of the peer certificate in "AA:BB:..." form. Returns
+  // an error when no peer certificate was presented or the backend is absent.
+  foundation::Result<std::string> peer_certificate_fingerprint_sha256() const;
   bool open() const noexcept;
   Endpoint peer() const;
   void close();
