@@ -519,16 +519,30 @@ std::size_t turn_frame_length(const std::uint8_t* data, bool stream) {
 class TurnTransport {
  public:
   TurnTransport(std::unique_ptr<UdpSocket> udp,
-                std::unique_ptr<TcpConnection> tcp, Endpoint server,
+                std::unique_ptr<TcpConnection> tcp,
+                std::unique_ptr<TlsChannel> tls,
+                std::unique_ptr<DtlsSession> dtls, Endpoint server,
                 bool stream)
       : udp_(std::move(udp)),
         tcp_(std::move(tcp)),
+        tls_(std::move(tls)),
+        dtls_(std::move(dtls)),
         server_(std::move(server)),
         stream_(stream) {}
 
-  bool open() const { return udp_ != nullptr || tcp_ != nullptr; }
+  bool open() const {
+    return udp_ != nullptr || tcp_ != nullptr || tls_ != nullptr ||
+           dtls_ != nullptr;
+  }
 
   Result<void> send(const std::vector<std::uint8_t>& message) {
+    if (dtls_) {
+      const std::string_view payload(
+          reinterpret_cast<const char*>(message.data()), message.size());
+      auto sent = dtls_->send(payload);
+      if (!sent) return sent.error();
+      return {};
+    }
     if (udp_) {
       auto sent = udp_->send_to(server_, message.data(), message.size());
       if (!sent) return sent.error();
@@ -537,10 +551,18 @@ class TurnTransport {
       }
       return {};
     }
-    if (!tcp_) return io_error(__func__, "TURN transport is not open");
+    if (!tcp_ && !tls_) return io_error(__func__, "TURN transport is not open");
     std::vector<std::uint8_t> wire(message);
     if (is_turn_channel_data(wire.data())) {
       while (wire.size() % 4U != 0U) wire.push_back(0U);
+    }
+    if (tls_) {
+      auto sent = tls_->send(wire.data(), wire.size());
+      if (!sent) return sent.error();
+      if (sent.value() != wire.size()) {
+        return io_error(__func__, "short TURN TLS write");
+      }
+      return {};
     }
     auto sent = tcp_->send(wire.data(), wire.size());
     if (!sent) return sent.error();
@@ -559,6 +581,7 @@ class TurnTransport {
       if (remaining <= 0) break;
       const IoResult received = read_more(remaining);
       if (received.status == IoStatus::kClosed) {
+        if (!read_error_.empty()) return io_error(__func__, read_error_);
         return io_error(__func__, "TURN transport closed");
       }
     }
@@ -627,7 +650,23 @@ class TurnTransport {
   }
 
   IoResult read_more(int timeout_ms) {
+    read_error_.clear();
     std::array<char, 4096> buffer{};
+    if (dtls_) {
+      auto received = dtls_->receive(timeout_ms);
+      if (!received) {
+        read_error_ = received.error().message;
+        return {IoStatus::kClosed, 0U};
+      }
+      if (!received.value().has_value() || received.value()->empty()) {
+        return {IoStatus::kTimeout, 0U};
+      }
+      const std::string& payload = received.value().value();
+      TurnFrame frame;
+      frame.data.assign(payload.begin(), payload.end());
+      pending_.push_back(std::move(frame));
+      return {IoStatus::kOk, payload.size()};
+    }
     if (udp_) {
       Endpoint from;
       const IoResult received = udp_->receive_from(
@@ -644,9 +683,10 @@ class TurnTransport {
       pending_.push_back(std::move(frame));
       return received;
     }
-    if (!tcp_) return {IoStatus::kClosed, 0U};
+    if (!tcp_ && !tls_) return {IoStatus::kClosed, 0U};
     const IoResult received =
-        tcp_->receive(buffer.data(), buffer.size(), timeout_ms);
+        tls_ ? tls_->receive(buffer.data(), buffer.size(), timeout_ms)
+             : tcp_->receive(buffer.data(), buffer.size(), timeout_ms);
     if (received.status == IoStatus::kOk && received.bytes > 0U) {
       buffer_.insert(buffer_.end(), buffer.data(),
                      buffer.data() + received.bytes);
@@ -654,12 +694,17 @@ class TurnTransport {
     return received;
   }
 
+  // Member order matters: dtls_ must be destroyed before udp_ because the
+  // DtlsSession keeps a non-owning pointer to the socket.
   std::unique_ptr<UdpSocket> udp_;
   std::unique_ptr<TcpConnection> tcp_;
+  std::unique_ptr<TlsChannel> tls_;
+  std::unique_ptr<DtlsSession> dtls_;
   Endpoint server_;
   bool stream_ = false;
   std::vector<std::uint8_t> buffer_;
   std::deque<TurnFrame> pending_;
+  std::string read_error_;
 };
 
 struct TurnRequestSpec {
@@ -759,6 +804,9 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
 
   std::unique_ptr<UdpSocket> udp;
   std::unique_ptr<TcpConnection> tcp;
+  std::unique_ptr<TlsChannel> tls;
+  std::unique_ptr<DtlsSession> dtls;
+  bool stream = false;
   if (options.client_transport == TurnClientTransport::kUdp) {
     auto created = UdpSocket::bind({"0.0.0.0", 0U});
     if (!created) return created.error();
@@ -767,12 +815,34 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
     auto connected = tcp_connect(server_endpoint, options.timeout_ms);
     if (!connected) return connected.error();
     tcp = std::move(connected).take();
+    stream = true;
+  } else if (options.client_transport == TurnClientTransport::kTls) {
+    auto connected = tcp_connect(server_endpoint, options.timeout_ms);
+    if (!connected) return connected.error();
+    TlsOptions tls_options = options.tls;
+    if (tls_options.server_name.empty()) tls_options.server_name = server.host;
+    auto wrapped =
+        tls_wrap_client(std::move(connected).take(), tls_options);
+    if (!wrapped) return wrapped.error();
+    tls = std::move(wrapped).take();
+    stream = true;
+  } else if (options.client_transport == TurnClientTransport::kDtls) {
+    auto created = UdpSocket::bind({"0.0.0.0", 0U});
+    if (!created) return created.error();
+    auto socket = std::move(created).take();
+    auto session = std::make_unique<DtlsSession>();
+    DtlsOptions dtls_options = options.dtls;
+    if (dtls_options.server_name.empty()) dtls_options.server_name = server.host;
+    auto connected = session->connect(*socket, server_endpoint, dtls_options);
+    if (!connected) return connected.error();
+    udp = std::move(socket);
+    dtls = std::move(session);
   } else {
     return invalid_error(__func__, "unknown TURN client transport");
   }
   auto transport = std::make_unique<TurnTransport>(
-      std::move(udp), std::move(tcp), server_endpoint,
-      options.client_transport == TurnClientTransport::kTcp);
+      std::move(udp), std::move(tcp), std::move(tls), std::move(dtls),
+      server_endpoint, stream);
   const std::string relay_transport{static_cast<char>(17), 0, 0, 0};
 
   std::vector<std::uint8_t> request = stun_message(kTurnAllocate, txid.value());

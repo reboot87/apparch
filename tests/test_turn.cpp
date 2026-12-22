@@ -3,6 +3,7 @@
 // a fresh transaction id for the authenticated Allocate, long-term credentials
 // on every authenticated request, and a Stale Nonce retry.
 #include "support/test_helpers.hpp"
+#include "support/tls_fixture.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,18 +21,26 @@
 #include <vector>
 
 #include "foundation/diagnostics/test.hpp"
+#include "foundation/text/base64.hpp"
 #include "foundation/text/checksum.hpp"
 #include "platform/discovery.hpp"
+#include "platform/dtls.hpp"
 #include "platform/socket.hpp"
+#include "platform/tls.hpp"
 
 namespace {
 
 using apparch::platform::AcceptStatus;
+using apparch::platform::ByteChannel;
+using apparch::platform::DtlsOptions;
+using apparch::platform::DtlsSession;
 using apparch::platform::Endpoint;
 using apparch::platform::IoResult;
 using apparch::platform::IoStatus;
 using apparch::platform::TcpConnection;
 using apparch::platform::TcpListener;
+using apparch::platform::TlsChannel;
+using apparch::platform::TlsOptions;
 using apparch::platform::TurnClientTransport;
 using apparch::platform::TurnOptions;
 using apparch::platform::TurnSession;
@@ -264,14 +273,15 @@ void send_message(SocketLike& socket, const Endpoint& to,
 }
 
 // Presents a byte stream as the datagram-shaped socket that serve_turn()
-// expects. TURN over TCP uses the STUN message length for framing, and pads
-// ChannelData to a multiple of four bytes (RFC 8656 section 12.5).
-class TcpStreamAdapter {
+// expects. TURN over TCP/TLS uses the STUN message length for framing, and
+// pads ChannelData to a multiple of four bytes (RFC 8656 section 12.5).
+class StreamAdapter {
  public:
-  TcpStreamAdapter(TcpConnection& connection, bool fragment_writes = false)
-      : connection_(connection), fragment_writes_(fragment_writes) {
-    peer_ = connection_.peer();
-  }
+  StreamAdapter(ByteChannel& connection, Endpoint peer,
+                bool fragment_writes = false)
+      : connection_(connection),
+        peer_(std::move(peer)),
+        fragment_writes_(fragment_writes) {}
 
   apparch::foundation::Result<std::size_t> send_to(
       const Endpoint&, const void* payload, std::size_t size) {
@@ -343,11 +353,43 @@ class TcpStreamAdapter {
     return frame;
   }
 
-  TcpConnection& connection_;
-  bool fragment_writes_ = false;
+  ByteChannel& connection_;
   Endpoint peer_;
+  bool fragment_writes_ = false;
   std::vector<std::uint8_t> buffer_;
   std::deque<std::vector<std::uint8_t>> pending_;
+};
+
+// Presents a DTLS session as the datagram-shaped socket serve_turn() expects.
+// DTLS keeps datagram boundaries, so no stream framing is added.
+class DtlsDatagramAdapter {
+ public:
+  explicit DtlsDatagramAdapter(DtlsSession& session) : session_(session) {}
+
+  apparch::foundation::Result<std::size_t> send_to(
+      const Endpoint&, const void* payload, std::size_t size) {
+    auto sent = session_.send(std::string_view(
+        static_cast<const char*>(payload), size));
+    if (!sent) return sent.error();
+    return size;
+  }
+
+  IoResult receive_from(void* data, std::size_t capacity, int timeout_ms,
+                        Endpoint* from) {
+    if (from != nullptr) *from = session_.peer();
+    auto received = session_.receive(timeout_ms);
+    if (!received) return {IoStatus::kClosed, 0U};
+    if (!received.value().has_value() || received.value()->empty()) {
+      return {IoStatus::kTimeout, 0U};
+    }
+    const std::string& payload = received.value().value();
+    const std::size_t count = std::min(capacity, payload.size());
+    std::memcpy(data, payload.data(), count);
+    return {IoStatus::kOk, count};
+  }
+
+ private:
+  DtlsSession& session_;
 };
 
 template <typename SocketLike>
@@ -548,14 +590,42 @@ struct ServerGuard {
   }
 };
 
+TlsOptions test_tls_options() {
+  TlsOptions options;
+  options.verify_peer = false;
+  if (std::string(apparch::platform::tls_backend_name()) == "schannel") {
+    if (!apparch::foundation::base64_decode(
+            apparch::test_support::kTlsTestPfxBase64, options.certificate_pfx)) {
+      options.certificate_pfx.clear();
+    }
+  } else {
+    options.certificate_pem = apparch::test_support::kTlsTestCertificate;
+    options.private_key_pem = apparch::test_support::kTlsTestPrivateKey;
+  }
+  return options;
+}
+
+DtlsOptions test_dtls_options() {
+  DtlsOptions options;
+  options.verify_peer = false;
+  options.certificate_pem = apparch::test_support::kTlsTestCertificate;
+  options.private_key_pem = apparch::test_support::kTlsTestPrivateKey;
+  options.handshake_timeout_ms = 4000;
+  return options;
+}
+
 void exercise_turn_session(const Endpoint& server,
                            TurnClientTransport transport,
-                           FakeTurnState& state) {
+                           FakeTurnState& state,
+                           const TlsOptions* tls = nullptr,
+                           const DtlsOptions* dtls = nullptr) {
   TurnOptions options;
   options.username = kUsername;
   options.password = kPassword;
   options.timeout_ms = 1000;
   options.client_transport = transport;
+  if (tls != nullptr) options.tls = *tls;
+  if (dtls != nullptr) options.dtls = *dtls;
   auto allocated = TurnSession::allocate(server, options);
   APPARCH_CHECK(allocated.ok());
   if (!allocated.ok()) return;
@@ -632,7 +702,7 @@ APPARCH_TEST_CASE("TURN client relays indications and channel data over TCP") {
     // TcpListener always yields a TcpConnection; accept() types it as the
     // common ByteChannel base.
     auto* connection = static_cast<TcpConnection*>(accepted.connection.get());
-    TcpStreamAdapter adapter(*connection);
+    StreamAdapter adapter(*connection, connection->peer());
     serve_turn(adapter, state);
   });
   ServerGuard guard{state, server_thread};
@@ -652,12 +722,61 @@ APPARCH_TEST_CASE("TURN over TCP reassembles fragmented STUN responses") {
     const auto accepted = listener->accept(1000);
     if (accepted.status != AcceptStatus::kAccepted) return;
     auto* connection = static_cast<TcpConnection*>(accepted.connection.get());
-    TcpStreamAdapter adapter(*connection, true);
+    StreamAdapter adapter(*connection, connection->peer(), true);
     serve_turn(adapter, state);
   });
   ServerGuard guard{state, server_thread};
 
   exercise_turn_session(server, TurnClientTransport::kTcp, state);
+}
+
+APPARCH_TEST_CASE("TURN client relays indications and channel data over TLS") {
+  if (!apparch::platform::tls_available()) return;
+  auto created = TcpListener::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  auto listener = std::move(created).take();
+
+  Endpoint server{"127.0.0.1", listener->port()};
+  FakeTurnState state;
+  std::thread server_thread([&] {
+    auto accepted = listener->accept(2000);
+    if (accepted.status != AcceptStatus::kAccepted) return;
+    auto* connection = static_cast<TcpConnection*>(accepted.connection.get());
+    const Endpoint peer = connection->peer();
+    auto wrapped = apparch::platform::tls_wrap_server(
+        std::move(accepted.connection), test_tls_options());
+    if (!wrapped.ok()) return;
+    StreamAdapter adapter(*wrapped.value(), peer);
+    serve_turn(adapter, state);
+  });
+  ServerGuard guard{state, server_thread};
+
+  TlsOptions tls_options = test_tls_options();
+  exercise_turn_session(server, TurnClientTransport::kTls, state,
+                        &tls_options);
+}
+
+APPARCH_TEST_CASE("TURN client relays indications and channel data over DTLS") {
+  if (!apparch::platform::dtls_available()) return;
+  auto created = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  auto server_socket = std::move(created).take();
+  Endpoint server{"127.0.0.1", server_socket->port()};
+  FakeTurnState state;
+  std::thread server_thread([&] {
+    DtlsSession session;
+    DtlsOptions options = test_dtls_options();
+    if (!session.accept(*server_socket, options).ok()) return;
+    DtlsDatagramAdapter adapter(session);
+    serve_turn(adapter, state);
+  });
+  ServerGuard guard{state, server_thread};
+
+  DtlsOptions dtls_options = test_dtls_options();
+  exercise_turn_session(server, TurnClientTransport::kDtls, state, nullptr,
+                        &dtls_options);
 }
 
 APPARCH_TEST_CASE("TURN client encodes IPv6 peers with XOR peer address") {
