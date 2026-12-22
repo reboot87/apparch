@@ -30,6 +30,7 @@ using apparch::platform::IceCandidate;
 using apparch::platform::IceCandidateType;
 using apparch::platform::IceCheckOptions;
 using apparch::platform::IceCredentials;
+using apparch::platform::IceInboundRequest;
 using apparch::platform::IoStatus;
 using apparch::platform::UdpSocket;
 
@@ -252,6 +253,34 @@ IceCredentials credentials() {
                         std::string(kRemotePassword)};
 }
 
+// Builds an inbound STUN Binding Request as a peer would send it: USERNAME is
+// "local_ufrag:remote_ufrag" and the MESSAGE-INTEGRITY key is our local
+// password (the peer signed with the password we gave it).
+std::vector<std::uint8_t> inbound_request(
+    const std::array<std::uint8_t, 12>& txid, std::uint32_t priority,
+    bool controlling, std::uint64_t tie_breaker, bool use_candidate,
+    std::string_view key = kLocalPassword) {
+  std::vector<std::uint8_t> out = message(0x0001U, txid);
+  append_attribute(
+      &out, kAttrUsername,
+      std::string(kLocalUfrag) + ":" + std::string(kRemoteUfrag));
+  std::string prio(4U, '\0');
+  prio[0] = static_cast<char>((priority >> 24U) & 0xFFU);
+  prio[1] = static_cast<char>((priority >> 16U) & 0xFFU);
+  prio[2] = static_cast<char>((priority >> 8U) & 0xFFU);
+  prio[3] = static_cast<char>(priority & 0xFFU);
+  append_attribute(&out, kAttrPriority, prio);
+  std::string tie(8U, '\0');
+  for (std::size_t i = 0U; i < 8U; ++i) {
+    tie[i] = static_cast<char>((tie_breaker >> (56U - 8U * i)) & 0xFFU);
+  }
+  append_attribute(&out, controlling ? kAttrIceControlling : kAttrIceControlled,
+                   tie);
+  if (use_candidate) append_attribute(&out, kAttrUseCandidate, {});
+  sign(&out, key);
+  return out;
+}
+
 struct PeerFixture {
   UdpSocket& socket;
   FakePeerState& state;
@@ -427,4 +456,245 @@ APPARCH_TEST_CASE("ICE agent flips role on conflict and retries") {
   // observable and the pair is consumed.
   APPARCH_CHECK_EQ(checked.value(), 1U);
   APPARCH_CHECK(!agent.value().controlling());
+}
+
+APPARCH_TEST_CASE("ICE inbound Binding request is answered with XOR-MAPPED-ADDRESS") {
+  auto responder = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(responder.ok());
+  auto peer = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(peer.ok());
+
+  std::array<std::uint8_t, 12> txid{};
+  for (std::size_t i = 0U; i < txid.size(); ++i) {
+    txid[i] = static_cast<std::uint8_t>(0xA0U + i);
+  }
+  const std::uint32_t priority = 1845493503U;
+  const std::uint64_t tie = 0x0102030405060708ULL;
+  auto request =
+      inbound_request(txid, priority, true, tie, true);
+  auto sent = peer.value()->send_to({"127.0.0.1", responder.value()->port()},
+                            request.data(), request.size());
+  APPARCH_CHECK(sent.ok());
+
+  IceCheckOptions options;
+  options.controlling = false;  // peer claims controlling; no conflict
+  options.tie_breaker = 99U;
+  options.timeout_ms = 2000;
+  auto inbound = apparch::platform::ice_handle_binding_request(
+      *responder.value(), credentials(), options);
+  APPARCH_CHECK(inbound.ok());
+  APPARCH_CHECK_EQ(inbound.value().from.host, std::string("127.0.0.1"));
+  APPARCH_CHECK_EQ(inbound.value().from.port, peer.value()->port());
+  APPARCH_CHECK_EQ(inbound.value().priority, priority);
+  APPARCH_CHECK(inbound.value().use_candidate);
+  APPARCH_CHECK(inbound.value().peer_controlling);
+  APPARCH_CHECK_EQ(inbound.value().peer_tie_breaker, tie);
+  APPARCH_CHECK(!inbound.value().role_flip);
+
+  // The response must carry our observed address in XOR-MAPPED-ADDRESS and a
+  // valid MESSAGE-INTEGRITY signed with our local password.
+  std::array<char, 1500> buffer{};
+  Endpoint from;
+  const auto received = peer.value()->receive_from(buffer.data(), buffer.size(), 2000, &from);
+  APPARCH_CHECK(received.status == IoStatus::kOk);
+  const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
+  const std::vector<Attribute> list = attributes(data, received.bytes);
+  APPARCH_CHECK_EQ(read_u16(data), kSuccess);
+  APPARCH_CHECK(verify(data, received.bytes, list, kLocalPassword));
+  APPARCH_CHECK(has(list, kAttrXorMapped));
+  const std::string_view mapped = find(list, kAttrXorMapped);
+  APPARCH_CHECK_EQ(mapped.size(), 8U);
+  // XOR-MAPPED-ADDRESS echoes the peer's source address (127.0.0.1:peer_port).
+  const auto* mapped_bytes =
+      reinterpret_cast<const std::uint8_t*>(mapped.data());
+  APPARCH_CHECK_EQ(mapped_bytes[1], 1U);
+  std::uint16_t mapped_port = read_u16(mapped_bytes + 2U);
+  mapped_port ^= static_cast<std::uint16_t>(kMagic[0]) << 8U | kMagic[1];
+  APPARCH_CHECK_EQ(mapped_port, peer.value()->port());
+  const unsigned char expected_ip[4] = {127U, 0U, 0U, 1U};
+  for (std::size_t i = 0U; i < 4U; ++i) {
+    APPARCH_CHECK_EQ(mapped_bytes[4U + i] ^ kMagic[i],
+                     static_cast<std::uint8_t>(expected_ip[i]));
+  }
+}
+
+APPARCH_TEST_CASE("ICE inbound Binding request ignores wrongly signed datagrams") {
+  auto responder = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(responder.ok());
+  auto peer = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(peer.ok());
+
+  std::array<std::uint8_t, 12> txid{};
+  txid.fill(0x11U);
+  auto bad = inbound_request(txid, 100U, false, 1U, false, "WRONGKEY");
+  auto sent = peer.value()->send_to({"127.0.0.1", responder.value()->port()},
+                            bad.data(), bad.size());
+  APPARCH_CHECK(sent.ok());
+
+  IceCheckOptions options;
+  options.controlling = false;
+  options.timeout_ms = 300;
+  auto inbound = apparch::platform::ice_handle_binding_request(
+      *responder.value(), credentials(), options);
+  APPARCH_CHECK(!inbound.ok());
+  APPARCH_CHECK(inbound.error().is(apparch::foundation::ErrorCode::kIo));
+  std::array<char, 64> buffer{};
+  Endpoint from;
+  const auto received =
+      responder.value()->receive_from(buffer.data(), buffer.size(), 100, &from);
+  APPARCH_CHECK(received.status == IoStatus::kTimeout);
+}
+
+APPARCH_TEST_CASE("ICE inbound role conflict answers 487 or flips by tie-breaker") {
+  // Our tie-breaker is higher: keep role and answer 487.
+  {
+    auto responder = UdpSocket::bind({"127.0.0.1", 0U});
+    auto peer = UdpSocket::bind({"127.0.0.1", 0U});
+    APPARCH_CHECK(responder.ok());
+    APPARCH_CHECK(peer.ok());
+    std::array<std::uint8_t, 12> txid{};
+    txid.fill(0x22U);
+    auto request = inbound_request(txid, 100U, true, 0x100ULL, false);
+    auto sent = peer.value()->send_to({"127.0.0.1", responder.value()->port()},
+                              request.data(), request.size());
+    APPARCH_CHECK(sent.ok());
+    IceCheckOptions options;
+    options.controlling = true;  // same role as peer => conflict
+    options.tie_breaker = 0x200ULL;  // higher => we keep role, send 487
+    options.timeout_ms = 2000;
+    auto inbound = apparch::platform::ice_handle_binding_request(
+        *responder.value(), credentials(), options);
+    APPARCH_CHECK(inbound.ok());
+    APPARCH_CHECK(!inbound.value().role_flip);
+
+    std::array<char, 1500> buffer{};
+    Endpoint from;
+    const auto received =
+        peer.value()->receive_from(buffer.data(), buffer.size(), 2000, &from);
+    APPARCH_CHECK(received.status == IoStatus::kOk);
+    const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
+    const std::vector<Attribute> list = attributes(data, received.bytes);
+    APPARCH_CHECK_EQ(read_u16(data), kBadRequest);
+    const std::string_view error = find(list, kAttrErrorCode);
+    APPARCH_CHECK_EQ(static_cast<unsigned char>(error[2]) * 100U +
+                         static_cast<unsigned char>(error[3]),
+                     487U);
+    APPARCH_CHECK(verify(data, received.bytes, list, kLocalPassword));
+  }
+  // Our tie-breaker is lower: flip role and answer 200 OK.
+  {
+    auto responder = UdpSocket::bind({"127.0.0.1", 0U});
+    auto peer = UdpSocket::bind({"127.0.0.1", 0U});
+    APPARCH_CHECK(responder.ok());
+    APPARCH_CHECK(peer.ok());
+    std::array<std::uint8_t, 12> txid{};
+    txid.fill(0x33U);
+    auto request = inbound_request(txid, 100U, true, 0x900ULL, false);
+    auto sent = peer.value()->send_to({"127.0.0.1", responder.value()->port()},
+                              request.data(), request.size());
+    APPARCH_CHECK(sent.ok());
+    IceCheckOptions options;
+    options.controlling = true;
+    options.tie_breaker = 0x100ULL;  // lower => flip, answer normally
+    options.timeout_ms = 2000;
+    auto inbound = apparch::platform::ice_handle_binding_request(
+        *responder.value(), credentials(), options);
+    APPARCH_CHECK(inbound.ok());
+    APPARCH_CHECK(inbound.value().role_flip);
+
+    std::array<char, 1500> buffer{};
+    Endpoint from;
+    const auto received =
+        peer.value()->receive_from(buffer.data(), buffer.size(), 2000, &from);
+    APPARCH_CHECK(received.status == IoStatus::kOk);
+    APPARCH_CHECK_EQ(read_u16(reinterpret_cast<const std::uint8_t*>(buffer.data())),
+                     kSuccess);
+  }
+}
+
+APPARCH_TEST_CASE("ICE agent trickle adds remote candidate and reorders pairs") {
+  IceCandidate local;
+  local.type = IceCandidateType::kHost;
+  local.base = {"127.0.0.1", 0U};
+  local.endpoint = {"127.0.0.1", 0U};
+  local.priority = 2130706431U;
+  IceCandidate first;
+  first.type = IceCandidateType::kRelay;
+  first.endpoint = {"198.51.100.1", 5000U};
+  first.priority = 16777215U;
+  auto agent = IceAgent::create({local}, {first}, credentials(), true, 500);
+  APPARCH_CHECK(agent.ok());
+  APPARCH_CHECK_EQ(agent.value().pairs().size(), 1U);
+
+  IceCandidate second;
+  second.type = IceCandidateType::kHost;
+  second.endpoint = {"198.51.100.2", 5001U};
+  second.priority = 2130706431U;
+  auto added = agent.value().add_remote_candidate(second);
+  APPARCH_CHECK(added.ok());
+  APPARCH_CHECK_EQ(added.value(), 1U);
+  APPARCH_CHECK_EQ(agent.value().pairs().size(), 2U);
+  // Higher priority host pair sorts ahead of the relay pair.
+  APPARCH_CHECK_EQ(agent.value().pairs()[0].remote.endpoint.host,
+                   std::string("198.51.100.2"));
+  // Duplicate is ignored.
+  auto duplicate = agent.value().add_remote_candidate(second);
+  APPARCH_CHECK(duplicate.ok());
+  APPARCH_CHECK_EQ(duplicate.value(), 0U);
+  APPARCH_CHECK_EQ(agent.value().pairs().size(), 2U);
+}
+
+APPARCH_TEST_CASE("ICE agent handle_inbound promotes peer-reflexive candidate") {
+  auto agent_socket = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(agent_socket.ok());
+  auto peer = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(peer.ok());
+
+  IceCandidate local;
+  local.type = IceCandidateType::kHost;
+  local.base = {"127.0.0.1", 0U};  // bindable by check_next()
+  local.endpoint = {"127.0.0.1", agent_socket.value()->port()};
+  local.priority = 2130706431U;
+  IceCandidate initial_remote;
+  initial_remote.type = IceCandidateType::kHost;
+  initial_remote.endpoint = {"198.51.100.7", 6000U};
+  initial_remote.priority = 1694498815U;
+  auto agent = IceAgent::create({local}, {initial_remote}, credentials(), true, 300);
+  APPARCH_CHECK(agent.ok());
+  APPARCH_CHECK_EQ(agent.value().pairs().size(), 1U);
+
+  std::array<std::uint8_t, 12> txid{};
+  txid.fill(0x44U);
+  const std::uint32_t peer_priority = 1845493503U;
+  auto request = inbound_request(txid, peer_priority, false, 77U, false);
+  auto sent = peer.value()->send_to({"127.0.0.1", agent_socket.value()->port()},
+                            request.data(), request.size());
+  APPARCH_CHECK(sent.ok());
+
+  auto promoted = agent.value().handle_inbound(*agent_socket.value(), 2000);
+  APPARCH_CHECK(promoted.ok());
+  APPARCH_CHECK(promoted.value().valid);
+  APPARCH_CHECK_EQ(promoted.value().remote.type, IceCandidateType::kPeerReflexive);
+  APPARCH_CHECK_EQ(promoted.value().remote.endpoint.host,
+                   std::string("127.0.0.1"));
+  APPARCH_CHECK_EQ(promoted.value().remote.endpoint.port,
+                   peer.value()->port());
+  APPARCH_CHECK_EQ(promoted.value().remote.priority, peer_priority);
+  APPARCH_CHECK_EQ(agent.value().pairs().size(), 2U);
+
+  // The promoted peer-reflexive pair is valid and marked checked, so it is
+  // ready for nomination without an active check. The initial (unreachable)
+  // pair remains unchecked; check_next() returns an error when it times out
+  // trying to reach 198.51.100.7, but does not disturb the valid pair.
+  bool saw_valid_prflx = false;
+  for (const auto& pair : agent.value().pairs()) {
+    if (pair.remote.type == IceCandidateType::kPeerReflexive && pair.valid &&
+        pair.checked) {
+      saw_valid_prflx = true;
+    }
+  }
+  APPARCH_CHECK(saw_valid_prflx);
+  auto checked = agent.value().check_next();
+  APPARCH_CHECK(!checked.ok());
+  APPARCH_CHECK(saw_valid_prflx);
 }

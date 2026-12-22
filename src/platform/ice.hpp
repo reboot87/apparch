@@ -10,11 +10,15 @@
 // candidate pair instead of managing hole punching and relay by hand.
 //
 // Boundaries: checks are driven explicitly by the caller (no background
-// thread or scheduling timer); there is no trickle ICE, no triggered-check
-// state machine, no TCP candidates and no peer-reflexive candidate promotion
-// from incoming requests. Role conflicts are surfaced as a result so the
-// caller can flip roles; the tie-break value is caller supplied. As with the
-// rest of the STUN/TURN code, application payloads are not encrypted here.
+// thread or scheduling timer); there is no triggered-check timer, no TCP
+// candidates, and no automatic nomination from incoming requests. Role
+// conflicts are surfaced as a result so the caller can flip roles; the
+// tie-break value is caller supplied. Incoming Binding requests are answered
+// with ice_handle_binding_request(), which also surfaces the observed
+// peer-reflexive address and priority so the caller can promote a candidate
+// or hand the request to IceAgent::handle_inbound(). Trickle is supported by
+// IceAgent::add_remote_candidate(). As with the rest of the STUN/TURN code,
+// application payloads are not encrypted here.
 
 #include <cstdint>
 #include <memory>
@@ -112,12 +116,38 @@ foundation::Result<IceCheckResult> ice_connectivity_check(
     UdpSocket& socket, const Endpoint& remote, std::uint32_t local_priority,
     const IceCredentials& credentials, const IceCheckOptions& options);
 
+// Information extracted from an inbound STUN Binding Request, for promoting a
+// peer-reflexive candidate (RFC 8445 section 7.3.1.4) and answering the peer.
+struct IceInboundRequest {
+  Endpoint from;              // source address observed on the wire
+  std::uint32_t priority = 0; // peer's PRIORITY attribute (0 if absent)
+  bool use_candidate = false; // peer nominated this pair
+  bool peer_controlling = false;
+  std::uint64_t peer_tie_breaker = 0;
+  // True when the peer declared the same role as us and our tie-breaker is
+  // lower, so we must switch roles. The 487 response has already been sent.
+  bool role_flip = false;
+};
+
+// Reads one datagram from `socket` (already bound) and answers a valid STUN
+// Binding Request with a 200 OK carrying XOR-MAPPED-ADDRESS (or a 487 Role
+// Conflict when the peer claims the same role and wins the tie-break). The
+// request is authenticated with our local_password and USERNAME must be
+// "local_ufrag:peer_ufrag" (the peer signed with our password, RFC 8445
+// 7.2.2). Malformed, unrelated or wrongly signed datagrams are ignored until
+// `timeout_ms`. The returned IceInboundRequest lets the caller promote a
+// peer-reflexive candidate from `from` and `priority`.
+foundation::Result<IceInboundRequest> ice_handle_binding_request(
+    UdpSocket& socket, const IceCredentials& credentials,
+    const IceCheckOptions& options);
+
 struct IceCandidatePair {
   IceCandidate local;
   IceCandidate remote;
   std::uint64_t priority = 0;
   bool valid = false;
   bool nominated = false;
+  bool checked = false;  // consumed by an explicit IceAgent::check_next()
 };
 
 // A lightweight, caller-driven agent: it forms and sorts candidate pairs,
@@ -144,6 +174,21 @@ class IceAgent final {
   // Nominates the highest-priority valid pair (controlling role only). The
   // returned pair is also available from selected().
   foundation::Result<IceCandidatePair> nominate();
+
+  // Trickle ICE: adds a remote candidate discovered after create() and forms
+  // new pairs with all local candidates, keeping pairs sorted by priority.
+  // Returns the number of pairs added. A nominated agent rejects new candidates.
+  foundation::Result<std::size_t> add_remote_candidate(
+      const IceCandidate& candidate);
+
+  // Answers one inbound Binding Request on `socket` (already bound), promoting
+  // the observed peer-reflexive address into the candidate pair set (RFC 8445
+  // 7.3.1.4) and returning the promoted pair. The new pair is marked valid
+  // because the peer reached us from that address; subsequent check_next()
+  // calls skip it. If the peer's role claim triggers a tie-break loss, this
+  // agent flips its role and recomputes pair priorities before returning.
+  foundation::Result<IceCandidatePair> handle_inbound(
+      UdpSocket& socket, int timeout_ms = 3000);
 
   const std::vector<IceCandidatePair>& pairs() const;
   std::optional<IceCandidatePair> selected() const;
