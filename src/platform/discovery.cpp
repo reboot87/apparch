@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -494,34 +495,172 @@ bool same_endpoint(const Endpoint& left, const Endpoint& right) {
   return left.host == right.host && left.port == right.port;
 }
 
-Result<StunResponse> turn_request(UdpSocket& socket, const Endpoint& server,
-                                  const std::vector<std::uint8_t>& request,
-                                  const std::array<std::uint8_t, 12>& txid,
-                                  int timeout_ms) {
-  auto sent = socket.send_to(server, request.data(), request.size());
-  if (!sent) return sent.error();
-  const std::int64_t deadline = now_ms() + std::max(1, timeout_ms);
-  std::array<char, 4096> buffer{};
-  while (now_ms() < deadline) {
-    Endpoint from;
-    const IoResult received = socket.receive_from(
-        buffer.data(), buffer.size(),
-        static_cast<int>(std::min<std::int64_t>(deadline - now_ms(), 60000)),
-        &from);
-    if (received.status == IoStatus::kTimeout || received.bytes < 20U) continue;
-    if (!same_endpoint(from, server)) continue;
-    const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
-    if (std::memcmp(data + 4U, kStunMagic.data(), kStunMagic.size()) != 0 ||
-        std::memcmp(data + 8U, txid.data(), txid.size()) != 0) {
-      continue;
-    }
-    StunResponse response;
-    response.type = read_u16(data);
-    response.data.assign(data, data + received.bytes);
-    return response;
-  }
-  return io_error(__func__, "timed out waiting for TURN response");
+// A frame on the client-to-server leg. Over UDP a frame is one datagram. Over
+// TCP the STUN message length (or ChannelData length + 4) delimits it; TURN
+// does not add the RFC 4571 two-byte prefix (RFC 8656 §12.5, RFC 8489 §6.2.2).
+struct TurnFrame {
+  std::vector<std::uint8_t> data;
+};
+
+bool is_turn_channel_data(const std::uint8_t* data) {
+  return data[0] >= 0x40U && data[0] <= 0x4FU;
 }
+
+std::size_t turn_frame_length(const std::uint8_t* data, bool stream) {
+  if (is_turn_channel_data(data)) {
+    const std::size_t length = read_u16(data + 2U);
+    return stream ? ((4U + length + 3U) & ~std::size_t{3U}) : 4U + length;
+  }
+  if ((data[0] & 0xC0U) != 0U) return 0U;
+  const std::size_t length = read_u16(data + 2U);
+  return 20U + ((length + 3U) & ~std::size_t{3U});
+}
+
+class TurnTransport {
+ public:
+  TurnTransport(std::unique_ptr<UdpSocket> udp,
+                std::unique_ptr<TcpConnection> tcp, Endpoint server,
+                bool stream)
+      : udp_(std::move(udp)),
+        tcp_(std::move(tcp)),
+        server_(std::move(server)),
+        stream_(stream) {}
+
+  bool open() const { return udp_ != nullptr || tcp_ != nullptr; }
+
+  Result<void> send(const std::vector<std::uint8_t>& message) {
+    if (udp_) {
+      auto sent = udp_->send_to(server_, message.data(), message.size());
+      if (!sent) return sent.error();
+      if (sent.value() != message.size()) {
+        return io_error(__func__, "short TURN datagram write");
+      }
+      return {};
+    }
+    if (!tcp_) return io_error(__func__, "TURN transport is not open");
+    std::vector<std::uint8_t> wire(message);
+    if (is_turn_channel_data(wire.data())) {
+      while (wire.size() % 4U != 0U) wire.push_back(0U);
+    }
+    auto sent = tcp_->send(wire.data(), wire.size());
+    if (!sent) return sent.error();
+    if (sent.value() != wire.size()) {
+      return io_error(__func__, "short TURN stream write");
+    }
+    return {};
+  }
+
+  Result<std::optional<TurnFrame>> wait_frame(int timeout_ms) {
+    const std::int64_t deadline = now_ms() + std::max(1, timeout_ms);
+    while (now_ms() < deadline) {
+      if (auto frame = poll_frame()) return frame;
+      const int remaining = static_cast<int>(
+          std::min<std::int64_t>(deadline - now_ms(), 60000));
+      if (remaining <= 0) break;
+      const IoResult received = read_more(remaining);
+      if (received.status == IoStatus::kClosed) {
+        return io_error(__func__, "TURN transport closed");
+      }
+    }
+    return std::optional<TurnFrame>{};
+  }
+
+  Result<StunResponse> request(const std::vector<std::uint8_t>& message,
+                               const std::array<std::uint8_t, 12>& txid,
+                               int timeout_ms) {
+    auto sent = send(message);
+    if (!sent) return sent.error();
+    const std::int64_t deadline = now_ms() + std::max(1, timeout_ms);
+    while (now_ms() < deadline) {
+      const int remaining = static_cast<int>(
+          std::min<std::int64_t>(deadline - now_ms(), 60000));
+      auto waited = wait_frame(remaining);
+      if (!waited) return waited.error();
+      if (!waited.value().has_value()) {
+        return io_error(__func__, "timed out waiting for TURN response");
+      }
+      TurnFrame candidate = std::move(waited.value().value());
+      const auto* data = candidate.data.data();
+      const bool stun = candidate.data.size() >= 20U &&
+                        (data[0] & 0xC0U) == 0U &&
+                        std::memcmp(data + 4U, kStunMagic.data(),
+                                    kStunMagic.size()) == 0;
+      if (stun && std::memcmp(data + 8U, txid.data(), txid.size()) == 0) {
+        StunResponse response;
+        response.type = read_u16(data);
+        response.data = std::move(candidate.data);
+        return response;
+      }
+      pending_.push_back(std::move(candidate));
+    }
+    return io_error(__func__, "timed out waiting for TURN response");
+  }
+
+ private:
+  std::optional<TurnFrame> poll_frame() {
+    if (!pending_.empty()) {
+      TurnFrame frame = std::move(pending_.front());
+      pending_.pop_front();
+      return frame;
+    }
+    if (!stream_) return std::nullopt;
+    while (buffer_.size() >= 2U) {
+      if (buffer_.size() >= 8U &&
+          std::memcmp(buffer_.data() + 4U, kStunMagic.data(),
+                      kStunMagic.size()) != 0 &&
+          !is_turn_channel_data(buffer_.data())) {
+        buffer_.erase(buffer_.begin());
+        continue;
+      }
+      const std::size_t length = turn_frame_length(buffer_.data(), true);
+      if (length == 0U) {
+        buffer_.erase(buffer_.begin());
+        continue;
+      }
+      if (buffer_.size() < length) return std::nullopt;
+      TurnFrame frame;
+      frame.data.assign(buffer_.begin(), buffer_.begin() + length);
+      buffer_.erase(buffer_.begin(), buffer_.begin() + length);
+      return frame;
+    }
+    return std::nullopt;
+  }
+
+  IoResult read_more(int timeout_ms) {
+    std::array<char, 4096> buffer{};
+    if (udp_) {
+      Endpoint from;
+      const IoResult received = udp_->receive_from(
+          buffer.data(), buffer.size(), timeout_ms, &from);
+      if (received.status != IoStatus::kOk || received.bytes == 0U) {
+        return received;
+      }
+      if (!same_endpoint(from, server_)) return {IoStatus::kTimeout, 0U};
+      // UDP datagrams are already framed; some fake servers leave the STUN
+      // length field at zero, so keep the whole datagram instead of slicing it.
+      const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
+      TurnFrame frame;
+      frame.data.assign(data, data + received.bytes);
+      pending_.push_back(std::move(frame));
+      return received;
+    }
+    if (!tcp_) return {IoStatus::kClosed, 0U};
+    const IoResult received =
+        tcp_->receive(buffer.data(), buffer.size(), timeout_ms);
+    if (received.status == IoStatus::kOk && received.bytes > 0U) {
+      buffer_.insert(buffer_.end(), buffer.data(),
+                     buffer.data() + received.bytes);
+    }
+    return received;
+  }
+
+  std::unique_ptr<UdpSocket> udp_;
+  std::unique_ptr<TcpConnection> tcp_;
+  Endpoint server_;
+  bool stream_ = false;
+  std::vector<std::uint8_t> buffer_;
+  std::deque<TurnFrame> pending_;
+};
 
 struct TurnRequestSpec {
   std::uint16_t type = 0U;
@@ -530,7 +669,7 @@ struct TurnRequestSpec {
 
 template <typename Builder>
 Result<StunResponse> turn_authenticated_request(
-    UdpSocket& socket, const Endpoint& server, const TurnOptions& options,
+    TurnTransport& transport, const TurnOptions& options,
     std::string_view realm, std::string& nonce, std::string& key,
     Builder&& build_spec, const char* function) {
   for (int attempt = 0; attempt < 2; ++attempt) {
@@ -542,8 +681,8 @@ Result<StunResponse> turn_authenticated_request(
       append_stun_attribute(&message, attribute.first, attribute.second);
     }
     append_long_term_auth(&message, options, realm, nonce, key);
-    auto response = turn_request(socket, server, message, txid.value(),
-                                 options.timeout_ms);
+    auto response =
+        transport.request(message, txid.value(), options.timeout_ms);
     if (!response) return response.error();
 
     auto attributes = parse_stun_attributes(response.value().data.data(),
@@ -590,7 +729,7 @@ std::string lifetime_attribute(std::int64_t seconds) {
 }  // namespace
 
 struct TurnSession::Impl {
-  std::unique_ptr<UdpSocket> socket;
+  std::unique_ptr<TurnTransport> transport;
   TurnOptions options;
   TurnAllocation allocation;
   std::string realm;
@@ -618,15 +757,30 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
   auto txid = turn_transaction_id(__func__);
   if (!txid) return txid.error();
 
-  auto socket = UdpSocket::bind({"0.0.0.0", 0U});
-  if (!socket) return socket.error();
-  const std::string transport{static_cast<char>(17), 0, 0, 0};
+  std::unique_ptr<UdpSocket> udp;
+  std::unique_ptr<TcpConnection> tcp;
+  if (options.client_transport == TurnClientTransport::kUdp) {
+    auto created = UdpSocket::bind({"0.0.0.0", 0U});
+    if (!created) return created.error();
+    udp = std::move(created).take();
+  } else if (options.client_transport == TurnClientTransport::kTcp) {
+    auto connected = tcp_connect(server_endpoint, options.timeout_ms);
+    if (!connected) return connected.error();
+    tcp = std::move(connected).take();
+  } else {
+    return invalid_error(__func__, "unknown TURN client transport");
+  }
+  auto transport = std::make_unique<TurnTransport>(
+      std::move(udp), std::move(tcp), server_endpoint,
+      options.client_transport == TurnClientTransport::kTcp);
+  const std::string relay_transport{static_cast<char>(17), 0, 0, 0};
 
   std::vector<std::uint8_t> request = stun_message(kTurnAllocate, txid.value());
-  append_stun_attribute(&request, kStunAttrRequestedTransport, transport);
+  append_stun_attribute(&request, kStunAttrRequestedTransport,
+                        relay_transport);
   finalize_stun(&request);
-  auto response = turn_request(*socket.value(), server_endpoint, request,
-                               txid.value(), options.timeout_ms);
+  auto response =
+      transport->request(request, txid.value(), options.timeout_ms);
   if (!response) return response.error();
 
   auto attributes = parse_stun_attributes(response.value().data.data(),
@@ -649,11 +803,12 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
     nonce.assign(challenge_nonce);
     key = long_term_key(options.username, realm, options.password);
     auto authenticated = turn_authenticated_request(
-        *socket.value(), server_endpoint, options, realm, nonce, key,
-        [&transport](const std::array<std::uint8_t, 12>&) {
+        *transport, options, realm, nonce, key,
+        [&relay_transport](const std::array<std::uint8_t, 12>&) {
           TurnRequestSpec spec;
           spec.type = kTurnAllocate;
-          spec.attributes.emplace_back(kStunAttrRequestedTransport, transport);
+          spec.attributes.emplace_back(kStunAttrRequestedTransport,
+                                       relay_transport);
           return spec;
         },
         __func__);
@@ -689,7 +844,7 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
 
   TurnSession session;
   session.impl_ = std::make_unique<Impl>();
-  session.impl_->socket = std::move(socket).take();
+  session.impl_->transport = std::move(transport);
   session.impl_->options = options;
   session.impl_->realm = realm;
   session.impl_->nonce = nonce;
@@ -710,7 +865,7 @@ const TurnAllocation& TurnSession::allocation() const {
 }
 
 Result<void> TurnSession::allow_peer(const Endpoint& peer) {
-  if (!impl_ || !impl_->socket) {
+  if (!impl_ || !impl_->transport || !impl_->transport->open()) {
     return invalid_error(__func__, "TURN session is not open");
   }
   auto refreshed = ensure_fresh();
@@ -723,8 +878,8 @@ Result<void> TurnSession::allow_peer(const Endpoint& peer) {
   if (impl_->permissions.count(peer_key) != 0U) return {};
 
   auto response = turn_authenticated_request(
-      *impl_->socket, impl_->allocation.server, impl_->options, impl_->realm,
-      impl_->nonce, impl_->key,
+      *impl_->transport, impl_->options, impl_->realm, impl_->nonce,
+      impl_->key,
       [&peer](const std::array<std::uint8_t, 12>& txid) {
         TurnRequestSpec spec;
         spec.type = kTurnCreatePermission;
@@ -747,7 +902,7 @@ Result<void> TurnSession::allow_peer(const Endpoint& peer) {
 
 Result<void> TurnSession::bind_channel(const Endpoint& peer,
                                        std::uint16_t channel) {
-  if (!impl_ || !impl_->socket) {
+  if (!impl_ || !impl_->transport || !impl_->transport->open()) {
     return invalid_error(__func__, "TURN session is not open");
   }
   if (channel < 0x4000U || channel > 0x4FFFU) {
@@ -759,8 +914,8 @@ Result<void> TurnSession::bind_channel(const Endpoint& peer,
   auto permitted = allow_peer(peer);
   if (!permitted) return permitted.error();
   auto response = turn_authenticated_request(
-      *impl_->socket, impl_->allocation.server, impl_->options, impl_->realm,
-      impl_->nonce, impl_->key,
+      *impl_->transport, impl_->options, impl_->realm, impl_->nonce,
+      impl_->key,
       [&peer, channel](const std::array<std::uint8_t, 12>& txid) {
         TurnRequestSpec spec;
         spec.type = kTurnChannelBind;
@@ -787,7 +942,7 @@ Result<void> TurnSession::bind_channel(const Endpoint& peer,
 
 Result<void> TurnSession::send_to(const Endpoint& peer,
                                   std::string_view payload) {
-  if (!impl_ || !impl_->socket) {
+  if (!impl_ || !impl_->transport || !impl_->transport->open()) {
     return invalid_error(__func__, "TURN session is not open");
   }
   auto random = foundation::secure_random_bytes(12U);
@@ -810,42 +965,40 @@ Result<void> TurnSession::send_to(const Endpoint& peer,
                        address.size()));
   append_stun_attribute(&indication, kStunAttrData, payload);
   finalize_stun(&indication);
-  auto sent = impl_->socket->send_to(impl_->allocation.server,
-                                     indication.data(), indication.size());
+  auto sent = impl_->transport->send(indication);
   if (!sent) return sent.error();
   return {};
 }
 
 Result<std::optional<TurnData>> TurnSession::receive(int timeout_ms) {
-  if (!impl_ || !impl_->socket) {
+  if (!impl_ || !impl_->transport || !impl_->transport->open()) {
     return invalid_error(__func__, "TURN session is not open");
   }
   auto refreshed = ensure_fresh();
   if (!refreshed) return refreshed.error();
   const std::int64_t deadline = now_ms() + std::max(1, timeout_ms);
-  std::array<char, 4096> buffer{};
   while (now_ms() < deadline) {
-    Endpoint from;
-    const IoResult received = impl_->socket->receive_from(
-        buffer.data(), buffer.size(),
-        static_cast<int>(std::min<std::int64_t>(deadline - now_ms(), 60000)),
-        &from);
-    if (received.status == IoStatus::kTimeout || received.bytes < 4U) continue;
-    if (!same_endpoint(from, impl_->allocation.server)) continue;
-    const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
-    const std::uint16_t first = read_u16(data);
+    const int remaining = static_cast<int>(
+        std::min<std::int64_t>(deadline - now_ms(), 60000));
+    auto frame = impl_->transport->wait_frame(remaining);
+    if (!frame) return frame.error();
+    if (!frame.value().has_value()) return std::optional<TurnData>{};
+    const std::vector<std::uint8_t>& data = frame.value()->data;
+    if (data.size() < 4U) continue;
+    const std::uint16_t first = read_u16(data.data());
     if (first >= 0x4000U && first <= 0x4FFFU) {
-      const std::size_t length = read_u16(data + 2U);
-      if (4U + length > received.bytes) continue;
+      const std::size_t length = read_u16(data.data() + 2U);
+      if (4U + length > data.size()) continue;
       const auto found = impl_->channels.find(first);
       if (found == impl_->channels.end()) continue;
       TurnData result;
       result.peer = found->second;
-      result.payload.assign(buffer.data() + 4U, length);
+      result.payload.assign(
+          reinterpret_cast<const char*>(data.data() + 4U), length);
       return std::optional<TurnData>(std::move(result));
     }
-    if (first != kTurnDataIndication || received.bytes < 20U) continue;
-    auto attributes = parse_stun_attributes(data, received.bytes);
+    if (first != kTurnDataIndication || data.size() < 20U) continue;
+    auto attributes = parse_stun_attributes(data.data(), data.size());
     if (!attributes) continue;
     const std::string_view address = find_stun_attribute(
         attributes.value(), kStunAttrXorPeerAddress);
@@ -854,7 +1007,8 @@ Result<std::optional<TurnData>> TurnSession::receive(int timeout_ms) {
     if (address.size() < 8U) continue;
     TurnData result;
     result.peer = decode_stun_address(
-        reinterpret_cast<const std::uint8_t*>(address.data()), true, data + 8U);
+        reinterpret_cast<const std::uint8_t*>(address.data()), true,
+        data.data() + 8U);
     result.payload = std::string(payload);
     return std::optional<TurnData>(std::move(result));
   }
@@ -862,7 +1016,7 @@ Result<std::optional<TurnData>> TurnSession::receive(int timeout_ms) {
 }
 
 Result<void> TurnSession::refresh(std::int64_t lifetime_seconds) {
-  if (!impl_ || !impl_->socket) {
+  if (!impl_ || !impl_->transport || !impl_->transport->open()) {
     return invalid_error(__func__, "TURN session is not open");
   }
   const std::string lifetime = lifetime_attribute(lifetime_seconds);
@@ -870,8 +1024,8 @@ Result<void> TurnSession::refresh(std::int64_t lifetime_seconds) {
     return invalid_error(__func__, "TURN lifetime is out of range");
   }
   auto response = turn_authenticated_request(
-      *impl_->socket, impl_->allocation.server, impl_->options, impl_->realm,
-      impl_->nonce, impl_->key,
+      *impl_->transport, impl_->options, impl_->realm, impl_->nonce,
+      impl_->key,
       [&lifetime](const std::array<std::uint8_t, 12>&) {
         TurnRequestSpec spec;
         spec.type = kTurnRefresh;
@@ -892,7 +1046,7 @@ Result<void> TurnSession::refresh(std::int64_t lifetime_seconds) {
 }
 
 Result<void> TurnSession::ensure_fresh() {
-  if (!impl_ || !impl_->socket) {
+  if (!impl_ || !impl_->transport || !impl_->transport->open()) {
     return invalid_error(__func__, "TURN session is not open");
   }
   const std::int64_t margin = impl_->options.auto_refresh_margin_seconds;

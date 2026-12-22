@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -20,11 +22,17 @@
 #include "foundation/diagnostics/test.hpp"
 #include "foundation/text/checksum.hpp"
 #include "platform/discovery.hpp"
+#include "platform/socket.hpp"
 
 namespace {
 
+using apparch::platform::AcceptStatus;
 using apparch::platform::Endpoint;
+using apparch::platform::IoResult;
 using apparch::platform::IoStatus;
+using apparch::platform::TcpConnection;
+using apparch::platform::TcpListener;
+using apparch::platform::TurnClientTransport;
 using apparch::platform::TurnOptions;
 using apparch::platform::TurnSession;
 using apparch::platform::UdpSocket;
@@ -246,7 +254,8 @@ struct FakeTurnState {
   std::atomic<std::uint16_t> peer_port{0};
 };
 
-void send_message(UdpSocket& socket, const Endpoint& to,
+template <typename SocketLike>
+void send_message(SocketLike& socket, const Endpoint& to,
                   const std::vector<std::uint8_t>& data) {
   const auto sent = socket.send_to(to, data.data(), data.size());
   if (!sent.ok() || sent.value() != data.size()) {
@@ -254,7 +263,95 @@ void send_message(UdpSocket& socket, const Endpoint& to,
   }
 }
 
-void serve_turn(UdpSocket& socket, FakeTurnState& state) {
+// Presents a byte stream as the datagram-shaped socket that serve_turn()
+// expects. TURN over TCP uses the STUN message length for framing, and pads
+// ChannelData to a multiple of four bytes (RFC 8656 section 12.5).
+class TcpStreamAdapter {
+ public:
+  TcpStreamAdapter(TcpConnection& connection, bool fragment_writes = false)
+      : connection_(connection), fragment_writes_(fragment_writes) {
+    peer_ = connection_.peer();
+  }
+
+  apparch::foundation::Result<std::size_t> send_to(
+      const Endpoint&, const void* payload, std::size_t size) {
+    std::vector<std::uint8_t> wire(
+        static_cast<const std::uint8_t*>(payload),
+        static_cast<const std::uint8_t*>(payload) + size);
+    if (wire.empty()) return 0U;
+    const std::uint8_t first = wire[0];
+    if (first >= 0x40U && first <= 0x4FU) {
+      while (wire.size() % 4U != 0U) wire.push_back(0U);
+    } else if (wire.size() >= 20U) {
+      // The fake server's message() helper leaves the length field at zero;
+      // real servers set it, and TCP framing depends on it.
+      write_u16(wire.data() + 2U,
+                static_cast<std::uint16_t>(wire.size() - 20U));
+    }
+    if (fragment_writes_ && wire.size() > 1U) {
+      const std::size_t split = wire.size() / 2U;
+      auto head = connection_.send(wire.data(), split);
+      if (!head) return head.error();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      auto tail = connection_.send(wire.data() + split, wire.size() - split);
+      if (!tail) return tail.error();
+      return size;
+    }
+    auto sent = connection_.send(wire.data(), wire.size());
+    if (!sent) return sent.error();
+    return size;
+  }
+
+  IoResult receive_from(void* data, std::size_t capacity, int timeout_ms,
+                        Endpoint* from) {
+    if (from != nullptr) *from = peer_;
+    while (true) {
+      if (auto frame = poll_frame()) {
+        const std::size_t count = std::min(capacity, frame->size());
+        std::memcpy(data, frame->data(), count);
+        return {IoStatus::kOk, count};
+      }
+      std::array<char, 4096> buffer{};
+      const IoResult received =
+          connection_.receive(buffer.data(), buffer.size(), timeout_ms);
+      if (received.status != IoStatus::kOk || received.bytes == 0U) {
+        return received;
+      }
+      buffer_.insert(buffer_.end(), buffer.data(),
+                     buffer.data() + received.bytes);
+    }
+  }
+
+ private:
+  std::optional<std::vector<std::uint8_t>> poll_frame() {
+    if (!pending_.empty()) {
+      auto frame = std::move(pending_.front());
+      pending_.pop_front();
+      return frame;
+    }
+    if (buffer_.size() < 2U) return std::nullopt;
+    const std::uint8_t first = buffer_[0];
+    const bool channel = first >= 0x40U && first <= 0x4FU;
+    const std::size_t length = read_u16(buffer_.data() + 2U);
+    const std::size_t frame_size =
+        channel ? 4U + length
+                : 20U + ((length + 3U) & ~std::size_t{3U});
+    if (buffer_.size() < frame_size) return std::nullopt;
+    std::vector<std::uint8_t> frame(buffer_.begin(),
+                                    buffer_.begin() + frame_size);
+    buffer_.erase(buffer_.begin(), buffer_.begin() + frame_size);
+    return frame;
+  }
+
+  TcpConnection& connection_;
+  bool fragment_writes_ = false;
+  Endpoint peer_;
+  std::vector<std::uint8_t> buffer_;
+  std::deque<std::vector<std::uint8_t>> pending_;
+};
+
+template <typename SocketLike>
+void serve_turn(SocketLike& socket, FakeTurnState& state) {
   const std::string key = long_term_key();
   std::array<std::uint8_t, 12> initial_txid{};
   bool have_initial = false;
@@ -451,39 +548,26 @@ struct ServerGuard {
   }
 };
 
-}  // namespace
-
-APPARCH_TEST_CASE("TURN client relays indications and channel data") {
-  auto created = UdpSocket::bind({"127.0.0.1", 0U});
-  APPARCH_CHECK(created.ok());
-  if (!created.ok()) return;
-  auto server_socket = std::move(created).take();
-
-  Endpoint server;
-  server.host = "127.0.0.1";
-  server.port = server_socket->port();
-
-  FakeTurnState state;
-  std::thread server_thread([&] { serve_turn(*server_socket, state); });
-  ServerGuard guard{state, server_thread};
-
+void exercise_turn_session(const Endpoint& server,
+                           TurnClientTransport transport,
+                           FakeTurnState& state) {
   TurnOptions options;
   options.username = kUsername;
   options.password = kPassword;
   options.timeout_ms = 1000;
+  options.client_transport = transport;
   auto allocated = TurnSession::allocate(server, options);
   APPARCH_CHECK(allocated.ok());
   if (!allocated.ok()) return;
   TurnSession session = std::move(allocated).take();
 
-  APPARCH_CHECK_EQ(session.allocation().relayed.host, std::string("198.51.100.10"));
+  APPARCH_CHECK_EQ(session.allocation().relayed.host,
+                   std::string("198.51.100.10"));
   APPARCH_CHECK_EQ(session.allocation().relayed.port,
                    static_cast<std::uint16_t>(50001));
   APPARCH_CHECK(session.allocation().expires_at_ms > 0);
 
-  Endpoint peer;
-  peer.host = "203.0.113.20";
-  peer.port = 60000U;
+  const Endpoint peer{"203.0.113.20", 60000U};
 
   APPARCH_CHECK(session.send_to(peer, "via-indication").ok());
   auto indication = session.receive(1000);
@@ -513,6 +597,67 @@ APPARCH_TEST_CASE("TURN client relays indications and channel data") {
 
   APPARCH_CHECK(session.refresh(300).ok());
   APPARCH_CHECK(!state.transaction_id_reused.load());
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("TURN client relays indications and channel data") {
+  auto created = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  auto server_socket = std::move(created).take();
+
+  Endpoint server;
+  server.host = "127.0.0.1";
+  server.port = server_socket->port();
+
+  FakeTurnState state;
+  std::thread server_thread([&] { serve_turn(*server_socket, state); });
+  ServerGuard guard{state, server_thread};
+
+  exercise_turn_session(server, TurnClientTransport::kUdp, state);
+}
+
+APPARCH_TEST_CASE("TURN client relays indications and channel data over TCP") {
+  auto created = TcpListener::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  auto listener = std::move(created).take();
+
+  Endpoint server{"127.0.0.1", listener->port()};
+  FakeTurnState state;
+  std::thread server_thread([&] {
+    const auto accepted = listener->accept(1000);
+    if (accepted.status != AcceptStatus::kAccepted) return;
+    // TcpListener always yields a TcpConnection; accept() types it as the
+    // common ByteChannel base.
+    auto* connection = static_cast<TcpConnection*>(accepted.connection.get());
+    TcpStreamAdapter adapter(*connection);
+    serve_turn(adapter, state);
+  });
+  ServerGuard guard{state, server_thread};
+
+  exercise_turn_session(server, TurnClientTransport::kTcp, state);
+}
+
+APPARCH_TEST_CASE("TURN over TCP reassembles fragmented STUN responses") {
+  auto created = TcpListener::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  auto listener = std::move(created).take();
+
+  Endpoint server{"127.0.0.1", listener->port()};
+  FakeTurnState state;
+  std::thread server_thread([&] {
+    const auto accepted = listener->accept(1000);
+    if (accepted.status != AcceptStatus::kAccepted) return;
+    auto* connection = static_cast<TcpConnection*>(accepted.connection.get());
+    TcpStreamAdapter adapter(*connection, true);
+    serve_turn(adapter, state);
+  });
+  ServerGuard guard{state, server_thread};
+
+  exercise_turn_session(server, TurnClientTransport::kTcp, state);
 }
 
 APPARCH_TEST_CASE("TURN client encodes IPv6 peers with XOR peer address") {

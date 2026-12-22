@@ -35,11 +35,17 @@ struct NatBinding {
 foundation::Result<NatBinding> discover_nat_binding(
     const Endpoint& stun_server, int timeout_ms);
 
+// Transport used between the TURN client and the TURN server. The relay hop
+// from the server to peers stays UDP in both cases (RFC 8656 §3.1).
+enum class TurnClientTransport { kUdp, kTcp };
+
 struct TurnOptions {
   std::string username;
   std::string password;
   int timeout_ms = 5000;
   std::int64_t lifetime_seconds = 600;
+  // Client-to-server transport. Defaults to UDP for backward compatibility.
+  TurnClientTransport client_transport = TurnClientTransport::kUdp;
   // When set (>0), operations refresh the allocation automatically once less
   // than this many seconds remain. 0 disables automatic renewal; manual
   // refresh() is always available. The renewal is opportunistic (per call),
@@ -59,13 +65,16 @@ struct TurnData {
   std::string payload;
 };
 
-// Minimal RFC 8656 TURN client over UDP. UDP relay transport, long-term
-// credentials, CreatePermission, ChannelBind, Send/Data Indications and
-// ChannelData are implemented; peers may be IPv4 or IPv6 literals. Send
+// Minimal RFC 8656 TURN client. The client-to-server leg can use UDP or TCP
+// (TurnOptions::client_transport); the server-to-peer relay leg is always UDP.
+// Long-term credentials, CreatePermission, ChannelBind, Send/Data Indications
+// and ChannelData are implemented; peers may be IPv4 or IPv6 literals. Over
+// TCP, STUN messages are delimited by their own message length and ChannelData
+// is padded to a multiple of four bytes as required by RFC 8656 §12.5. Send
 // Indications are unauthenticated by design, so peers must secure application
 // payloads themselves. Automatic renewal is opportunistic (checked on each
-// operation, no background thread). TCP relay, TLS/DTLS to the TURN server and
-// automatic expiry-driven re-allocation are not implemented.
+// operation, no background thread). TCP relay (RFC 6062), TLS/DTLS to the
+// TURN server and automatic expiry-driven re-allocation are not implemented.
 class TurnSession final {
  public:
   ~TurnSession();
