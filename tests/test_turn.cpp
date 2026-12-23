@@ -1011,8 +1011,11 @@ struct TcpTurnServer {
   std::thread accept_thread;
   std::vector<std::thread> workers;
 
-  void start(TcpListener& listener, const Endpoint& relayed, bool use_tls) {
-    accept_thread = std::thread([&] {
+  void start(TcpListener& listener, Endpoint relayed, bool use_tls) {
+    // Capture relayed/use_tls by value: start()'s parameters would otherwise
+    // dangle once this thread begins running (stack-use-after-return under
+    // ASan, and garbage use_tls on MSVC/macOS).
+    accept_thread = std::thread([this, &listener, relayed, use_tls] {
       bool first = true;
       while (!state.done.load()) {
         auto accepted = listener.accept(100);
@@ -1029,13 +1032,13 @@ struct TcpTurnServer {
         if (first) {
           first = false;
           state.control.store(transport.get());
-          workers.emplace_back([&, owned = std::move(transport)] {
-            serve_tcp_turn_control(*owned, relayed, state);
-          });
+          workers.emplace_back(
+              [this, relayed, owned = std::move(transport)] {
+                serve_tcp_turn_control(*owned, relayed, state);
+              });
         } else {
-          ByteChannel* raw = transport.get();
-          workers.emplace_back([&, owned = std::move(transport)] {
-            handle_tcp_data_connection(*raw, state);
+          workers.emplace_back([this, owned = std::move(transport)] {
+            handle_tcp_data_connection(*owned, state);
           });
         }
       }
