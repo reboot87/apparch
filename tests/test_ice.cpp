@@ -121,6 +121,17 @@ bool verify(const std::uint8_t* data, std::size_t size,
                      expected.bytes.size()) == 0;
 }
 
+std::size_t integrity_offset(const std::vector<Attribute>& list) {
+  for (const Attribute& attribute : list) {
+    if (attribute.type == kAttrMessageIntegrity) return attribute.offset;
+  }
+  return 0U;
+}
+
+bool same_endpoint(const Endpoint& left, const Endpoint& right) {
+  return left.host == right.host && left.port == right.port;
+}
+
 std::vector<std::uint8_t> message(
     std::uint16_t type, const std::array<std::uint8_t, 12>& txid) {
   std::vector<std::uint8_t> out(20U, 0U);
@@ -296,6 +307,170 @@ struct PeerFixture {
   ~PeerFixture() {
     state.done.store(true);
     thread.join();
+  }
+};
+
+// Minimal fake TURN relay for testing ICE relay checks through a real
+// TurnSession: Allocate (long-term credential), CreatePermission, Send
+// Indication (forwarded to the fake ICE peer) and Data Indication (peer traffic
+// routed back to the client). The peer-facing `relay` socket doubles as the
+// relayed transport address so the peer can also initiate a Binding Request.
+struct RelayTurnFixture {
+  std::unique_ptr<UdpSocket> server;
+  std::unique_ptr<UdpSocket> relay;
+  std::unique_ptr<UdpSocket> peer;
+  Endpoint peer_endpoint;
+  std::thread turn_thread;
+  std::thread peer_thread;
+  std::atomic<bool> done{false};
+  std::string key;
+  std::string_view realm = "apparch.test";
+  std::string_view nonce = "relaynonce";
+
+  RelayTurnFixture(std::string_view username, std::string_view password) {
+    server = UdpSocket::bind({"127.0.0.1", 0U}).take();
+    relay = UdpSocket::bind({"127.0.0.1", 0U}).take();
+    peer = UdpSocket::bind({"127.0.0.1", 0U}).take();
+    peer_endpoint = {"127.0.0.1", peer->port()};
+    std::string material(username);
+    material += ':';
+    material += realm;
+    material += ':';
+    material += password;
+    const auto digest = apparch::foundation::md5(material);
+    key.assign(reinterpret_cast<const char*>(digest.bytes.data()),
+               digest.bytes.size());
+    turn_thread = std::thread([this] { serve_relay(); });
+    peer_thread = std::thread([this] { serve_peer_leg(); });
+  }
+
+  ~RelayTurnFixture() {
+    done.store(true);
+    turn_thread.join();
+    peer_thread.join();
+  }
+
+  void send_from_server(const Endpoint& to,
+                        const std::vector<std::uint8_t>& frame) {
+    const auto sent = server->send_to(to, frame.data(), frame.size());
+    if (!sent.ok()) APPARCH_CHECK(false);
+  }
+
+  void serve_peer_leg() {
+    while (!done.load()) {
+      std::array<char, 1500> buffer{};
+      Endpoint from;
+      const auto received =
+          peer->receive_from(buffer.data(), buffer.size(), 50, &from);
+      if (received.status != IoStatus::kOk || received.bytes < 20U) continue;
+      const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
+      if (read_u16(data) != 0x0001U) continue;
+      std::array<std::uint8_t, 12> txid{};
+      std::copy(data + 8U, data + 20U, txid.begin());
+      std::vector<std::uint8_t> response = message(kSuccess, txid);
+      append_attribute(&response, kAttrXorMapped, xor_address(from, txid));
+      sign(&response, kRemotePassword);
+      const auto sent =
+          peer->send_to(from, response.data(), response.size());
+      if (!sent.ok()) APPARCH_CHECK(false);
+    }
+  }
+
+  void serve_relay() {
+    std::string permitted_ip;
+    Endpoint client;
+    bool have_client = false;
+    while (!done.load()) {
+      std::array<char, 1500> buffer{};
+      Endpoint from;
+      const auto received =
+          server->receive_from(buffer.data(), buffer.size(), 20, &from);
+      if (received.status == IoStatus::kOk && received.bytes >= 20U) {
+        const auto* data =
+            reinterpret_cast<const std::uint8_t*>(buffer.data());
+        const std::uint16_t type = read_u16(data);
+        std::array<std::uint8_t, 12> txid{};
+        std::copy(data + 8U, data + 20U, txid.begin());
+        const std::vector<Attribute> list =
+            attributes(data, received.bytes);
+        client = from;
+        have_client = true;
+
+        if (type == 0x0003U) {  // Allocate
+          if (integrity_offset(list) == 0U) {
+            std::vector<std::uint8_t> response = message(0x0113U, txid);
+            std::string error(4U, '\0');
+            error[2] = 4;
+            error[3] = 1;
+            append_attribute(&response, kAttrErrorCode, error);
+            append_attribute(&response, 0x0014U, realm);  // REALM
+            append_attribute(&response, 0x0015U, nonce);  // NONCE
+            send_from_server(from, response);
+          } else {
+            std::vector<std::uint8_t> response = message(0x0103U, txid);
+            append_attribute(&response, 0x0016U,  // XOR-RELAYED-ADDRESS
+                             xor_address({"127.0.0.1", relay->port()}, txid));
+            std::string lifetime(4U, '\0');
+            lifetime[2] = 0x02;  // 600 seconds
+            lifetime[3] = 0x58;
+            append_attribute(&response, 0x000DU, lifetime);  // LIFETIME
+            append_attribute(&response, 0x0014U, realm);
+            append_attribute(&response, 0x0015U, nonce);
+            sign(&response, key);
+            send_from_server(from, response);
+          }
+        } else if (type == 0x0008U) {  // CreatePermission
+          const std::string_view peer_attr =
+              find(list, 0x0012U);  // XOR-PEER-ADDRESS
+          if (peer_attr.size() >= 8U) {
+            const auto* bytes =
+                reinterpret_cast<const std::uint8_t*>(peer_attr.data());
+            permitted_ip = std::to_string(bytes[4U] ^ kMagic[0]) + "." +
+                           std::to_string(bytes[5U] ^ kMagic[1]) + "." +
+                           std::to_string(bytes[6U] ^ kMagic[2]) + "." +
+                           std::to_string(bytes[7U] ^ kMagic[3]);
+          }
+          std::vector<std::uint8_t> response = message(0x0108U, txid);
+          sign(&response, key);
+          send_from_server(from, response);
+        } else if (type == 0x0016U) {  // Send Indication
+          const std::string_view peer_attr =
+              find(list, 0x0012U);  // XOR-PEER-ADDRESS
+          const std::string_view payload = find(list, 0x0013U);  // DATA
+          if (peer_attr.size() >= 8U && payload.size() >= 20U) {
+            const auto* bytes =
+                reinterpret_cast<const std::uint8_t*>(peer_attr.data());
+            const std::string ip =
+                std::to_string(bytes[4U] ^ kMagic[0]) + "." +
+                std::to_string(bytes[5U] ^ kMagic[1]) + "." +
+                std::to_string(bytes[6U] ^ kMagic[2]) + "." +
+                std::to_string(bytes[7U] ^ kMagic[3]);
+            if (ip == permitted_ip) {
+              const auto sent = relay->send_to(
+                  peer_endpoint, payload.data(), payload.size());
+              if (!sent.ok()) APPARCH_CHECK(false);
+            }
+          }
+        }
+      }
+      // Route peer-facing datagrams back to the client as a Data Indication.
+      std::array<char, 1500> inbound{};
+      Endpoint peer_from;
+      const auto relayed = relay->receive_from(
+          inbound.data(), inbound.size(), 20, &peer_from);
+      if (have_client && relayed.status == IoStatus::kOk &&
+          relayed.bytes >= 20U) {
+        const std::array<std::uint8_t, 12> zero_txid{};
+        std::vector<std::uint8_t> indication =
+            message(0x0017U, zero_txid);  // Data Indication
+        append_attribute(&indication, 0x0012U,
+                         xor_address(peer_from, zero_txid));
+        append_attribute(
+            &indication, 0x0013U,
+            std::string_view(inbound.data(), relayed.bytes));
+        send_from_server(client, indication);
+      }
+    }
   }
 };
 
@@ -698,3 +873,287 @@ APPARCH_TEST_CASE("ICE agent handle_inbound promotes peer-reflexive candidate") 
   APPARCH_CHECK(!checked.ok());
   APPARCH_CHECK(saw_valid_prflx);
 }
+
+APPARCH_TEST_CASE("ICE agent step paces checks by Ta and advances pair states") {
+  using apparch::platform::IcePairState;
+  using apparch::platform::IceScheduleOptions;
+  auto server = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(server.ok());
+  FakePeerState state;
+  PeerFixture peer(*server.value(), state, PeerMode::kSuccess);
+
+  IceCandidate local;
+  local.type = IceCandidateType::kHost;
+  local.base = {"127.0.0.1", 0U};
+  local.endpoint = {"127.0.0.1", 0U};
+  local.priority = 2130706431U;
+  IceCandidate remote;
+  remote.type = IceCandidateType::kHost;
+  remote.endpoint = peer.endpoint;
+  remote.priority = 1694498815U;
+
+  IceScheduleOptions schedule;
+  schedule.ta_ms = 100;
+  schedule.rto_ms = 200;
+  schedule.max_retransmits = 1;
+  auto agent =
+      IceAgent::create({local}, {remote}, credentials(), true, 200, schedule);
+  APPARCH_CHECK(agent.ok());
+  APPARCH_CHECK_EQ(agent.value().pairs().size(), 1U);
+  APPARCH_CHECK_EQ(agent.value().pairs()[0].state, IcePairState::kWaiting);
+  APPARCH_CHECK_EQ(agent.value().next_due_ms(1000), 1000);
+
+  auto stepped = agent.value().step(1000);
+  APPARCH_CHECK(stepped.ok());
+  APPARCH_CHECK_EQ(stepped.value(), 1U);
+  APPARCH_CHECK_EQ(agent.value().pairs()[0].state, IcePairState::kSucceeded);
+  APPARCH_CHECK(agent.value().pairs()[0].valid);
+  APPARCH_CHECK(agent.value().pairs()[0].checked);
+  APPARCH_CHECK_EQ(agent.value().next_due_ms(1000), 0U);
+  auto skipped = agent.value().step(1050);
+  APPARCH_CHECK(skipped.ok());
+  APPARCH_CHECK_EQ(skipped.value(), 0U);
+
+  auto nominated = agent.value().nominate();
+  APPARCH_CHECK(nominated.ok());
+  APPARCH_CHECK(agent.value().selected().has_value());
+}
+
+APPARCH_TEST_CASE("ICE agent step retransmits with RTO and marks timeout Failed") {
+  using apparch::platform::IcePairState;
+  using apparch::platform::IceScheduleOptions;
+  IceCandidate local;
+  local.type = IceCandidateType::kHost;
+  local.base = {"127.0.0.1", 0U};
+  local.priority = 2130706431U;
+  // Reserve then release a loopback port so send_to succeeds but no peer
+  // answers, exercising RTO retransmission and the Failed transition.
+  auto silent = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(silent.ok());
+  const std::uint16_t silent_port = silent.value()->port();
+  silent.value()->close();
+
+  IceCandidate remote;
+  remote.type = IceCandidateType::kHost;
+  remote.endpoint = {"127.0.0.1", silent_port};
+  remote.priority = 1694498815U;
+
+  IceScheduleOptions schedule;
+  schedule.ta_ms = 20;
+  schedule.rto_ms = 60;
+  schedule.max_retransmits = 1;
+  auto agent =
+      IceAgent::create({local}, {remote}, credentials(), true, 60, schedule);
+  APPARCH_CHECK(agent.ok());
+  auto stepped = agent.value().step(1000);
+  APPARCH_CHECK(stepped.ok());
+  APPARCH_CHECK_EQ(stepped.value(), 1U);
+  APPARCH_CHECK_EQ(agent.value().pairs()[0].state, IcePairState::kFailed);
+  APPARCH_CHECK(!agent.value().pairs()[0].valid);
+  APPARCH_CHECK(agent.value().pairs()[0].checked);
+  APPARCH_CHECK_EQ(agent.value().next_due_ms(1000), 0U);
+  auto skipped = agent.value().step(2000);
+  APPARCH_CHECK(skipped.ok());
+  APPARCH_CHECK_EQ(skipped.value(), 0U);
+}
+
+APPARCH_TEST_CASE("ICE agent aggressive nomination selects on first step") {
+  using apparch::platform::IcePairState;
+  using apparch::platform::IceScheduleOptions;
+  auto server = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(server.ok());
+  FakePeerState state;
+  PeerFixture peer(*server.value(), state, PeerMode::kSuccess);
+
+  IceCandidate local;
+  local.type = IceCandidateType::kHost;
+  local.base = {"127.0.0.1", 0U};
+  local.priority = 2130706431U;
+  IceCandidate remote;
+  remote.type = IceCandidateType::kHost;
+  remote.endpoint = peer.endpoint;
+  remote.priority = 1694498815U;
+
+  IceScheduleOptions schedule;
+  schedule.ta_ms = 10;
+  schedule.rto_ms = 200;
+  schedule.max_retransmits = 0;
+  schedule.aggressive_nomination = true;
+  auto agent =
+      IceAgent::create({local}, {remote}, credentials(), true, 200, schedule);
+  APPARCH_CHECK(agent.ok());
+  auto stepped = agent.value().step(1000);
+  APPARCH_CHECK(stepped.ok());
+  APPARCH_CHECK_EQ(stepped.value(), 1U);
+  APPARCH_CHECK_EQ(agent.value().pairs()[0].state, IcePairState::kSucceeded);
+  APPARCH_CHECK(state.saw_use_candidate.load());
+  APPARCH_CHECK(agent.value().selected().has_value());
+  APPARCH_CHECK(agent.value().selected().value().nominated);
+  APPARCH_CHECK_EQ(agent.value().next_due_ms(1000), 0U);
+}
+
+APPARCH_TEST_CASE("ICE agent step drains triggered checks ahead of waiting pairs") {
+  using apparch::platform::IceCandidateType;
+  using apparch::platform::IcePairState;
+  using apparch::platform::IceScheduleOptions;
+  auto agent_socket = UdpSocket::bind({"127.0.0.1", 0U});
+  auto peer = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(agent_socket.ok());
+  APPARCH_CHECK(peer.ok());
+
+  // Original remote has higher pair priority than the peer-reflexive pair so
+  // only the triggered flag can make step() choose the latter first.
+  IceCandidate high_local;
+  high_local.type = IceCandidateType::kHost;
+  high_local.base = {"127.0.0.1", 0U};
+  high_local.endpoint = {"127.0.0.1", 9001U};
+  high_local.priority = 2130706431U;
+  IceCandidate low_local;
+  low_local.type = IceCandidateType::kHost;
+  low_local.base = {"127.0.0.1", 0U};
+  low_local.endpoint = {"127.0.0.1", 9002U};
+  low_local.priority = 2130706175U;
+  IceCandidate initial_remote;
+  initial_remote.type = IceCandidateType::kHost;
+  initial_remote.endpoint = {"198.51.100.11", 7000U};
+  initial_remote.priority = 2130706431U;
+
+  IceScheduleOptions schedule;
+  schedule.ta_ms = 10;
+  schedule.rto_ms = 60;
+  schedule.max_retransmits = 0;
+  auto agent = IceAgent::create({high_local, low_local}, {initial_remote},
+                                credentials(), true, 60, schedule);
+  APPARCH_CHECK(agent.ok());
+  APPARCH_CHECK_EQ(agent.value().pairs().size(), 2U);
+
+  std::array<std::uint8_t, 12> txid{};
+  txid.fill(0x55U);
+  auto request = inbound_request(txid, 1845493503U, false, 77U, false);
+  auto sent = peer.value()->send_to(
+      {"127.0.0.1", agent_socket.value()->port()}, request.data(),
+      request.size());
+  APPARCH_CHECK(sent.ok());
+  auto promoted = agent.value().handle_inbound(*agent_socket.value(), 2000);
+  APPARCH_CHECK(promoted.ok());
+  APPARCH_CHECK(promoted.value().valid);
+
+  bool saw_triggered = false;
+  std::size_t triggered_index = 0U;
+  for (std::size_t i = 0U; i < agent.value().pairs().size(); ++i) {
+    if (agent.value().pairs()[i].triggered) {
+      saw_triggered = true;
+      triggered_index = i;
+    }
+  }
+  APPARCH_CHECK(saw_triggered);
+
+  // The triggered check targets the peer-reflexive address and is consumed
+  // before the higher-priority but unreachable initial pair.
+  auto stepped = agent.value().step(1000);
+  APPARCH_CHECK(stepped.ok());
+  APPARCH_CHECK_EQ(stepped.value(), 1U);
+  APPARCH_CHECK_EQ(agent.value().pairs()[triggered_index].state,
+                   IcePairState::kFailed);
+  APPARCH_CHECK_EQ(agent.value().pairs()[triggered_index].remote.endpoint.port,
+                   peer.value()->port());
+  for (const auto& pair : agent.value().pairs()) {
+    if (same_endpoint(pair.remote.endpoint, initial_remote.endpoint)) {
+      APPARCH_CHECK_EQ(pair.state, IcePairState::kWaiting);
+    }
+  }
+}
+
+APPARCH_TEST_CASE("ICE relay checks and inbound run through a TurnSession") {
+  using apparch::platform::IceGatherOptions;
+  using apparch::platform::IcePairState;
+  using apparch::platform::IceScheduleOptions;
+  using apparch::platform::TurnOptions;
+  using apparch::platform::TurnSession;
+  RelayTurnFixture relay("turnuser", "turnpass");
+
+  TurnOptions turn_options;
+  turn_options.username = "turnuser";
+  turn_options.password = "turnpass";
+  turn_options.timeout_ms = 2000;
+  auto allocated = TurnSession::allocate(
+      {"127.0.0.1", relay.server->port()}, turn_options);
+  APPARCH_CHECK(allocated.ok());
+  TurnSession turn = std::move(allocated).take();
+
+  // ice_gather_candidates hands off a live allocation when requested.
+  IceGatherOptions gather;
+  gather.stun_server = {"127.0.0.1", 0U};
+  gather.turn_server_host = "127.0.0.1";
+  gather.turn_server_port = relay.server->port();
+  gather.turn_username = "turnuser";
+  gather.turn_password = "turnpass";
+  gather.timeout_ms = 2000;
+  gather.turn_session_out = &turn;
+  auto candidates = apparch::platform::ice_gather_candidates(gather);
+  APPARCH_CHECK(candidates.ok());
+  bool saw_relay = false;
+  for (const auto& candidate : candidates.value()) {
+    if (candidate.type == IceCandidateType::kRelay) saw_relay = true;
+  }
+  APPARCH_CHECK(saw_relay);
+
+  // A relay connectivity check sends a STUN Binding Request through the
+  // allocation and classifies the relayed response.
+  IceCheckOptions check_options;
+  check_options.controlling = true;
+  check_options.timeout_ms = 2000;
+  auto check = apparch::platform::ice_relay_connectivity_check(
+      turn, relay.peer_endpoint, 16777215U, credentials(), check_options);
+  APPARCH_CHECK(check.ok());
+  APPARCH_CHECK(check.value().succeeded);
+  APPARCH_CHECK_EQ(check.value().mapped.host, std::string("127.0.0.1"));
+  // Through TURN the peer observes the relay's address in XOR-MAPPED-ADDRESS.
+  APPARCH_CHECK_EQ(check.value().mapped.port, relay.relay->port());
+
+  // An inbound Binding request arriving as a relayed Data Indication is
+  // answered and its source promoted by IceAgent::handle_relay_inbound().
+  IceScheduleOptions schedule;
+  schedule.ta_ms = 10;
+  schedule.rto_ms = 200;
+  schedule.max_retransmits = 0;
+  IceCandidate local;
+  local.type = IceCandidateType::kRelay;
+  local.endpoint = turn.allocation().relayed;
+  local.base = {"0.0.0.0", 0U};
+  local.priority = 16777215U;
+  IceCandidate remote;
+  remote.type = IceCandidateType::kHost;
+  remote.endpoint = relay.peer_endpoint;
+  remote.priority = 1694498815U;
+  auto agent = IceAgent::create_with_relay(
+      {local}, {remote}, credentials(), true, turn, 2000, schedule);
+  APPARCH_CHECK(agent.ok());
+
+  std::array<std::uint8_t, 12> txid{};
+  txid.fill(0x66U);
+  auto request = inbound_request(txid, 1845493503U, false, 77U, false);
+  auto sent = relay.peer->send_to(
+      {"127.0.0.1", relay.relay->port()}, request.data(), request.size());
+  APPARCH_CHECK(sent.ok());
+  auto promoted = agent.value().handle_relay_inbound(2000);
+  APPARCH_CHECK(promoted.ok());
+  APPARCH_CHECK(promoted.value().valid);
+  APPARCH_CHECK_EQ(promoted.value().remote.type,
+                   IceCandidateType::kPeerReflexive);
+
+  // A fresh relay pair is actively checked and nominated through the same
+  // allocation (USE-CANDIDATE rides over TurnData).
+  auto agent2 = IceAgent::create_with_relay(
+      {local}, {remote}, credentials(), true, turn, 2000, schedule);
+  APPARCH_CHECK(agent2.ok());
+  auto stepped = agent2.value().step(1000);
+  APPARCH_CHECK(stepped.ok());
+  APPARCH_CHECK_EQ(stepped.value(), 1U);
+  APPARCH_CHECK_EQ(agent2.value().pairs()[0].state, IcePairState::kSucceeded);
+  auto nominated = agent2.value().nominate();
+  APPARCH_CHECK(nominated.ok());
+  APPARCH_CHECK(nominated.value().nominated);
+  APPARCH_CHECK(agent2.value().selected().has_value());
+}
+

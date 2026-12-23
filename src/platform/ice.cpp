@@ -428,9 +428,11 @@ Result<std::vector<IceCandidate>> ice_gather_candidates(
           IceCandidateType::kRelay, std::numeric_limits<std::uint16_t>::max(),
           1);
       candidates.push_back(std::move(candidate));
-      // The allocation lives only for this call. The relay candidate is a
-      // description for signaling; callers that actually relay traffic must
-      // create and keep their own TurnSession.
+      // Hand the allocation to the caller when requested; otherwise it lives
+      // only for this call and the relay candidate is for signaling only.
+      if (options.turn_session_out != nullptr) {
+        *options.turn_session_out = std::move(session).take();
+      }
     }
   }
 
@@ -445,43 +447,99 @@ Result<std::vector<IceCandidate>> ice_gather_candidates(
   return candidates;
 }
 
-Result<IceCheckResult> ice_connectivity_check(
-    UdpSocket& socket, const Endpoint& remote, std::uint32_t local_priority,
-    const IceCredentials& credentials, const IceCheckOptions& options) {
+struct BindingRequest {
+  std::vector<std::uint8_t> message;
+  std::array<std::uint8_t, 12> txid{};
+};
+
+Result<BindingRequest> build_binding_request(
+    std::uint32_t local_priority, const IceCredentials& credentials,
+    const IceCheckOptions& options) {
   if (credentials.local_ufrag.empty() || credentials.remote_ufrag.empty() ||
       credentials.remote_password.empty()) {
-    return Error(ErrorCode::kInvalidArgument,
-                 "ice_connectivity_check: incomplete ICE credentials");
+    return Error(ErrorCode::kInvalidArgument, "incomplete ICE credentials");
   }
-  const std::array<std::uint8_t, 12> txid = random_txid();
-  std::vector<std::uint8_t> message =
-      stun_message(kBindingRequest, txid);
+  BindingRequest request;
+  request.txid = random_txid();
+  request.message = stun_message(kBindingRequest, request.txid);
 
   // USERNAME is "remote fragment : local fragment"; the short-term key is the
   // password provided by the peer (RFC 8445 section 7.2.2).
-  append_attribute(&message, kAttrUsername,
+  append_attribute(&request.message, kAttrUsername,
                    credentials.remote_ufrag + ":" + credentials.local_ufrag);
   // PRIORITY carries the local candidate computed with the peer-reflexive type
   // preference but the same local preference and component (RFC 8445 7.1.1).
   const std::uint16_t local_pref =
       static_cast<std::uint16_t>((local_priority >> 8U) & 0xFFFFU);
   const int component = 256 - static_cast<int>(local_priority & 0xFFU);
-  append_attribute(&message, kAttrPriority,
+  append_attribute(&request.message, kAttrPriority,
                    u32_attribute(ice_candidate_priority(
                        IceCandidateType::kPeerReflexive, local_pref,
                        component)));
   const std::uint64_t tie_breaker =
       options.tie_breaker != 0U ? options.tie_breaker : random_tie_breaker();
-  append_attribute(&message,
+  append_attribute(&request.message,
                    options.controlling ? kAttrIceControlling
                                        : kAttrIceControlled,
                    u64_attribute(tie_breaker));
   if (options.controlling && options.use_candidate) {
-    append_attribute(&message, kAttrUseCandidate, {});
+    append_attribute(&request.message, kAttrUseCandidate, {});
   }
-  append_integrity(&message, credentials.remote_password);
+  append_integrity(&request.message, credentials.remote_password);
+  return request;
+}
 
-  auto sent = socket.send_to(remote, message.data(), message.size());
+// Returns a result when `data` is a matching, authenticated Binding response
+// (or 487 Role Conflict) for `txid` from `remote`.
+std::optional<IceCheckResult> classify_binding_response(
+    const std::uint8_t* data, std::size_t size, const Endpoint& from,
+    const Endpoint& remote, const std::array<std::uint8_t, 12>& txid,
+    const IceCredentials& credentials) {
+  if (size < 20U || !same_endpoint(from, remote)) return std::nullopt;
+  if (std::memcmp(data + 4U, kMagic.data(), kMagic.size()) != 0 ||
+      std::memcmp(data + 8U, txid.data(), txid.size()) != 0) {
+    return std::nullopt;
+  }
+  const std::uint16_t type = read_u16(data);
+  if (type != kBindingSuccess && type != kBadRequest) return std::nullopt;
+  // Responses use the same peer-provided password as the request and carry
+  // no USERNAME attribute (RFC 8445 section 7.2.2).
+  if (!verify_integrity(data, size, credentials.remote_password)) {
+    return std::nullopt;
+  }
+  auto attributes = parse_attributes(data, size);
+  if (!attributes) return std::nullopt;
+
+  IceCheckResult result;
+  if (type == kBadRequest) {
+    const std::string_view error =
+        find_attribute(attributes.value(), kAttrErrorCode);
+    const int code = error.size() >= 4U
+                         ? (static_cast<unsigned char>(error[2]) & 0x07U) *
+                                   100U +
+                               static_cast<unsigned char>(error[3])
+                         : 0;
+    if (code == 487) {
+      result.role_conflict = true;
+      result.peer_claims_controlled =
+          !find_attribute(attributes.value(), kAttrIceControlled).empty();
+      return result;
+    }
+    return std::nullopt;
+  }
+  result.succeeded = true;
+  result.mapped = decode_xor_address(
+      find_attribute(attributes.value(), kAttrXorMapped), txid);
+  return result;
+}
+
+Result<IceCheckResult> ice_connectivity_check(
+    UdpSocket& socket, const Endpoint& remote, std::uint32_t local_priority,
+    const IceCredentials& credentials, const IceCheckOptions& options) {
+  auto request = build_binding_request(local_priority, credentials, options);
+  if (!request) return request.error();
+  auto sent = socket.send_to(remote, request.value().message.data(),
+                             request.value().message.size());
   if (!sent) return sent.error();
 
   const std::int64_t deadline = now_ms() + std::max(1, options.timeout_ms);
@@ -494,45 +552,135 @@ Result<IceCheckResult> ice_connectivity_check(
             std::min<std::int64_t>(deadline - now_ms(), 60000)),
         &from);
     if (received.status == IoStatus::kTimeout || received.bytes < 20U) continue;
-    if (!same_endpoint(from, remote)) continue;
     const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
-    if (std::memcmp(data + 4U, kMagic.data(), kMagic.size()) != 0 ||
-        std::memcmp(data + 8U, txid.data(), txid.size()) != 0) {
-      continue;
+    if (auto classified = classify_binding_response(
+            data, received.bytes, from, remote, request.value().txid,
+            credentials)) {
+      return *classified;
     }
-    const std::uint16_t type = read_u16(data);
-    if (type != kBindingSuccess && type != kBadRequest) continue;
-    // Responses use the same peer-provided password as the request and carry
-    // no USERNAME attribute (RFC 8445 section 7.2.2).
-    if (!verify_integrity(data, received.bytes, credentials.remote_password)) {
-      continue;
-    }
-    auto attributes = parse_attributes(data, received.bytes);
-    if (!attributes) continue;
-
-    IceCheckResult result;
-    if (type == kBadRequest) {
-      const std::string_view error =
-          find_attribute(attributes.value(), kAttrErrorCode);
-      const int code = error.size() >= 4U
-                           ? (static_cast<unsigned char>(error[2]) & 0x07U) *
-                                     100U +
-                                 static_cast<unsigned char>(error[3])
-                           : 0;
-      if (code == 487) {
-        result.role_conflict = true;
-        result.peer_claims_controlled =
-            !find_attribute(attributes.value(), kAttrIceControlled).empty();
-      }
-      return result;
-    }
-    result.succeeded = true;
-    result.mapped = decode_xor_address(
-        find_attribute(attributes.value(), kAttrXorMapped), txid);
-    return result;
   }
   return Error(ErrorCode::kIo,
                "ice_connectivity_check: timed out waiting for response");
+}
+
+Result<IceCheckResult> ice_relay_connectivity_check(
+    TurnSession& turn, const Endpoint& remote, std::uint32_t local_priority,
+    const IceCredentials& credentials, const IceCheckOptions& options) {
+  auto request = build_binding_request(local_priority, credentials, options);
+  if (!request) return request.error();
+  auto sent = turn.send_to(
+      remote, std::string_view(
+                  reinterpret_cast<const char*>(request.value().message.data()),
+                  request.value().message.size()));
+  if (!sent) return sent.error();
+
+  const std::int64_t deadline = now_ms() + std::max(1, options.timeout_ms);
+  while (now_ms() < deadline) {
+    auto received = turn.receive(static_cast<int>(
+        std::min<std::int64_t>(deadline - now_ms(), 60000)));
+    if (!received) return received.error();
+    if (!received.value().has_value()) continue;
+    const TurnData& data = received.value().value();
+    if (data.payload.size() < 20U) continue;
+    const auto* bytes =
+        reinterpret_cast<const std::uint8_t*>(data.payload.data());
+    if (auto classified = classify_binding_response(
+            bytes, data.payload.size(), data.peer, remote, request.value().txid,
+            credentials)) {
+      return *classified;
+    }
+  }
+  return Error(ErrorCode::kIo,
+               "ice_relay_connectivity_check: timed out waiting for response");
+}
+
+// Validates one datagram as an ICE Binding Request and builds the response
+// (200 OK with XOR-MAPPED-ADDRESS, or 487 Role Conflict). Returns nullopt for
+// malformed, unrelated or wrongly signed datagrams.
+std::optional<std::pair<IceInboundRequest, std::vector<std::uint8_t>>>
+process_binding_request(const std::uint8_t* data, std::size_t size,
+                        const Endpoint& from,
+                        const IceCredentials& credentials,
+                        const IceCheckOptions& options,
+                        std::uint64_t local_tie_breaker) {
+  if (size < 20U || read_u16(data) != kBindingRequest) return std::nullopt;
+  if (std::memcmp(data + 4U, kMagic.data(), kMagic.size()) != 0) {
+    return std::nullopt;
+  }
+  std::array<std::uint8_t, 12> txid{};
+  std::copy(data + 8U, data + 20U, txid.begin());
+  // The peer signed with our local password (RFC 8445 section 7.2.2).
+  if (!verify_integrity(data, size, credentials.local_password)) {
+    return std::nullopt;
+  }
+  auto attributes = parse_attributes(data, size);
+  if (!attributes) return std::nullopt;
+  if (find_attribute(attributes.value(), kAttrUsername) !=
+      credentials.local_ufrag + ":" + credentials.remote_ufrag) {
+    return std::nullopt;
+  }
+
+  IceInboundRequest request;
+  request.from = from;
+  // USE-CANDIDATE is a zero-length attribute, so presence must be checked
+  // by attribute type rather than a non-empty value.
+  for (const StunAttribute& attribute : attributes.value()) {
+    if (attribute.type == kAttrUseCandidate) request.use_candidate = true;
+  }
+  const std::string_view priority =
+      find_attribute(attributes.value(), kAttrPriority);
+  if (priority.size() == 4U) {
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(priority.data());
+    request.priority =
+        (static_cast<std::uint32_t>(bytes[0]) << 24U) |
+        (static_cast<std::uint32_t>(bytes[1]) << 16U) |
+        (static_cast<std::uint32_t>(bytes[2]) << 8U) |
+        static_cast<std::uint32_t>(bytes[3]);
+  }
+  const std::string_view controlling =
+      find_attribute(attributes.value(), kAttrIceControlling);
+  const std::string_view controlled =
+      find_attribute(attributes.value(), kAttrIceControlled);
+  request.peer_controlling = controlling.size() == 8U;
+  const bool peer_controlled = controlled.size() == 8U;
+  if (request.peer_controlling || peer_controlled) {
+    const std::string_view tie =
+        request.peer_controlling ? controlling : controlled;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(tie.data());
+    for (std::size_t i = 0U; i < 8U; ++i) {
+      request.peer_tie_breaker = (request.peer_tie_breaker << 8U) | bytes[i];
+    }
+  }
+
+  // RFC 8445 section 7.3.1.1: identical role claims are a conflict. The
+  // agent with the higher tie-breaker keeps its role and answers 487; the
+  // other flips its role and answers normally.
+  const bool conflict = (options.controlling && request.peer_controlling) ||
+                        (!options.controlling && peer_controlled);
+  std::vector<std::uint8_t> response;
+  if (conflict) {
+    if (local_tie_breaker >= request.peer_tie_breaker) {
+      response = stun_message(kBadRequest, txid);
+      std::string error(4U, '\0');
+      error[2] = 4;
+      error[3] = 87;
+      append_attribute(&response, kAttrErrorCode, error);
+      append_attribute(&response,
+                       options.controlling ? kAttrIceControlling
+                                           : kAttrIceControlled,
+                       u64_attribute(local_tie_breaker));
+    } else {
+      request.role_flip = true;
+    }
+  }
+  if (response.empty()) {
+    response = stun_message(kBindingSuccess, txid);
+    const std::string mapped = encode_xor_address(from, txid);
+    if (mapped.empty()) return std::nullopt;
+    append_attribute(&response, kAttrXorMapped, mapped);
+  }
+  append_integrity(&response, credentials.local_password);
+  return std::make_pair(request, std::move(response));
 }
 
 Result<IceInboundRequest> ice_handle_binding_request(
@@ -543,8 +691,6 @@ Result<IceInboundRequest> ice_handle_binding_request(
     return Error(ErrorCode::kInvalidArgument,
                  "ice_handle_binding_request: incomplete ICE credentials");
   }
-  const std::string expected_username =
-      credentials.local_ufrag + ":" + credentials.remote_ufrag;
   const std::uint64_t local_tie_breaker =
       options.tie_breaker != 0U ? options.tie_breaker : random_tie_breaker();
 
@@ -558,90 +704,114 @@ Result<IceInboundRequest> ice_handle_binding_request(
         &from);
     if (received.status == IoStatus::kTimeout || received.bytes < 20U) continue;
     const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
-    if (read_u16(data) != kBindingRequest) continue;
-    if (std::memcmp(data + 4U, kMagic.data(), kMagic.size()) != 0) continue;
-
-    std::array<std::uint8_t, 12> txid{};
-    std::copy(data + 8U, data + 20U, txid.begin());
-    // The peer signed with our local password (RFC 8445 section 7.2.2).
-    if (!verify_integrity(data, received.bytes, credentials.local_password)) {
-      continue;
-    }
-    auto attributes = parse_attributes(data, received.bytes);
-    if (!attributes) continue;
-    if (find_attribute(attributes.value(), kAttrUsername) !=
-        expected_username) {
-      continue;
-    }
-
-    IceInboundRequest request;
-    request.from = from;
-    // USE-CANDIDATE is a zero-length attribute, so presence must be checked
-    // by attribute type rather than a non-empty value.
-    for (const StunAttribute& attribute : attributes.value()) {
-      if (attribute.type == kAttrUseCandidate) request.use_candidate = true;
-    }
-    const std::string_view priority =
-        find_attribute(attributes.value(), kAttrPriority);
-    if (priority.size() == 4U) {
-      const auto* bytes = reinterpret_cast<const std::uint8_t*>(priority.data());
-      request.priority =
-          (static_cast<std::uint32_t>(bytes[0]) << 24U) |
-          (static_cast<std::uint32_t>(bytes[1]) << 16U) |
-          (static_cast<std::uint32_t>(bytes[2]) << 8U) |
-          static_cast<std::uint32_t>(bytes[3]);
-    }
-    const std::string_view controlling =
-        find_attribute(attributes.value(), kAttrIceControlling);
-    const std::string_view controlled =
-        find_attribute(attributes.value(), kAttrIceControlled);
-    request.peer_controlling = controlling.size() == 8U;
-    const bool peer_controlled = controlled.size() == 8U;
-    if (request.peer_controlling || peer_controlled) {
-      const std::string_view tie =
-          request.peer_controlling ? controlling : controlled;
-      const auto* bytes = reinterpret_cast<const std::uint8_t*>(tie.data());
-      for (std::size_t i = 0U; i < 8U; ++i) {
-        request.peer_tie_breaker =
-            (request.peer_tie_breaker << 8U) | bytes[i];
-      }
-    }
-
-    // RFC 8445 section 7.3.1.1: identical role claims are a conflict. The
-    // agent with the higher tie-breaker keeps its role and answers 487; the
-    // other flips its role and answers normally.
-    const bool conflict = (options.controlling && request.peer_controlling) ||
-                          (!options.controlling && peer_controlled);
-    std::vector<std::uint8_t> response;
-    if (conflict) {
-      if (local_tie_breaker >= request.peer_tie_breaker) {
-        response = stun_message(kBadRequest, txid);
-        std::string error(4U, '\0');
-        error[2] = 4;
-        error[3] = 87;
-        append_attribute(&response, kAttrErrorCode, error);
-        append_attribute(&response,
-                         options.controlling ? kAttrIceControlling
-                                             : kAttrIceControlled,
-                         u64_attribute(local_tie_breaker));
-      } else {
-        request.role_flip = true;
-      }
-    }
-    if (response.empty()) {
-      response = stun_message(kBindingSuccess, txid);
-      const std::string mapped = encode_xor_address(from, txid);
-      if (mapped.empty()) continue;
-      append_attribute(&response, kAttrXorMapped, mapped);
-    }
-    append_integrity(&response, credentials.local_password);
-    const auto sent =
-        socket.send_to(from, response.data(), response.size());
+    auto processed = process_binding_request(data, received.bytes, from,
+                                              credentials, options,
+                                              local_tie_breaker);
+    if (!processed) continue;
+    const auto sent = socket.send_to(
+        from, processed->second.data(), processed->second.size());
     if (!sent) return sent.error();
-    return request;
+    return processed->first;
   }
   return Error(ErrorCode::kIo,
                "ice_handle_binding_request: timed out waiting for request");
+}
+
+Result<IceInboundRequest> ice_handle_relay_binding_request(
+    TurnSession& turn, const IceCredentials& credentials,
+    const IceCheckOptions& options) {
+  if (credentials.local_ufrag.empty() || credentials.remote_ufrag.empty() ||
+      credentials.local_password.empty()) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "ice_handle_relay_binding_request: incomplete ICE credentials");
+  }
+  const std::uint64_t local_tie_breaker =
+      options.tie_breaker != 0U ? options.tie_breaker : random_tie_breaker();
+
+  const std::int64_t deadline = now_ms() + std::max(1, options.timeout_ms);
+  while (now_ms() < deadline) {
+    auto received = turn.receive(static_cast<int>(
+        std::min<std::int64_t>(deadline - now_ms(), 60000)));
+    if (!received) return received.error();
+    if (!received.value().has_value()) continue;
+    const TurnData& data = received.value().value();
+    if (data.payload.size() < 20U) continue;
+    const auto* bytes =
+        reinterpret_cast<const std::uint8_t*>(data.payload.data());
+    auto processed = process_binding_request(bytes, data.payload.size(),
+                                              data.peer, credentials, options,
+                                              local_tie_breaker);
+    if (!processed) continue;
+    auto sent = turn.send_to(
+        data.peer, std::string_view(
+                       reinterpret_cast<const char*>(processed->second.data()),
+                       processed->second.size()));
+    if (!sent) return sent.error();
+    return processed->first;
+  }
+  return Error(ErrorCode::kIo,
+               "ice_handle_relay_binding_request: timed out waiting for request");
+}
+
+// Sends `request` (identical bytes and transaction id on every retransmission,
+// RFC 8445 section 7.2.4) and waits one RTO for a matching response. Retries up
+// to `max_retransmits` times. Returns a classified result when a matching,
+// authenticated response arrives, or nullopt when all transmissions time out.
+// Transport errors are returned as Error.
+Result<std::optional<IceCheckResult>> exchange_check_frames(
+    IceCandidatePair& pair, const BindingRequest& request, UdpSocket* socket,
+    TurnSession* turn, const IceCredentials& credentials, int rto_ms,
+    int max_retransmits) {
+  const bool via_relay = turn != nullptr;
+  for (int attempt = 0; attempt <= max_retransmits; ++attempt) {
+    if (via_relay) {
+      auto sent = turn->send_to(
+          pair.remote.endpoint,
+          std::string_view(
+              reinterpret_cast<const char*>(request.message.data()),
+              request.message.size()));
+      if (!sent) return sent.error();
+    } else {
+      auto sent = socket->send_to(pair.remote.endpoint, request.message.data(),
+                                  request.message.size());
+      if (!sent) return sent.error();
+    }
+
+    const std::int64_t deadline = now_ms() + std::max(1, rto_ms);
+    while (now_ms() < deadline) {
+      const int wait_ms = static_cast<int>(
+          std::min<std::int64_t>(deadline - now_ms(), 60000));
+      if (via_relay) {
+        auto received = turn->receive(wait_ms);
+        if (!received) return received.error();
+        if (!received.value().has_value()) continue;
+        const TurnData& data = received.value().value();
+        if (data.payload.size() < 20U) continue;
+        const auto* bytes =
+            reinterpret_cast<const std::uint8_t*>(data.payload.data());
+        if (auto classified = classify_binding_response(
+                bytes, data.payload.size(), data.peer, pair.remote.endpoint,
+                request.txid, credentials)) {
+          return classified;
+        }
+      } else {
+        std::array<char, 1500> buffer{};
+        Endpoint from;
+        const IoResult received =
+            socket->receive_from(buffer.data(), buffer.size(), wait_ms, &from);
+        if (received.status == IoStatus::kTimeout || received.bytes < 20U) {
+          continue;
+        }
+        const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
+        if (auto classified = classify_binding_response(
+                data, received.bytes, from, pair.remote.endpoint, request.txid,
+                credentials)) {
+          return classified;
+        }
+      }
+    }
+  }
+  return std::optional<IceCheckResult>(std::nullopt);
 }
 
 struct IceAgent::Impl {
@@ -651,17 +821,23 @@ struct IceAgent::Impl {
   IceCredentials credentials;
   bool controlling = true;
   int timeout_ms = 3000;
+  IceScheduleOptions schedule;
+  std::uint64_t tie_breaker = 0U;
+  TurnSession* turn = nullptr;  // non-owning; provided by create_with_relay()
+  std::int64_t next_ta_ms = 0U;
   std::size_t checked_count = 0U;
   std::optional<IceCandidatePair> selected;
 
   Impl(std::vector<IceCandidate> local_candidates,
        std::vector<IceCandidate> remote_candidates, IceCredentials creds,
-       bool is_controlling, int check_timeout)
+       bool is_controlling, int check_timeout, IceScheduleOptions sched)
       : local(std::move(local_candidates)),
         remote(std::move(remote_candidates)),
         credentials(std::move(creds)),
         controlling(is_controlling),
-        timeout_ms(check_timeout) {
+        timeout_ms(check_timeout),
+        schedule(sched),
+        tie_breaker(random_tie_breaker()) {
     for (const IceCandidate& local_candidate : local) {
       for (const IceCandidate& remote_candidate : remote) {
         IceCandidatePair pair;
@@ -673,6 +849,10 @@ struct IceAgent::Impl {
         pairs.push_back(std::move(pair));
       }
     }
+    sort_pairs();
+  }
+
+  void sort_pairs() {
     std::stable_sort(pairs.begin(), pairs.end(),
                      [](const IceCandidatePair& left,
                         const IceCandidatePair& right) {
@@ -680,12 +860,171 @@ struct IceAgent::Impl {
                      });
   }
 
-  // Only candidates reachable from a local socket can be actively checked.
-  // Relay pairs need a TURN allocation and are left for the caller (documented
-  // boundary); host and server-reflexive bases are bindable locally.
+  void flip_role_and_recompute() {
+    controlling = !controlling;
+    for (IceCandidatePair& item : pairs) {
+      item.priority = ice_pair_priority(item.local.priority,
+                                        item.remote.priority, controlling);
+    }
+    sort_pairs();
+  }
+
+  // Only candidates reachable from a socket we own can be actively checked:
+  // host / server-reflexive bases are bindable locally; relay needs the
+  // attached TurnSession (create_with_relay).
   bool checkable(const IceCandidate& candidate) const {
-    return candidate.type == IceCandidateType::kHost ||
-           candidate.type == IceCandidateType::kServerReflexive;
+    if (candidate.type == IceCandidateType::kHost ||
+        candidate.type == IceCandidateType::kServerReflexive) {
+      return true;
+    }
+    if (candidate.type == IceCandidateType::kRelay) {
+      return turn != nullptr;
+    }
+    return false;
+  }
+
+  bool due_pair(const IceCandidatePair& pair) const {
+    return pair.state == IcePairState::kWaiting && !pair.checked &&
+           !pair.valid && checkable(pair.local);
+  }
+
+  bool has_checkable_work() const {
+    for (const IceCandidatePair& pair : pairs) {
+      if (due_pair(pair)) return true;
+    }
+    return false;
+  }
+
+  // Returns the index of the next pair to check: triggered checks first
+  // (RFC 8445 section 7.3.1.4), then ordinary pairs in priority order.
+  std::optional<std::size_t> select_next_pair() const {
+    for (std::size_t i = 0U; i < pairs.size(); ++i) {
+      if (pairs[i].triggered && due_pair(pairs[i])) return i;
+    }
+    for (std::size_t i = 0U; i < pairs.size(); ++i) {
+      if (due_pair(pairs[i])) return i;
+    }
+    return std::nullopt;
+  }
+
+  // Runs one full check transaction for `pair` (RTO retransmissions and at
+  // most one role-conflict retry), updating its state. A timeout is a normal
+  // kFailed transition, not an API error; transport failures are returned.
+  Result<void> run_check(IceCandidatePair& pair) {
+    pair.state = IcePairState::kInProgress;
+    const bool via_relay = pair.local.type == IceCandidateType::kRelay;
+    std::unique_ptr<UdpSocket> socket;
+    if (!via_relay) {
+      auto bound = UdpSocket::bind(pair.local.base);
+      if (!bound) return bound.error();
+      socket = std::move(bound).take();
+    }
+    const int rto_ms = std::max(1, schedule.rto_ms);
+    const int max_retransmits = std::max(0, schedule.max_retransmits);
+
+    bool flipped = false;
+    for (;;) {
+      IceCheckOptions options;
+      options.controlling = controlling;
+      options.tie_breaker = tie_breaker;
+      options.use_candidate = schedule.aggressive_nomination && controlling;
+      options.timeout_ms = rto_ms;
+      auto request =
+          build_binding_request(pair.local.priority, credentials, options);
+      if (!request) return request.error();
+
+      auto exchange = exchange_check_frames(
+          pair, request.value(), socket.get(), via_relay ? turn : nullptr,
+          credentials, rto_ms, max_retransmits);
+      if (!exchange) return exchange.error();
+      if (exchange.value().has_value()) {
+        const IceCheckResult& result = exchange.value().value();
+        if (result.role_conflict && !flipped) {
+          // RFC 8445 section 7.2.5.1: repair the role from what THIS agent
+          // advertised and retry the same pair once with fresh credentials.
+          flip_role_and_recompute();
+          flipped = true;
+          continue;
+        }
+        if (result.succeeded) {
+          pair.state = IcePairState::kSucceeded;
+          pair.valid = true;
+          pair.checked = true;
+          pair.triggered = false;
+          ++checked_count;
+          return {};
+        }
+      }
+      pair.state = IcePairState::kFailed;
+      pair.checked = true;
+      pair.triggered = false;
+      ++checked_count;
+      return {};
+    }
+  }
+
+  // Shared post-processing for UDP and relay inbound Binding requests.
+  Result<IceCandidatePair> promote_inbound(const IceInboundRequest& inbound,
+                                           const char* function) {
+    if (inbound.role_flip) flip_role_and_recompute();
+
+    // RFC 8445 section 7.3.1.4: the source address of a validated inbound
+    // request becomes a peer-reflexive remote candidate. Its priority comes
+    // from the peer's PRIORITY attribute when present.
+    IceCandidate peer_reflexive;
+    peer_reflexive.type = IceCandidateType::kPeerReflexive;
+    peer_reflexive.foundation = "prflx:" + inbound.from.host;
+    peer_reflexive.endpoint = inbound.from;
+    peer_reflexive.base = inbound.from;
+    peer_reflexive.priority =
+        inbound.priority != 0U
+            ? inbound.priority
+            : ice_candidate_priority(IceCandidateType::kPeerReflexive,
+                                     std::numeric_limits<std::uint16_t>::max(),
+                                     1);
+    add_pairs(peer_reflexive, true);
+
+    // Mark checkable local pairs to that observed address valid (the peer
+    // proved it can reach us from there) and check-wrapped so step() and
+    // check_next() skip them. Other pairs to this remote become triggered
+    // checks so step() verifies them first.
+    std::optional<std::size_t> best;
+    for (std::size_t i = 0U; i < pairs.size(); ++i) {
+      const IceCandidatePair& pair = pairs[i];
+      if (!same_endpoint(pair.remote.endpoint, peer_reflexive.endpoint) ||
+          pair.remote.type != IceCandidateType::kPeerReflexive ||
+          !checkable(pair.local)) {
+        continue;
+      }
+      if (!best.has_value() || pair.priority > pairs[*best].priority) best = i;
+    }
+    if (!best.has_value()) {
+      return Error(ErrorCode::kInvalidState,
+                   std::string(function) + ": no checkable pair for peer address");
+    }
+    // The peer proved it can reach us from this address, so the highest-priority
+    // matching pair is immediately valid; the remaining pairs to this remote
+    // become triggered checks (RFC 8445 section 7.3.1.4) for step().
+    for (std::size_t i = 0U; i < pairs.size(); ++i) {
+      IceCandidatePair& pair = pairs[i];
+      if (!same_endpoint(pair.remote.endpoint, peer_reflexive.endpoint) ||
+          pair.remote.type != IceCandidateType::kPeerReflexive ||
+          !checkable(pair.local)) {
+        continue;
+      }
+      if (i == *best) {
+        if (!pair.checked) {
+          pair.checked = true;
+          ++checked_count;
+        }
+        pair.valid = true;
+        pair.state = IcePairState::kSucceeded;
+        pair.triggered = false;
+      } else if (pair.state == IcePairState::kWaiting) {
+        pair.triggered = true;
+      }
+    }
+    return pairs[*best];
   }
 
   // Forms pairs between `candidate` and the opposite side, skipping duplicates,
@@ -703,11 +1042,7 @@ struct IceAgent::Impl {
         if (insert_pair(candidate, remote_candidate)) ++added;
       }
     }
-    std::stable_sort(pairs.begin(), pairs.end(),
-                     [](const IceCandidatePair& left,
-                        const IceCandidatePair& right) {
-                       return left.priority > right.priority;
-                     });
+    sort_pairs();
     return added;
   }
 
@@ -739,7 +1074,7 @@ IceAgent& IceAgent::operator=(IceAgent&&) noexcept = default;
 Result<IceAgent> IceAgent::create(std::vector<IceCandidate> local,
                                   std::vector<IceCandidate> remote,
                                   IceCredentials credentials, bool controlling,
-                                  int timeout_ms) {
+                                  int timeout_ms, IceScheduleOptions schedule) {
   if (local.empty() || remote.empty()) {
     return Error(ErrorCode::kInvalidArgument,
                  "IceAgent::create: need at least one candidate per side");
@@ -747,7 +1082,19 @@ Result<IceAgent> IceAgent::create(std::vector<IceCandidate> local,
   IceAgent agent;
   agent.impl_ = std::make_unique<Impl>(std::move(local), std::move(remote),
                                        std::move(credentials), controlling,
-                                       timeout_ms);
+                                       timeout_ms, schedule);
+  return agent;
+}
+
+Result<IceAgent> IceAgent::create_with_relay(
+    std::vector<IceCandidate> local, std::vector<IceCandidate> remote,
+    IceCredentials credentials, bool controlling, TurnSession& turn,
+    int timeout_ms, IceScheduleOptions schedule) {
+  auto agent = create(std::move(local), std::move(remote),
+                      std::move(credentials), controlling, timeout_ms,
+                      schedule);
+  if (!agent) return agent.error();
+  agent.value().impl_->turn = &turn;
   return agent;
 }
 
@@ -776,23 +1123,43 @@ Result<std::size_t> IceAgent::check_next() {
                                            impl_->credentials, check_options);
       if (!result) return result.error();
       if (result.value().role_conflict && !flipped) {
-        impl_->controlling = !impl_->controlling;
-        // Pair priorities depend on the role; recompute them (nominate() picks
-        // the maximum over all pairs, so re-sorting is not required here).
-        for (IceCandidatePair& item : impl_->pairs) {
-          item.priority = ice_pair_priority(item.local.priority,
-                                            item.remote.priority,
-                                            impl_->controlling);
-        }
+        impl_->flip_role_and_recompute();
         flipped = true;
         continue;  // retry the same pair with the new role
       }
-      if (result.value().succeeded) pair.valid = true;
+      if (result.value().succeeded) {
+        pair.valid = true;
+        pair.state = IcePairState::kSucceeded;
+      } else {
+        pair.state = IcePairState::kFailed;
+      }
       break;
     }
     return impl_->checked_count;
   }
   return impl_->checked_count;
+}
+
+Result<std::size_t> IceAgent::step(std::int64_t now_ms) {
+  if (impl_->selected.has_value()) return 0U;
+  if (now_ms < impl_->next_ta_ms) return 0U;
+  const auto index = impl_->select_next_pair();
+  if (!index.has_value()) return 0U;
+  // Ta pacing applies to check starts, not to their blocking duration.
+  impl_->next_ta_ms = now_ms + std::max(1, impl_->schedule.ta_ms);
+  auto ran = impl_->run_check(impl_->pairs[*index]);
+  if (!ran) return ran.error();
+  if (impl_->schedule.aggressive_nomination && impl_->controlling &&
+      impl_->pairs[*index].state == IcePairState::kSucceeded) {
+    impl_->pairs[*index].nominated = true;
+    impl_->selected = impl_->pairs[*index];
+  }
+  return 1U;
+}
+
+std::int64_t IceAgent::next_due_ms(std::int64_t now_ms) const {
+  if (impl_->selected.has_value() || !impl_->has_checkable_work()) return 0U;
+  return std::max(now_ms, impl_->next_ta_ms);
 }
 
 Result<IceCandidatePair> IceAgent::nominate() {
@@ -810,17 +1177,27 @@ Result<IceCandidatePair> IceAgent::nominate() {
                  "IceAgent::nominate: no valid pair available");
   }
 
-  auto socket = UdpSocket::bind(best->local.base);
-  if (!socket) return socket.error();
   IceCheckOptions check_options;
   check_options.controlling = true;
   check_options.use_candidate = true;
   check_options.timeout_ms = impl_->timeout_ms;
-  auto result = ice_connectivity_check(*socket.value(), best->remote.endpoint,
-                                       best->local.priority,
-                                       impl_->credentials, check_options);
-  if (!result) return result.error();
-  if (!result.value().succeeded) {
+  IceCheckResult result;
+  if (best->local.type == IceCandidateType::kRelay) {
+    auto relayed = ice_relay_connectivity_check(
+        *impl_->turn, best->remote.endpoint, best->local.priority,
+        impl_->credentials, check_options);
+    if (!relayed) return relayed.error();
+    result = relayed.value();
+  } else {
+    auto socket = UdpSocket::bind(best->local.base);
+    if (!socket) return socket.error();
+    auto checked = ice_connectivity_check(
+        *socket.value(), best->remote.endpoint, best->local.priority,
+        impl_->credentials, check_options);
+    if (!checked) return checked.error();
+    result = checked.value();
+  }
+  if (!result.succeeded) {
     return Error(ErrorCode::kIo,
                  "IceAgent::nominate: nomination check was not accepted");
   }
@@ -850,60 +1227,31 @@ Result<IceCandidatePair> IceAgent::handle_inbound(UdpSocket& socket,
   }
   IceCheckOptions options;
   options.controlling = impl_->controlling;
+  options.tie_breaker = impl_->tie_breaker;
   options.timeout_ms = timeout_ms;
   auto inbound = ice_handle_binding_request(socket, impl_->credentials, options);
   if (!inbound) return inbound.error();
+  return impl_->promote_inbound(inbound.value(), "IceAgent::handle_inbound");
+}
 
-  if (inbound.value().role_flip) {
-    impl_->controlling = !impl_->controlling;
-    for (IceCandidatePair& item : impl_->pairs) {
-      item.priority = ice_pair_priority(item.local.priority,
-                                        item.remote.priority,
-                                        impl_->controlling);
-    }
-    std::stable_sort(impl_->pairs.begin(), impl_->pairs.end(),
-                     [](const IceCandidatePair& left,
-                        const IceCandidatePair& right) {
-                       return left.priority > right.priority;
-                     });
-  }
-
-  // RFC 8445 section 7.3.1.4: the source address of a validated inbound
-  // request becomes a peer-reflexive remote candidate. Its priority comes from
-  // the peer's PRIORITY attribute when present.
-  IceCandidate peer_reflexive;
-  peer_reflexive.type = IceCandidateType::kPeerReflexive;
-  peer_reflexive.foundation = "prflx:" + inbound.value().from.host;
-  peer_reflexive.endpoint = inbound.value().from;
-  peer_reflexive.base = inbound.value().from;
-  peer_reflexive.priority =
-      inbound.value().priority != 0U
-          ? inbound.value().priority
-          : ice_candidate_priority(IceCandidateType::kPeerReflexive,
-                                   std::numeric_limits<std::uint16_t>::max(),
-                                   1);
-  impl_->add_pairs(peer_reflexive, true);
-
-  // Mark checkable local pairs to that observed address valid (the peer proved
-  // it can reach us from there) and check-wrapped so check_next() skips them.
-  IceCandidatePair* match = nullptr;
-  for (IceCandidatePair& pair : impl_->pairs) {
-    if (same_endpoint(pair.remote.endpoint, peer_reflexive.endpoint) &&
-        pair.remote.type == IceCandidateType::kPeerReflexive &&
-        impl_->checkable(pair.local)) {
-      if (!pair.checked) {
-        pair.checked = true;
-        ++impl_->checked_count;
-      }
-      pair.valid = true;
-      if (match == nullptr || pair.priority > match->priority) match = &pair;
-    }
-  }
-  if (match == nullptr) {
+Result<IceCandidatePair> IceAgent::handle_relay_inbound(int timeout_ms) {
+  if (impl_->turn == nullptr) {
     return Error(ErrorCode::kInvalidState,
-                 "IceAgent::handle_inbound: no checkable pair for peer address");
+                 "IceAgent::handle_relay_inbound: requires create_with_relay()");
   }
-  return *match;
+  if (impl_->selected.has_value()) {
+    return Error(ErrorCode::kInvalidState,
+                 "IceAgent::handle_relay_inbound: a pair has been nominated");
+  }
+  IceCheckOptions options;
+  options.controlling = impl_->controlling;
+  options.tie_breaker = impl_->tie_breaker;
+  options.timeout_ms = timeout_ms;
+  auto inbound = ice_handle_relay_binding_request(
+      *impl_->turn, impl_->credentials, options);
+  if (!inbound) return inbound.error();
+  return impl_->promote_inbound(inbound.value(),
+                                "IceAgent::handle_relay_inbound");
 }
 
 const std::vector<IceCandidatePair>& IceAgent::pairs() const {

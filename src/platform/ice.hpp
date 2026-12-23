@@ -10,15 +10,20 @@
 // candidate pair instead of managing hole punching and relay by hand.
 //
 // Boundaries: checks are driven explicitly by the caller (no background
-// thread or scheduling timer); there is no triggered-check timer, no TCP
-// candidates, and no automatic nomination from incoming requests. Role
-// conflicts are surfaced as a result so the caller can flip roles; the
-// tie-break value is caller supplied. Incoming Binding requests are answered
-// with ice_handle_binding_request(), which also surfaces the observed
-// peer-reflexive address and priority so the caller can promote a candidate
-// or hand the request to IceAgent::handle_inbound(). Trickle is supported by
-// IceAgent::add_remote_candidate(). As with the rest of the STUN/TURN code,
-// application payloads are not encrypted here.
+// thread); IceAgent::step(now_ms) advances an RFC 8445 check state machine
+// (Frozen/Waiting/In-Progress/Succeeded/Failed, Ta pacing, triggered checks,
+// RTO retransmissions, optional aggressive nomination) when the caller polls
+// it at next_due_ms(). Role conflicts flip the agent role and recompute pair
+// priorities. Incoming Binding requests are answered with
+// ice_handle_binding_request() (UDP) or ice_handle_relay_binding_request()
+// (TURN), which also surface the observed peer-reflexive address so the caller
+// can promote a candidate via IceAgent::handle_inbound() /
+// handle_relay_inbound(). A relay candidate can be made checkable by attaching
+// a TurnSession to IceAgent::create_with_relay(); the caller keeps the
+// allocation alive and uses it for relayed media once a relay pair is selected.
+// No TCP candidates and no automatic nomination from incoming requests. As
+// with the rest of the STUN/TURN code, application payloads are not encrypted
+// here.
 
 #include <cstdint>
 #include <memory>
@@ -71,6 +76,12 @@ struct IceGatherOptions {
   std::string turn_password;
   std::int64_t turn_lifetime_seconds = 600;
   int timeout_ms = 3000;
+  // When non-null and relay gathering succeeds, receives the TURN allocation
+  // so the caller can keep it alive and pass it to IceAgent::create_with_relay()
+  // for relayed connectivity checks and media. Without this the allocation is
+  // released at the end of ice_gather_candidates() and the relay candidate is
+  // suitable for signaling only.
+  TurnSession* turn_session_out = nullptr;
 };
 
 // Gathers candidates in priority order (host, srflx, relay). Host candidates
@@ -141,6 +152,38 @@ foundation::Result<IceInboundRequest> ice_handle_binding_request(
     UdpSocket& socket, const IceCredentials& credentials,
     const IceCheckOptions& options);
 
+// Relay equivalents of the UDP check/inbound helpers: they exchange the same
+// STUN Binding messages as TurnData through an existing TURN allocation. The
+// response/request is correlated by transaction id and authenticated with the
+// short-term credentials; other relayed datagrams are ignored until timeout.
+foundation::Result<IceCheckResult> ice_relay_connectivity_check(
+    TurnSession& turn, const Endpoint& remote, std::uint32_t local_priority,
+    const IceCredentials& credentials, const IceCheckOptions& options);
+foundation::Result<IceInboundRequest> ice_handle_relay_binding_request(
+    TurnSession& turn, const IceCredentials& credentials,
+    const IceCheckOptions& options);
+
+// RFC 8445 section 7.3.1 candidate pair states.
+enum class IcePairState {
+  kFrozen,
+  kWaiting,
+  kInProgress,
+  kSucceeded,
+  kFailed,
+};
+
+// Timing parameters for the caller-driven check scheduler (RFC 8445 section 14).
+// Defaults follow the RFC (Ta=50ms, RTO>=500ms, 7 retransmits). Use smaller
+// values only in tests or when the application supplies its own pacing.
+struct IceScheduleOptions {
+  int ta_ms = 50;
+  int rto_ms = 500;
+  int max_retransmits = 7;
+  // Aggressive nomination (RFC 8445 section 8.1.1): the controlling agent
+  // includes USE-CANDIDATE on every check and selects the first valid pair.
+  bool aggressive_nomination = false;
+};
+
 struct IceCandidatePair {
   IceCandidate local;
   IceCandidate remote;
@@ -148,6 +191,10 @@ struct IceCandidatePair {
   bool valid = false;
   bool nominated = false;
   bool checked = false;  // consumed by an explicit IceAgent::check_next()
+  IcePairState state = IcePairState::kWaiting;
+  // Set by an inbound Binding request (RFC 8445 7.3.1.4); IceAgent::step()
+  // drains triggered pairs before ordinary waiting pairs.
+  bool triggered = false;
 };
 
 // A lightweight, caller-driven agent: it forms and sorts candidate pairs,
@@ -164,12 +211,34 @@ class IceAgent final {
 
   static foundation::Result<IceAgent> create(
       std::vector<IceCandidate> local, std::vector<IceCandidate> remote,
-      IceCredentials credentials, bool controlling, int timeout_ms = 3000);
+      IceCredentials credentials, bool controlling, int timeout_ms = 3000,
+      IceScheduleOptions schedule = {});
+
+  // Like create(), but attaches a TURN allocation so relay candidates can be
+  // actively checked and nominated via ice_relay_connectivity_check(). The
+  // TurnSession must outlive the IceAgent; the caller keeps ownership and can
+  // use it to send/receive relayed media once a relay pair is selected.
+  static foundation::Result<IceAgent> create_with_relay(
+      std::vector<IceCandidate> local, std::vector<IceCandidate> remote,
+      IceCredentials credentials, bool controlling, TurnSession& turn,
+      int timeout_ms = 3000, IceScheduleOptions schedule = {});
 
   // Checks the next pending pair in priority order. Returns the number of
   // pairs checked so far; call repeatedly until it stops increasing. A role
   // conflict flips this agent's role and retries the same pair once.
   foundation::Result<std::size_t> check_next();
+
+  // Advances the RFC 8445 check state machine by one Ta-paced step using the
+  // steady clock `now_ms` (milliseconds since an arbitrary epoch, e.g.
+  // steady_clock::now()). A step performs at most one check transaction and
+  // returns the number of checks performed (0 if nothing was due). Handle the
+  // returned pair states via pairs(); call again at or after next_due_ms().
+  // Aggressive nomination may select a pair during a step.
+  foundation::Result<std::size_t> step(std::int64_t now_ms);
+
+  // Earliest steady-clock time the next step() is due (now_ms when due now).
+  // Returns 0 when no checkable work remains.
+  std::int64_t next_due_ms(std::int64_t now_ms) const;
 
   // Nominates the highest-priority valid pair (controlling role only). The
   // returned pair is also available from selected().
@@ -189,6 +258,12 @@ class IceAgent final {
   // agent flips its role and recomputes pair priorities before returning.
   foundation::Result<IceCandidatePair> handle_inbound(
       UdpSocket& socket, int timeout_ms = 3000);
+
+  // Relay equivalent of handle_inbound(): reads one Binding Request from the
+  // attached TurnSession, answers it, and promotes the observed peer-reflexive
+  // address (RFC 8445 section 7.3.1.4). Requires create_with_relay().
+  foundation::Result<IceCandidatePair> handle_relay_inbound(
+      int timeout_ms = 3000);
 
   const std::vector<IceCandidatePair>& pairs() const;
   std::optional<IceCandidatePair> selected() const;
