@@ -45,16 +45,22 @@ constexpr std::uint16_t kStunAttrRealm = 0x0014U;
 constexpr std::uint16_t kStunAttrNonce = 0x0015U;
 constexpr std::uint16_t kStunAttrXorRelayedAddress = 0x0016U;
 constexpr std::uint16_t kStunAttrRequestedTransport = 0x0019U;
+constexpr std::uint16_t kStunAttrConnectionId = 0x002AU;
 constexpr std::uint16_t kTurnAllocate = 0x0003U;
 constexpr std::uint16_t kTurnAllocateSuccess = 0x0103U;
 constexpr std::uint16_t kTurnRefresh = 0x0004U;
 constexpr std::uint16_t kTurnRefreshSuccess = 0x0104U;
-constexpr std::uint16_t kTurnSendIndication = 0x0016U;
-constexpr std::uint16_t kTurnDataIndication = 0x0017U;
 constexpr std::uint16_t kTurnCreatePermission = 0x0008U;
 constexpr std::uint16_t kTurnCreatePermissionSuccess = 0x0108U;
 constexpr std::uint16_t kTurnChannelBind = 0x0009U;
 constexpr std::uint16_t kTurnChannelBindSuccess = 0x0109U;
+constexpr std::uint16_t kTurnConnect = 0x000AU;
+constexpr std::uint16_t kTurnConnectSuccess = 0x010AU;
+constexpr std::uint16_t kTurnConnectionBind = 0x000BU;
+constexpr std::uint16_t kTurnConnectionBindSuccess = 0x010BU;
+constexpr std::uint16_t kTurnConnectionAttempt = 0x000CU;
+constexpr std::uint16_t kTurnSendIndication = 0x0016U;
+constexpr std::uint16_t kTurnDataIndication = 0x0017U;
 constexpr char kDiscoveryType[] = "apparch.service";
 constexpr char kDiscoveryAlg[] = "hmac-sha256";
 
@@ -281,6 +287,29 @@ std::string_view find_stun_attribute(
     if (attribute.type == type) return attribute.value;
   }
   return {};
+}
+
+std::string connection_id_attribute(std::uint32_t id) {
+  std::string value(4U, '\0');
+  value[0] = static_cast<char>((id >> 24U) & 0xFFU);
+  value[1] = static_cast<char>((id >> 16U) & 0xFFU);
+  value[2] = static_cast<char>((id >> 8U) & 0xFFU);
+  value[3] = static_cast<char>(id & 0xFFU);
+  return value;
+}
+
+std::optional<std::uint32_t> parse_connection_id(std::string_view value) {
+  if (value.size() != 4U) return std::nullopt;
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(value.data());
+  return (static_cast<std::uint32_t>(bytes[0]) << 24U) |
+         (static_cast<std::uint32_t>(bytes[1]) << 16U) |
+         (static_cast<std::uint32_t>(bytes[2]) << 8U) |
+         static_cast<std::uint32_t>(bytes[3]);
+}
+
+bool has_stun_magic(const std::uint8_t* data, std::size_t size) {
+  return size >= 20U && (data[0] & 0xC0U) == 0U &&
+         std::memcmp(data + 4U, kStunMagic.data(), kStunMagic.size()) == 0;
 }
 
 bool parse_ipv4_text(std::string_view text, std::uint8_t* bytes) {
@@ -707,6 +736,152 @@ class TurnTransport {
   std::string read_error_;
 };
 
+// Wraps a bound RFC 6062 client data connection. Bytes that arrived in the same
+// read as the ConnectionBind response (raw application data from the peer) are
+// prefixed ahead of the channel. The prefix is only visible to receive(), not
+// to io_descriptor(), so callers should consume this channel with receive()
+// rather than an IoReactor.
+class TurnDataChannel final : public ByteChannel {
+ public:
+  TurnDataChannel(std::unique_ptr<ByteChannel> base, std::string prefix)
+      : base_(std::move(base)), prefix_(std::move(prefix)) {}
+
+  Result<std::size_t> send(const void* data, std::size_t size) override {
+    return base_->send(data, size);
+  }
+  IoResult try_send(const void* data, std::size_t size) override {
+    return base_->try_send(data, size);
+  }
+  IoResult receive(void* data, std::size_t capacity, int timeout_ms) override {
+    if (capacity == 0U) return {IoStatus::kOk, 0U};
+    if (!prefix_.empty()) {
+      const std::size_t count = std::min(capacity, prefix_.size());
+      std::memcpy(data, prefix_.data(), count);
+      prefix_.erase(0U, count);
+      return {IoStatus::kOk, count};
+    }
+    return base_->receive(data, capacity, timeout_ms);
+  }
+  void close() override { base_->close(); }
+  bool closed() const override { return base_->closed(); }
+  std::string peer_text() const override { return base_->peer_text(); }
+  IoDescriptor io_descriptor() const noexcept override {
+    return base_->io_descriptor();
+  }
+
+ private:
+  std::unique_ptr<ByteChannel> base_;
+  std::string prefix_;
+};
+
+// Opens a fresh TCP/TLS connection to the TURN server (RFC 6062 §4.3 requires
+// a different local transport address than the control connection) and completes
+// the ConnectionBind handshake. STUN framing stops at the response boundary;
+// everything after it belongs to the raw data connection.
+Result<std::unique_ptr<ByteChannel>> bind_turn_data_connection(
+    const Endpoint& server, const TurnOptions& options, std::string_view realm,
+    std::string& nonce, std::string_view key, std::uint32_t connection_id,
+    const char* function) {
+  if (options.client_transport != TurnClientTransport::kTcp &&
+      options.client_transport != TurnClientTransport::kTls) {
+    return invalid_error(function,
+                         "TCP relay requires a TCP or TLS control connection");
+  }
+  auto connected = tcp_connect(server, options.timeout_ms);
+  if (!connected) return connected.error();
+  std::unique_ptr<ByteChannel> base;
+  if (options.client_transport == TurnClientTransport::kTls) {
+    TlsOptions tls_options = options.tls;
+    if (tls_options.server_name.empty()) tls_options.server_name = server.host;
+    auto wrapped = tls_wrap_client(std::move(connected).take(), tls_options);
+    if (!wrapped) return wrapped.error();
+    base = std::move(wrapped).take();
+  } else {
+    base = std::move(connected).take();
+  }
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto txid = turn_transaction_id(function);
+    if (!txid) return txid.error();
+    std::vector<std::uint8_t> message =
+        stun_message(kTurnConnectionBind, txid.value());
+    append_stun_attribute(&message, kStunAttrConnectionId,
+                          connection_id_attribute(connection_id));
+    append_long_term_auth(&message, options, realm, nonce, key);
+    finalize_stun(&message);
+    auto sent = base->send(message.data(), message.size());
+    if (!sent) return sent.error();
+    if (sent.value() != message.size()) {
+      return io_error(function, "short TURN ConnectionBind write");
+    }
+
+    std::vector<std::uint8_t> buffer;
+    std::size_t frame_length = 0U;
+    const std::int64_t deadline = now_ms() + std::max(1, options.timeout_ms);
+    while (now_ms() < deadline) {
+      if (buffer.size() >= 20U) {
+        if (!has_stun_magic(buffer.data(), buffer.size())) {
+          return format_error(
+              function, "TURN ConnectionBind response has a bad magic cookie");
+        }
+        frame_length =
+            20U + ((read_u16(buffer.data() + 2U) + 3U) & ~std::size_t{3U});
+        if (buffer.size() >= frame_length) break;
+      }
+      const int remaining = static_cast<int>(
+          std::min<std::int64_t>(deadline - now_ms(), 60000));
+      if (remaining <= 0) break;
+      std::array<char, 4096> chunk{};
+      const IoResult received =
+          base->receive(chunk.data(), chunk.size(), remaining);
+      if (received.status == IoStatus::kClosed) {
+        return io_error(function, "TURN ConnectionBind connection closed");
+      }
+      if (received.status == IoStatus::kOk && received.bytes > 0U) {
+        buffer.insert(buffer.end(), chunk.data(),
+                      chunk.data() + received.bytes);
+      }
+    }
+    if (frame_length == 0U || buffer.size() < frame_length) {
+      return io_error(function,
+                      "timed out waiting for TURN ConnectionBind response");
+    }
+    StunResponse response;
+    response.type = read_u16(buffer.data());
+    response.data.assign(buffer.begin(), buffer.begin() + frame_length);
+    if (std::memcmp(response.data.data() + 8U, txid.value().data(), 12U) !=
+        0U) {
+      return format_error(function,
+                          "TURN ConnectionBind transaction id mismatch");
+    }
+    auto attributes = parse_stun_attributes(response.data.data(),
+                                            response.data.size());
+    if (!attributes) return attributes.error();
+    const std::string_view error =
+        find_stun_attribute(attributes.value(), kStunAttrErrorCode);
+    const std::string_view fresh_nonce =
+        find_stun_attribute(attributes.value(), kStunAttrNonce);
+    if (parse_error_code(error) == 438 && attempt == 0 &&
+        !fresh_nonce.empty()) {
+      nonce.assign(fresh_nonce);
+      continue;
+    }
+    if (response.type != kTurnConnectionBindSuccess ||
+        !verify_message_integrity(response, key)) {
+      return format_error(function,
+                          "TURN ConnectionBind was rejected with code " +
+                              std::to_string(parse_error_code(error)));
+    }
+    std::string prefix(
+        reinterpret_cast<const char*>(buffer.data() + frame_length),
+        buffer.size() - frame_length);
+    return std::unique_ptr<ByteChannel>(
+        std::make_unique<TurnDataChannel>(std::move(base), std::move(prefix)));
+  }
+  return io_error(function,
+                  "TURN ConnectionBind failed after stale nonce retry");
+}
+
 struct TurnRequestSpec {
   std::uint16_t type = 0U;
   std::vector<std::pair<std::uint16_t, std::string>> attributes;
@@ -794,6 +969,22 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
   if (options.username.empty() || options.password.empty()) {
     return invalid_error(__func__, "TURN username and password are required");
   }
+  if (options.relay_transport == TurnRelayTransport::kTcp &&
+      options.client_transport != TurnClientTransport::kTcp &&
+      options.client_transport != TurnClientTransport::kTls) {
+    return invalid_error(
+        __func__, "TCP relay requires a TCP or TLS control connection");
+  }
+  TurnOptions normalized = options;
+  if (normalized.client_transport == TurnClientTransport::kTls &&
+      normalized.tls.server_name.empty()) {
+    normalized.tls.server_name = server.host;
+  }
+  if (normalized.client_transport == TurnClientTransport::kDtls &&
+      normalized.dtls.server_name.empty()) {
+    normalized.dtls.server_name = server.host;
+  }
+  const TurnOptions& effective = normalized;
   Endpoint server_endpoint = server;
   auto resolved = resolve_host(server.host);
   if (!resolved) return resolved.error();
@@ -807,33 +998,30 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
   std::unique_ptr<TlsChannel> tls;
   std::unique_ptr<DtlsSession> dtls;
   bool stream = false;
-  if (options.client_transport == TurnClientTransport::kUdp) {
+  if (effective.client_transport == TurnClientTransport::kUdp) {
     auto created = UdpSocket::bind({"0.0.0.0", 0U});
     if (!created) return created.error();
     udp = std::move(created).take();
-  } else if (options.client_transport == TurnClientTransport::kTcp) {
-    auto connected = tcp_connect(server_endpoint, options.timeout_ms);
+  } else if (effective.client_transport == TurnClientTransport::kTcp) {
+    auto connected = tcp_connect(server_endpoint, effective.timeout_ms);
     if (!connected) return connected.error();
     tcp = std::move(connected).take();
     stream = true;
-  } else if (options.client_transport == TurnClientTransport::kTls) {
-    auto connected = tcp_connect(server_endpoint, options.timeout_ms);
+  } else if (effective.client_transport == TurnClientTransport::kTls) {
+    auto connected = tcp_connect(server_endpoint, effective.timeout_ms);
     if (!connected) return connected.error();
-    TlsOptions tls_options = options.tls;
-    if (tls_options.server_name.empty()) tls_options.server_name = server.host;
     auto wrapped =
-        tls_wrap_client(std::move(connected).take(), tls_options);
+        tls_wrap_client(std::move(connected).take(), effective.tls);
     if (!wrapped) return wrapped.error();
     tls = std::move(wrapped).take();
     stream = true;
-  } else if (options.client_transport == TurnClientTransport::kDtls) {
+  } else if (effective.client_transport == TurnClientTransport::kDtls) {
     auto created = UdpSocket::bind({"0.0.0.0", 0U});
     if (!created) return created.error();
     auto socket = std::move(created).take();
     auto session = std::make_unique<DtlsSession>();
-    DtlsOptions dtls_options = options.dtls;
-    if (dtls_options.server_name.empty()) dtls_options.server_name = server.host;
-    auto connected = session->connect(*socket, server_endpoint, dtls_options);
+    auto connected =
+        session->connect(*socket, server_endpoint, effective.dtls);
     if (!connected) return connected.error();
     udp = std::move(socket);
     dtls = std::move(session);
@@ -843,14 +1031,17 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
   auto transport = std::make_unique<TurnTransport>(
       std::move(udp), std::move(tcp), std::move(tls), std::move(dtls),
       server_endpoint, stream);
-  const std::string relay_transport{static_cast<char>(17), 0, 0, 0};
+  const std::string relay_transport =
+      effective.relay_transport == TurnRelayTransport::kTcp
+          ? std::string{static_cast<char>(6), 0, 0, 0}
+          : std::string{static_cast<char>(17), 0, 0, 0};
 
   std::vector<std::uint8_t> request = stun_message(kTurnAllocate, txid.value());
   append_stun_attribute(&request, kStunAttrRequestedTransport,
                         relay_transport);
   finalize_stun(&request);
   auto response =
-      transport->request(request, txid.value(), options.timeout_ms);
+      transport->request(request, txid.value(), effective.timeout_ms);
   if (!response) return response.error();
 
   auto attributes = parse_stun_attributes(response.value().data.data(),
@@ -871,9 +1062,9 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
     }
     realm.assign(challenge_realm);
     nonce.assign(challenge_nonce);
-    key = long_term_key(options.username, realm, options.password);
+    key = long_term_key(effective.username, realm, effective.password);
     auto authenticated = turn_authenticated_request(
-        *transport, options, realm, nonce, key,
+        *transport, effective, realm, nonce, key,
         [&relay_transport](const std::array<std::uint8_t, 12>&) {
           TurnRequestSpec spec;
           spec.type = kTurnAllocate;
@@ -915,7 +1106,7 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
   TurnSession session;
   session.impl_ = std::make_unique<Impl>();
   session.impl_->transport = std::move(transport);
-  session.impl_->options = options;
+  session.impl_->options = effective;
   session.impl_->realm = realm;
   session.impl_->nonce = nonce;
   session.impl_->key = key;
@@ -923,7 +1114,8 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
   session.impl_->allocation.relayed = decode_stun_address(
       reinterpret_cast<const std::uint8_t*>(relayed.data()), true,
       response.value().data.data() + 8U);
-  session.impl_->allocation.username = options.username;
+  session.impl_->allocation.username = effective.username;
+  session.impl_->allocation.relay_transport = effective.relay_transport;
   session.impl_->allocation.expires_at_ms =
       now_ms() + std::min<std::int64_t>(lifetime, 86400) * 1000;
   return session;
@@ -975,6 +1167,9 @@ Result<void> TurnSession::bind_channel(const Endpoint& peer,
   if (!impl_ || !impl_->transport || !impl_->transport->open()) {
     return invalid_error(__func__, "TURN session is not open");
   }
+  if (impl_->allocation.relay_transport != TurnRelayTransport::kUdp) {
+    return invalid_error(__func__, "ChannelBind requires a UDP allocation");
+  }
   if (channel < 0x4000U || channel > 0x4FFFU) {
     return invalid_error(__func__, "TURN channel must be 0x4000..0x4fff");
   }
@@ -1015,6 +1210,9 @@ Result<void> TurnSession::send_to(const Endpoint& peer,
   if (!impl_ || !impl_->transport || !impl_->transport->open()) {
     return invalid_error(__func__, "TURN session is not open");
   }
+  if (impl_->allocation.relay_transport != TurnRelayTransport::kUdp) {
+    return invalid_error(__func__, "Send Indication requires a UDP allocation");
+  }
   auto random = foundation::secure_random_bytes(12U);
   if (!random || random.value().size() != 12U) {
     return io_error(__func__, "secure random returned a short transaction id");
@@ -1043,6 +1241,9 @@ Result<void> TurnSession::send_to(const Endpoint& peer,
 Result<std::optional<TurnData>> TurnSession::receive(int timeout_ms) {
   if (!impl_ || !impl_->transport || !impl_->transport->open()) {
     return invalid_error(__func__, "TURN session is not open");
+  }
+  if (impl_->allocation.relay_transport != TurnRelayTransport::kUdp) {
+    return invalid_error(__func__, "UDP relay receive requires a UDP allocation");
   }
   auto refreshed = ensure_fresh();
   if (!refreshed) return refreshed.error();
@@ -1125,6 +1326,111 @@ Result<void> TurnSession::ensure_fresh() {
       impl_->allocation.expires_at_ms - now_ms();
   if (remaining > margin * 1000) return {};
   return refresh(impl_->options.lifetime_seconds);
+}
+
+Result<std::unique_ptr<ByteChannel>> TurnSession::bind_tcp_connection(
+    std::uint32_t connection_id, const char* function) {
+  if (!impl_ || !impl_->transport || !impl_->transport->open()) {
+    return invalid_error(function, "TURN session is not open");
+  }
+  return bind_turn_data_connection(
+      impl_->allocation.server, impl_->options, impl_->realm, impl_->nonce,
+      impl_->key, connection_id, function);
+}
+
+Result<TurnTcpConnection> TurnSession::connect_tcp(const Endpoint& peer) {
+  if (!impl_ || !impl_->transport || !impl_->transport->open()) {
+    return invalid_error(__func__, "TURN session is not open");
+  }
+  if (impl_->allocation.relay_transport != TurnRelayTransport::kTcp) {
+    return invalid_error(__func__, "TCP relay requires a TCP allocation");
+  }
+  auto refreshed = ensure_fresh();
+  if (!refreshed) return refreshed.error();
+  if (encode_xor_address(peer, std::array<std::uint8_t, 12>{}).empty()) {
+    return invalid_error(__func__, "TURN Connect supports IPv4 or IPv6 peers");
+  }
+  auto response = turn_authenticated_request(
+      *impl_->transport, impl_->options, impl_->realm, impl_->nonce,
+      impl_->key,
+      [&peer](const std::array<std::uint8_t, 12>& txid) {
+        TurnRequestSpec spec;
+        spec.type = kTurnConnect;
+        const std::vector<std::uint8_t> address = encode_xor_address(peer, txid);
+        spec.attributes.emplace_back(
+            kStunAttrXorPeerAddress,
+            std::string(reinterpret_cast<const char*>(address.data()),
+                        address.size()));
+        return spec;
+      },
+      __func__);
+  if (!response) return response.error();
+  auto attributes = parse_stun_attributes(response.value().data.data(),
+                                          response.value().data.size());
+  if (!attributes) return attributes.error();
+  const std::string_view error =
+      find_stun_attribute(attributes.value(), kStunAttrErrorCode);
+  const int error_code = error.empty() ? 0 : parse_error_code(error);
+  if (response.value().type != kTurnConnectSuccess ||
+      !verify_message_integrity(response.value(), impl_->key)) {
+    return format_error(__func__, "TURN Connect was rejected with code " +
+                                      std::to_string(error_code));
+  }
+  const auto connection_id = parse_connection_id(
+      find_stun_attribute(attributes.value(), kStunAttrConnectionId));
+  if (!connection_id) {
+    return format_error(__func__, "TURN Connect response lacks CONNECTION-ID");
+  }
+  auto channel = bind_tcp_connection(*connection_id, __func__);
+  if (!channel) return channel.error();
+  TurnTcpConnection result;
+  result.peer = peer;
+  result.connection_id = *connection_id;
+  result.channel = std::move(channel).take();
+  return result;
+}
+
+Result<std::optional<TurnTcpConnection>> TurnSession::accept_tcp(
+    int timeout_ms) {
+  if (!impl_ || !impl_->transport || !impl_->transport->open()) {
+    return invalid_error(__func__, "TURN session is not open");
+  }
+  if (impl_->allocation.relay_transport != TurnRelayTransport::kTcp) {
+    return invalid_error(__func__, "TCP relay requires a TCP allocation");
+  }
+  auto refreshed = ensure_fresh();
+  if (!refreshed) return refreshed.error();
+  const std::int64_t deadline = now_ms() + std::max(1, timeout_ms);
+  while (now_ms() < deadline) {
+    const int remaining = static_cast<int>(
+        std::min<std::int64_t>(deadline - now_ms(), 60000));
+    auto frame = impl_->transport->wait_frame(remaining);
+    if (!frame) return frame.error();
+    if (!frame.value().has_value()) break;
+    const std::vector<std::uint8_t>& data = frame.value()->data;
+    if (!has_stun_magic(data.data(), data.size()) ||
+        read_u16(data.data()) != kTurnConnectionAttempt) {
+      continue;
+    }
+    auto attributes = parse_stun_attributes(data.data(), data.size());
+    if (!attributes) continue;
+    const auto connection_id = parse_connection_id(
+        find_stun_attribute(attributes.value(), kStunAttrConnectionId));
+    const std::string_view address =
+        find_stun_attribute(attributes.value(), kStunAttrXorPeerAddress);
+    if (!connection_id || address.size() < 8U) continue;
+    const Endpoint peer = decode_stun_address(
+        reinterpret_cast<const std::uint8_t*>(address.data()), true,
+        data.data() + 8U);
+    auto channel = bind_tcp_connection(*connection_id, __func__);
+    if (!channel) return channel.error();
+    TurnTcpConnection result;
+    result.peer = peer;
+    result.connection_id = *connection_id;
+    result.channel = std::move(channel).take();
+    return std::optional<TurnTcpConnection>(std::move(result));
+  }
+  return std::optional<TurnTcpConnection>{};
 }
 
 Result<NatBinding> discover_nat_binding(const Endpoint& stun_server,

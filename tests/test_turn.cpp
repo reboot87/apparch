@@ -13,7 +13,10 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -43,6 +46,8 @@ using apparch::platform::TlsChannel;
 using apparch::platform::TlsOptions;
 using apparch::platform::TurnClientTransport;
 using apparch::platform::TurnOptions;
+using apparch::platform::TurnRelayTransport;
+using apparch::platform::TurnTcpConnection;
 using apparch::platform::TurnSession;
 using apparch::platform::UdpSocket;
 
@@ -67,6 +72,12 @@ constexpr std::uint16_t kAttrRealm = 0x0014U;
 constexpr std::uint16_t kAttrNonce = 0x0015U;
 constexpr std::uint16_t kAttrXorRelayedAddress = 0x0016U;
 constexpr std::uint16_t kAttrRequestedTransport = 0x0019U;
+constexpr std::uint16_t kAttrConnectionId = 0x002AU;
+constexpr std::uint16_t kConnect = 0x000AU;
+constexpr std::uint16_t kConnectSuccess = 0x010AU;
+constexpr std::uint16_t kConnectionBind = 0x000BU;
+constexpr std::uint16_t kConnectionBindSuccess = 0x010BU;
+constexpr std::uint16_t kConnectionAttempt = 0x000CU;
 constexpr std::array<std::uint8_t, 4> kMagic{0x21U, 0x12U, 0xA4U, 0x42U};
 
 constexpr char kRealm[] = "example.org";
@@ -669,6 +680,391 @@ void exercise_turn_session(const Endpoint& server,
   APPARCH_CHECK(!state.transaction_id_reused.load());
 }
 
+// ---- RFC 6062 TCP allocation fake server ---------------------------------
+
+std::string connection_id_value(std::uint32_t id) {
+  std::string value(4U, '\0');
+  value[0] = static_cast<char>((id >> 24U) & 0xFFU);
+  value[1] = static_cast<char>((id >> 16U) & 0xFFU);
+  value[2] = static_cast<char>((id >> 8U) & 0xFFU);
+  value[3] = static_cast<char>(id & 0xFFU);
+  return value;
+}
+
+std::uint32_t decode_connection_id(std::string_view value) {
+  if (value.size() != 4U) return 0U;
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(value.data());
+  return (static_cast<std::uint32_t>(bytes[0]) << 24U) |
+         (static_cast<std::uint32_t>(bytes[1]) << 16U) |
+         (static_cast<std::uint32_t>(bytes[2]) << 8U) |
+         static_cast<std::uint32_t>(bytes[3]);
+}
+
+// Reads one STUN frame from a byte stream, returning nullopt on timeout and an
+// empty vector when the channel closed.
+std::optional<std::vector<std::uint8_t>> read_stun_frame(
+    ByteChannel& channel, std::vector<std::uint8_t>* buffer, int timeout_ms) {
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(std::max(1, timeout_ms));
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (buffer->size() >= 20U) {
+      if (std::memcmp(buffer->data() + 4U, kMagic.data(), kMagic.size()) != 0) {
+        buffer->erase(buffer->begin());
+        continue;
+      }
+      const std::size_t frame_size =
+          20U + ((read_u16(buffer->data() + 2U) + 3U) & ~std::size_t{3U});
+      if (buffer->size() >= frame_size) {
+        std::vector<std::uint8_t> frame(buffer->begin(),
+                                        buffer->begin() + frame_size);
+        buffer->erase(buffer->begin(), buffer->begin() + frame_size);
+        return frame;
+      }
+    }
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               deadline - std::chrono::steady_clock::now())
+                               .count();
+    if (remaining <= 0) break;
+    std::array<char, 4096> chunk{};
+    const IoResult received =
+        channel.receive(chunk.data(), chunk.size(),
+                        static_cast<int>(std::min<std::int64_t>(remaining, 200)));
+    if (received.status == IoStatus::kClosed) {
+      return std::vector<std::uint8_t>{};
+    }
+    if (received.status == IoStatus::kOk && received.bytes > 0U) {
+      buffer->insert(buffer->end(), chunk.data(),
+                     chunk.data() + received.bytes);
+    }
+  }
+  return std::nullopt;
+}
+
+void send_stun_frame(ByteChannel& channel, std::vector<std::uint8_t> frame) {
+  if (frame.size() >= 20U && (frame[0] & 0xC0U) == 0U) {
+    write_u16(frame.data() + 2U,
+              static_cast<std::uint16_t>(frame.size() - 20U));
+  }
+  const auto sent = channel.send(frame.data(), frame.size());
+  if (!sent.ok() || sent.value() != frame.size()) APPARCH_CHECK(false);
+}
+
+struct PendingTcpRelay {
+  std::unique_ptr<ByteChannel> peer;
+  Endpoint peer_endpoint;
+  std::string buffered;
+};
+
+struct TcpTurnState {
+  std::atomic<bool> done{false};
+  std::atomic<bool> allocate_requested_tcp{false};
+  std::atomic<bool> connect_authenticated{false};
+  std::atomic<bool> bind_authenticated{false};
+  std::atomic<bool> duplicate_rejected{false};
+  std::atomic<bool> failure_rejected{false};
+  std::atomic<bool> attempt_sent{false};
+  std::atomic<int> bind_count{0};
+  std::atomic<std::uint32_t> next_id{0x1001U};
+  std::atomic<ByteChannel*> control{nullptr};
+  std::mutex mutex;
+  std::map<std::uint32_t, std::unique_ptr<PendingTcpRelay>> pending;
+  std::set<std::string> connected_peers;
+  std::string permitted_ip;
+  std::string nonce = kFirstNonce;
+};
+
+std::string peer_ip(std::string_view xor_address_value) {
+  if (xor_address_value.size() < 8U || xor_address_value[1] != 1) return {};
+  const auto* bytes =
+      reinterpret_cast<const std::uint8_t*>(xor_address_value.data());
+  std::string ip;
+  for (std::size_t i = 0U; i < 4U; ++i) {
+    if (i > 0U) ip += '.';
+    ip += std::to_string(static_cast<unsigned>(bytes[4U + i] ^ kMagic[i]));
+  }
+  return ip;
+}
+
+void pump_raw(ByteChannel& from, ByteChannel& to, std::string prefix,
+              std::atomic<bool>& stop, const std::atomic<bool>& done) {
+  if (!prefix.empty()) {
+    const auto sent = to.send(prefix.data(), prefix.size());
+    if (!sent.ok()) {
+      stop.store(true);
+      to.close();
+      return;
+    }
+  }
+  std::array<char, 4096> chunk{};
+  while (!stop.load() && !done.load()) {
+    const IoResult received = from.receive(chunk.data(), chunk.size(), 50);
+    if (received.status == IoStatus::kClosed) break;
+    if (received.status == IoStatus::kOk && received.bytes > 0U) {
+      const auto sent = to.send(chunk.data(), received.bytes);
+      if (!sent.ok()) break;
+    }
+  }
+  stop.store(true);
+  from.close();
+  to.close();
+}
+
+void handle_tcp_data_connection(ByteChannel& data, TcpTurnState& state) {
+  std::vector<std::uint8_t> buffer;
+  auto frame = read_stun_frame(data, &buffer, 1500);
+  if (!frame || frame->empty()) return;
+  const auto* bytes = frame->data();
+  const std::vector<Attribute> list = attributes(bytes, frame->size());
+  const std::string_view connection_id = find(list, kAttrConnectionId);
+  const std::string key = long_term_key();
+  if (read_u16(bytes) != kConnectionBind ||
+      decode_connection_id(connection_id) == 0U ||
+      !verify(bytes, frame->size(), list, key) ||
+      !has_credentials(list, state.nonce)) {
+    std::vector<std::uint8_t> response =
+        message(0x010BU, std::array<std::uint8_t, 12>{});
+    append_attribute(&response, kAttrErrorCode, error_code(400, "Bad Request"));
+    send_stun_frame(data, response);
+    return;
+  }
+  std::array<std::uint8_t, 12> txid{};
+  std::copy(bytes + 8U, bytes + 20U, txid.begin());
+  state.bind_authenticated.store(true);
+  std::uint32_t id = decode_connection_id(connection_id);
+  std::unique_ptr<PendingTcpRelay> pending;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    auto it = state.pending.find(id);
+    if (it == state.pending.end()) {
+      std::vector<std::uint8_t> response = message(0x010BU, txid);
+      append_attribute(&response, kAttrErrorCode,
+                       error_code(400, "Bad Request"));
+      send_stun_frame(data, response);
+      return;
+    }
+    pending = std::move(it->second);
+    state.pending.erase(it);
+  }
+  state.bind_count.fetch_add(1);
+  std::vector<std::uint8_t> response =
+      message(kConnectionBindSuccess, txid);
+  sign(&response, key);
+  send_stun_frame(data, response);
+
+  std::string data_prefix(reinterpret_cast<const char*>(buffer.data()),
+                          buffer.size());
+  std::atomic<bool> stop{false};
+  std::thread client_to_peer([&] {
+    pump_raw(data, *pending->peer, data_prefix, stop, state.done);
+  });
+  std::thread peer_to_client([&] {
+    pump_raw(*pending->peer, data, pending->buffered, stop, state.done);
+  });
+  client_to_peer.join();
+  peer_to_client.join();
+}
+
+void serve_tcp_turn_control(ByteChannel& control, const Endpoint& relayed,
+                            TcpTurnState& state) {
+  std::vector<std::uint8_t> buffer;
+  const std::string key = long_term_key();
+  while (!state.done.load()) {
+    auto frame = read_stun_frame(control, &buffer, 100);
+    if (!frame || frame->empty()) continue;
+    const auto* bytes = frame->data();
+    const std::uint16_t type = read_u16(bytes);
+    std::array<std::uint8_t, 12> txid{};
+    std::copy(bytes + 8U, bytes + 20U, txid.begin());
+    const std::vector<Attribute> list = attributes(bytes, frame->size());
+
+    if (type == kAllocate) {
+      if (integrity_offset(list) == 0U) {
+        std::vector<std::uint8_t> response = message(0x0113U, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(401, "Unauthorized"));
+        append_attribute(&response, kAttrRealm, kRealm);
+        append_attribute(&response, kAttrNonce, state.nonce);
+        send_stun_frame(control, response);
+        continue;
+      }
+      const std::string_view transport = find(list, kAttrRequestedTransport);
+      if (!verify(bytes, frame->size(), list, key) ||
+          !has_credentials(list, state.nonce) || transport.size() < 4U ||
+          static_cast<std::uint8_t>(transport[0]) != 6U) {
+        std::vector<std::uint8_t> response = message(0x0113U, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(442, "Unsupported Transport Protocol"));
+        send_stun_frame(control, response);
+        continue;
+      }
+      state.allocate_requested_tcp.store(true);
+      std::vector<std::uint8_t> response = message(kAllocateSuccess, txid);
+      append_attribute(&response, kAttrXorRelayedAddress,
+                       xor_address(relayed, txid));
+      append_attribute(&response, kAttrLifetime, lifetime_attribute(600U));
+      append_attribute(&response, kAttrRealm, kRealm);
+      append_attribute(&response, kAttrNonce, state.nonce);
+      sign(&response, key);
+      send_stun_frame(control, response);
+      continue;
+    }
+
+    if (type == kCreatePermission) {
+      const std::string_view peer = find(list, kAttrXorPeerAddress);
+      if (!verify(bytes, frame->size(), list, key) ||
+          !has_credentials(list, state.nonce) || peer.size() < 8U) {
+        std::vector<std::uint8_t> response = message(0x0118U, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(400, "Bad Request"));
+        send_stun_frame(control, response);
+        continue;
+      }
+      {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.permitted_ip = peer_ip(peer);
+      }
+      std::vector<std::uint8_t> response =
+          message(kCreatePermissionSuccess, txid);
+      sign(&response, key);
+      send_stun_frame(control, response);
+      continue;
+    }
+
+    if (type == kConnect) {
+      const std::string_view peer = find(list, kAttrXorPeerAddress);
+      if (!verify(bytes, frame->size(), list, key) ||
+          !has_credentials(list, state.nonce) || peer.size() < 8U) {
+        std::vector<std::uint8_t> response = message(0x010AU, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(400, "Bad Request"));
+        send_stun_frame(control, response);
+        continue;
+      }
+      state.connect_authenticated.store(true);
+      const std::string ip = peer_ip(peer);
+      const Endpoint peer_endpoint = decode_xor_address(peer, bytes + 8U);
+      const std::string peer_key =
+          peer_endpoint.host + ":" + std::to_string(peer_endpoint.port);
+      {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.connected_peers.count(peer_key) != 0U) {
+          state.duplicate_rejected.store(true);
+          std::vector<std::uint8_t> response = message(0x010AU, txid);
+          append_attribute(&response, kAttrErrorCode,
+                           error_code(446, "Connection Already Exists"));
+          send_stun_frame(control, response);
+          continue;
+        }
+      }
+      // Sentinel peer that fails immediately (avoids OS connect-backoff races).
+      std::unique_ptr<TcpConnection> connected;
+      if (peer_endpoint.host != "203.0.113.99") {
+        auto attempt = tcp_connect(peer_endpoint, 1000);
+        if (attempt.ok()) connected = std::move(attempt).take();
+      }
+      if (!connected) {
+        state.failure_rejected.store(true);
+        std::vector<std::uint8_t> response = message(0x010AU, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(447, "Connection Timeout or Failure"));
+        send_stun_frame(control, response);
+        continue;
+      }
+      const std::uint32_t id = state.next_id.fetch_add(1);
+      {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.connected_peers.insert(peer_key);
+        auto pending = std::make_unique<PendingTcpRelay>();
+        pending->peer = std::move(connected);
+        pending->peer_endpoint = peer_endpoint;
+        state.pending[id] = std::move(pending);
+      }
+      std::vector<std::uint8_t> response = message(kConnectSuccess, txid);
+      append_attribute(&response, kAttrConnectionId,
+                       connection_id_value(id));
+      sign(&response, key);
+      send_stun_frame(control, response);
+      continue;
+    }
+
+    if (type == kRefresh) {
+      if (!verify(bytes, frame->size(), list, key) ||
+          !has_credentials(list, state.nonce)) {
+        std::vector<std::uint8_t> response = message(0x0114U, txid);
+        append_attribute(&response, kAttrErrorCode,
+                         error_code(400, "Bad Request"));
+        send_stun_frame(control, response);
+        continue;
+      }
+      std::vector<std::uint8_t> response = message(kRefreshSuccess, txid);
+      append_attribute(&response, kAttrLifetime, lifetime_attribute(300U));
+      sign(&response, key);
+      send_stun_frame(control, response);
+      continue;
+    }
+  }
+}
+
+// Owns the listener accept loop and all per-connection worker threads.
+struct TcpTurnServer {
+  TcpTurnState state;
+  std::thread accept_thread;
+  std::vector<std::thread> workers;
+
+  void start(TcpListener& listener, const Endpoint& relayed, bool use_tls) {
+    accept_thread = std::thread([&] {
+      bool first = true;
+      while (!state.done.load()) {
+        auto accepted = listener.accept(100);
+        if (accepted.status != AcceptStatus::kAccepted) continue;
+        std::unique_ptr<ByteChannel> transport =
+            std::move(accepted.connection);
+        if (use_tls) {
+          auto wrapped =
+              apparch::platform::tls_wrap_server(std::move(transport),
+                                                 test_tls_options());
+          if (!wrapped.ok()) continue;
+          transport = std::move(wrapped).take();
+        }
+        if (first) {
+          first = false;
+          state.control.store(transport.get());
+          workers.emplace_back([&, owned = std::move(transport)] {
+            serve_tcp_turn_control(*owned, relayed, state);
+          });
+        } else {
+          ByteChannel* raw = transport.get();
+          workers.emplace_back([&, owned = std::move(transport)] {
+            handle_tcp_data_connection(*raw, state);
+          });
+        }
+      }
+    });
+  }
+
+  ~TcpTurnServer() {
+    state.done.store(true);
+    state.control.store(nullptr);
+    if (accept_thread.joinable()) accept_thread.join();
+    for (auto& worker : workers) {
+      if (worker.joinable()) worker.join();
+    }
+  }
+};
+
+// Echoes everything received on one end back to the sender.
+void echo_loop(ByteChannel& channel, std::atomic<bool>& done) {
+  std::array<char, 1024> buffer{};
+  while (!done.load()) {
+    const IoResult received = channel.receive(buffer.data(), buffer.size(), 50);
+    if (received.status == IoStatus::kClosed) break;
+    if (received.status == IoStatus::kOk && received.bytes > 0U) {
+      const auto sent = channel.send(buffer.data(), received.bytes);
+      if (!sent.ok()) break;
+    }
+  }
+}
+
 }  // namespace
 
 APPARCH_TEST_CASE("TURN client relays indications and channel data") {
@@ -856,4 +1252,246 @@ APPARCH_TEST_CASE("TURN client rejects missing credentials") {
   TurnOptions options;
   auto missing = TurnSession::allocate({"127.0.0.1", 3478U}, options);
   APPARCH_CHECK(!missing.ok());
+}
+
+APPARCH_TEST_CASE("TURN TCP relay allocates a TCP connection and relays data") {
+  auto listener = TcpListener::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(listener.ok());
+  if (!listener.ok()) return;
+  auto peer_listener = TcpListener::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(peer_listener.ok());
+  if (!peer_listener.ok()) return;
+  const Endpoint relayed{"198.51.100.10", 50002U};
+  TcpTurnServer server;
+  server.start(*listener.value(), relayed, false);
+
+  std::atomic<bool> echo_done{false};
+  std::thread echo_thread([&] {
+    auto accepted = peer_listener.value()->accept(2000);
+    if (accepted.status != AcceptStatus::kAccepted) return;
+    echo_loop(*accepted.connection, echo_done);
+  });
+
+  TurnOptions options;
+  options.username = kUsername;
+  options.password = kPassword;
+  options.timeout_ms = 1000;
+  options.client_transport = TurnClientTransport::kTcp;
+  options.relay_transport = TurnRelayTransport::kTcp;
+  auto allocated = TurnSession::allocate({"127.0.0.1", listener.value()->port()},
+                                         options);
+  APPARCH_CHECK(allocated.ok());
+  if (!allocated.ok()) return;
+  TurnSession session = std::move(allocated).take();
+  APPARCH_CHECK_EQ(session.allocation().relayed.host, relayed.host);
+  APPARCH_CHECK_EQ(session.allocation().relayed.port, relayed.port);
+  APPARCH_CHECK(server.state.allocate_requested_tcp.load());
+
+  const Endpoint peer{"127.0.0.1", peer_listener.value()->port()};
+  auto connected = session.connect_tcp(peer);
+  APPARCH_CHECK(connected.ok());
+  if (!connected.ok()) return;
+  TurnTcpConnection connection = std::move(connected).take();
+  APPARCH_CHECK(connection.connection_id != 0U);
+  APPARCH_CHECK_EQ(connection.peer.host, peer.host);
+  APPARCH_CHECK_EQ(connection.peer.port, peer.port);
+  APPARCH_CHECK(server.state.connect_authenticated.load());
+  APPARCH_CHECK(server.state.bind_authenticated.load());
+  APPARCH_CHECK_EQ(server.state.bind_count.load(), 1);
+
+  APPARCH_CHECK(connection.channel->send("tcp-relay-ping", 14U).ok());
+  std::array<char, 64> echo{};
+  IoResult received = connection.channel->receive(echo.data(), echo.size(), 1000);
+  APPARCH_CHECK_EQ(received.status, IoStatus::kOk);
+  APPARCH_CHECK_EQ(std::string(echo.data(), received.bytes),
+                   std::string("tcp-relay-ping"));
+
+  // 446 Connection Already Exists for the same peer.
+  APPARCH_CHECK(!session.connect_tcp(peer).ok());
+  APPARCH_CHECK(server.state.duplicate_rejected.load());
+  // 447 Connection Timeout or Failure for an unreachable peer.
+  APPARCH_CHECK(!session.connect_tcp({"203.0.113.99", 9U}).ok());
+  APPARCH_CHECK(server.state.failure_rejected.load());
+  // UDP-only API is rejected on a TCP allocation.
+  APPARCH_CHECK(!session.send_to(peer, "no").ok());
+  APPARCH_CHECK(!session.bind_channel(peer, 0x4001U).ok());
+  APPARCH_CHECK(!session.receive(10).ok());
+  APPARCH_CHECK(session.refresh(300).ok());
+
+  echo_done.store(true);
+  connection.channel->close();
+  echo_thread.join();
+}
+
+APPARCH_TEST_CASE("TURN TCP relay over TLS wraps both control and data") {
+  if (!apparch::platform::tls_available()) return;
+  auto listener = TcpListener::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(listener.ok());
+  if (!listener.ok()) return;
+  auto peer_listener = TcpListener::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(peer_listener.ok());
+  if (!peer_listener.ok()) return;
+  const Endpoint relayed{"198.51.100.10", 50003U};
+  TcpTurnServer server;
+  server.start(*listener.value(), relayed, true);
+
+  std::atomic<bool> echo_done{false};
+  std::thread echo_thread([&] {
+    auto accepted = peer_listener.value()->accept(2000);
+    if (accepted.status != AcceptStatus::kAccepted) return;
+    echo_loop(*accepted.connection, echo_done);
+  });
+
+  TurnOptions options;
+  options.username = kUsername;
+  options.password = kPassword;
+  options.timeout_ms = 1500;
+  options.client_transport = TurnClientTransport::kTls;
+  options.relay_transport = TurnRelayTransport::kTcp;
+  options.tls = test_tls_options();
+  auto allocated = TurnSession::allocate({"127.0.0.1", listener.value()->port()},
+                                         options);
+  APPARCH_CHECK(allocated.ok());
+  if (!allocated.ok()) return;
+  TurnSession session = std::move(allocated).take();
+  APPARCH_CHECK(server.state.allocate_requested_tcp.load());
+
+  const Endpoint peer{"127.0.0.1", peer_listener.value()->port()};
+  auto connected = session.connect_tcp(peer);
+  APPARCH_CHECK(connected.ok());
+  if (!connected.ok()) return;
+  TurnTcpConnection connection = std::move(connected).take();
+  APPARCH_CHECK(connection.channel->send("tls-relay", 9U).ok());
+  std::array<char, 64> echo{};
+  IoResult received = connection.channel->receive(echo.data(), echo.size(), 1000);
+  APPARCH_CHECK_EQ(received.status, IoStatus::kOk);
+  APPARCH_CHECK_EQ(std::string(echo.data(), received.bytes),
+                   std::string("tls-relay"));
+  APPARCH_CHECK_EQ(server.state.bind_count.load(), 1);
+
+  echo_done.store(true);
+  connection.channel->close();
+  echo_thread.join();
+}
+
+APPARCH_TEST_CASE("TURN TCP relay accepts an incoming ConnectionAttempt") {
+  auto listener = TcpListener::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(listener.ok());
+  if (!listener.ok()) return;
+  auto relayed_listener = TcpListener::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(relayed_listener.ok());
+  if (!relayed_listener.ok()) return;
+  const Endpoint relayed{"127.0.0.1", relayed_listener.value()->port()};
+  TcpTurnServer server;
+  server.start(*listener.value(), relayed, false);
+
+  TurnOptions options;
+  options.username = kUsername;
+  options.password = kPassword;
+  options.timeout_ms = 1000;
+  options.client_transport = TurnClientTransport::kTcp;
+  options.relay_transport = TurnRelayTransport::kTcp;
+  auto allocated = TurnSession::allocate({"127.0.0.1", listener.value()->port()},
+                                         options);
+  APPARCH_CHECK(allocated.ok());
+  if (!allocated.ok()) return;
+  TurnSession session = std::move(allocated).take();
+  APPARCH_CHECK(session.allow_peer({"127.0.0.1", 12345U}).ok());
+
+  std::atomic<bool> incoming_done{false};
+  std::thread incoming_thread([&] {
+    auto accepted = relayed_listener.value()->accept(2000);
+    if (accepted.status != AcceptStatus::kAccepted) return;
+    auto* peer = static_cast<TcpConnection*>(accepted.connection.get());
+    const Endpoint peer_endpoint = peer->local();
+    ByteChannel* control = nullptr;
+    for (int i = 0; i < 100 && control == nullptr; ++i) {
+      control = server.state.control.load();
+      if (control == nullptr) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    }
+    if (control == nullptr) return;
+    const std::uint32_t id = 0xCAFEBABEU;
+    auto pending = std::make_unique<PendingTcpRelay>();
+    pending->peer = std::move(accepted.connection);
+    pending->peer_endpoint = peer_endpoint;
+    // Peer sends data before ConnectionBind; the server must buffer it.
+    std::array<char, 64> early{};
+    const IoResult early_read =
+        pending->peer->receive(early.data(), early.size(), 150);
+    if (early_read.status == IoStatus::kOk && early_read.bytes > 0U) {
+      pending->buffered.assign(early.data(), early_read.bytes);
+    }
+    {
+      std::lock_guard<std::mutex> lock(server.state.mutex);
+      server.state.pending[id] = std::move(pending);
+    }
+    const std::array<std::uint8_t, 12> zero_txid{};
+    std::vector<std::uint8_t> indication =
+        message(kConnectionAttempt, zero_txid);
+    append_attribute(&indication, kAttrConnectionId,
+                     connection_id_value(id));
+    append_attribute(&indication, kAttrXorPeerAddress,
+                     xor_address(peer_endpoint, zero_txid));
+    send_stun_frame(*control, indication);
+    server.state.attempt_sent.store(true);
+    // Once bound, handle_tcp_data_connection owns the relay.
+    while (!incoming_done.load() && !server.state.done.load()) {
+      bool bound = false;
+      {
+        std::lock_guard<std::mutex> lock(server.state.mutex);
+        bound = server.state.pending.find(id) == server.state.pending.end();
+      }
+      if (bound) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  });
+
+  auto peer_connection = apparch::platform::tcp_connect(relayed, 1000);
+  APPARCH_CHECK(peer_connection.ok());
+  if (!peer_connection.ok()) return;
+  APPARCH_CHECK(peer_connection.value()->send("hello-from-peer", 15U).ok());
+
+  auto accepted = session.accept_tcp(2000);
+  APPARCH_CHECK(accepted.ok());
+  if (!accepted.ok()) return;
+  APPARCH_CHECK(accepted.value().has_value());
+  if (!accepted.value().has_value()) return;
+  TurnTcpConnection connection = std::move(accepted.value().value());
+  APPARCH_CHECK(server.state.attempt_sent.load());
+  APPARCH_CHECK_EQ(connection.connection_id, static_cast<std::uint32_t>(0xCAFEBABEU));
+  APPARCH_CHECK_EQ(connection.peer.host, std::string("127.0.0.1"));
+  APPARCH_CHECK_EQ(server.state.bind_count.load(), 1);
+
+  std::array<char, 64> buffer{};
+  IoResult early = connection.channel->receive(buffer.data(), buffer.size(), 1000);
+  APPARCH_CHECK_EQ(early.status, IoStatus::kOk);
+  APPARCH_CHECK_EQ(std::string(buffer.data(), early.bytes),
+                   std::string("hello-from-peer"));
+  APPARCH_CHECK(connection.channel->send("hello-from-client", 17U).ok());
+  IoResult reply = peer_connection.value()->receive(buffer.data(),
+                                                    buffer.size(), 1000);
+  APPARCH_CHECK_EQ(reply.status, IoStatus::kOk);
+  APPARCH_CHECK_EQ(std::string(buffer.data(), reply.bytes),
+                   std::string("hello-from-client"));
+
+  // With nothing pending, accept_tcp reports a timeout rather than an error.
+  auto idle = session.accept_tcp(50);
+  APPARCH_CHECK(idle.ok());
+  if (idle.ok()) APPARCH_CHECK(!idle.value().has_value());
+
+  incoming_done.store(true);
+  connection.channel->close();
+  incoming_thread.join();
+}
+
+APPARCH_TEST_CASE("TURN TCP relay rejects a UDP control connection") {
+  TurnOptions options;
+  options.username = kUsername;
+  options.password = kPassword;
+  options.client_transport = TurnClientTransport::kUdp;
+  options.relay_transport = TurnRelayTransport::kTcp;
+  auto allocated = TurnSession::allocate({"127.0.0.1", 3478U}, options);
+  APPARCH_CHECK(!allocated.ok());
 }

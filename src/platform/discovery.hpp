@@ -37,9 +37,13 @@ struct NatBinding {
 foundation::Result<NatBinding> discover_nat_binding(
     const Endpoint& stun_server, int timeout_ms);
 
-// Transport used between the TURN client and the TURN server. The relay hop
-// from the server to peers stays UDP in all cases (RFC 8656 §3.1).
+// Transport used between the TURN client and the TURN server.
 enum class TurnClientTransport { kUdp, kTcp, kTls, kDtls };
+
+// Transport allocated on the TURN server for the server-to-peer relay hop.
+// kUdp is RFC 8656; kTcp is the RFC 6062 TCP allocation extension and
+// requires a TCP or TLS control connection.
+enum class TurnRelayTransport { kUdp, kTcp };
 
 struct TurnOptions {
   std::string username;
@@ -48,6 +52,10 @@ struct TurnOptions {
   std::int64_t lifetime_seconds = 600;
   // Client-to-server transport. Defaults to UDP for backward compatibility.
   TurnClientTransport client_transport = TurnClientTransport::kUdp;
+  // Relayed transport to allocate. Defaults to UDP (RFC 8656); kTcp requests
+  // an RFC 6062 TCP allocation, which requires client_transport to be kTcp or
+  // kTls.
+  TurnRelayTransport relay_transport = TurnRelayTransport::kUdp;
   // TLS-over-TCP options used when client_transport is kTls. The caller should
   // normally set server_name and the trust anchors; verify_peer defaults on.
   TlsOptions tls;
@@ -65,6 +73,7 @@ struct TurnAllocation {
   Endpoint relayed;
   std::string username;
   std::int64_t expires_at_ms = 0;  // steady-clock deadline
+  TurnRelayTransport relay_transport = TurnRelayTransport::kUdp;
 };
 
 struct TurnData {
@@ -72,17 +81,31 @@ struct TurnData {
   std::string payload;
 };
 
-// Minimal RFC 8656 TURN client. The client-to-server leg can use UDP, TCP,
-// TLS-over-TCP or DTLS-over-UDP (TurnOptions::client_transport); the
-// server-to-peer relay leg is always UDP. Long-term credentials,
-// CreatePermission, ChannelBind, Send/Data Indications and ChannelData are
-// implemented; peers may be IPv4 or IPv6 literals. Over TCP/TLS, STUN messages
-// are delimited by their own message length and ChannelData is padded to a
-// multiple of four bytes as required by RFC 8656 §12.5. Send Indications are
-// unauthenticated by design, so peers must secure application payloads
-// themselves. Automatic renewal is opportunistic (checked on each operation,
-// no background thread). TCP relay (RFC 6062) and automatic expiry-driven
-// re-allocation are not implemented.
+// One bound RFC 6062 client data connection. Once ConnectionBind succeeds the
+// channel carries raw application bytes with no STUN framing; closing it closes
+// the corresponding peer data connection on the TURN server.
+struct TurnTcpConnection {
+  Endpoint peer;
+  std::uint32_t connection_id = 0;
+  std::unique_ptr<ByteChannel> channel;
+};
+
+// Minimal RFC 8656 TURN client with the RFC 6062 TCP allocation extension.
+// The client-to-server leg can use UDP, TCP, TLS-over-TCP or DTLS-over-UDP
+// (TurnOptions::client_transport); the server-to-peer relay leg is UDP by
+// default or TCP when TurnOptions::relay_transport is kTcp. Long-term
+// credentials, CreatePermission, ChannelBind, Send/Data Indications and
+// ChannelData are implemented for UDP allocations; peers may be IPv4 or IPv6
+// literals. Over TCP/TLS, STUN messages are delimited by their own message
+// length and ChannelData is padded to a multiple of four bytes as required by
+// RFC 8656 §12.5. Send Indications are unauthenticated by design, so peers
+// must secure application payloads themselves. Automatic renewal is
+// opportunistic (checked on each operation, no background thread). TCP relay
+// uses Connect / ConnectionBind / ConnectionAttempt over a separate data
+// connection per peer and requires a TCP or TLS control connection; incoming
+// connections require a CreatePermission for the peer IP. Automatic
+// expiry-driven re-allocation and unsolicited ConnectionAttempt demultiplexing
+// alongside UDP relay traffic are not implemented.
 class TurnSession final {
  public:
   ~TurnSession();
@@ -93,9 +116,10 @@ class TurnSession final {
                                                   const TurnOptions& options);
 
   const TurnAllocation& allocation() const;
-  // Installs a short-term peer permission. bind_channel() and send_to() call
-  // this automatically, so callers only need it when expecting unsolicited
-  // Data Indications from a peer before sending anything to that peer.
+  // Installs a short-term peer permission (CreatePermission). bind_channel()
+  // and send_to() call this automatically, so callers only need it when
+  // expecting unsolicited Data Indications from a peer before sending anything
+  // to that peer, or when accepting incoming RFC 6062 TCP connections from it.
   foundation::Result<void> allow_peer(const Endpoint& peer);
   foundation::Result<void> bind_channel(const Endpoint& peer,
                                         std::uint16_t channel);
@@ -104,10 +128,24 @@ class TurnSession final {
   foundation::Result<std::optional<TurnData>> receive(int timeout_ms);
   foundation::Result<void> refresh(std::int64_t lifetime_seconds);
 
+  // RFC 6062 TCP relay, valid only for TCP allocations. connect_tcp() sends
+  // Connect on the control connection and binds a fresh client data connection
+  // with ConnectionBind; the returned channel carries raw application bytes.
+  foundation::Result<TurnTcpConnection> connect_tcp(const Endpoint& peer);
+  // Waits on the control connection for a ConnectionAttempt indication from a
+  // peer with an installed permission, then binds a client data connection.
+  // Returns nullopt on timeout.
+  foundation::Result<std::optional<TurnTcpConnection>> accept_tcp(
+      int timeout_ms);
+
  private:
   TurnSession();
   // Refreshes the allocation if it is within the configured margin of expiry.
   foundation::Result<void> ensure_fresh();
+  // Opens a new client data connection and completes the ConnectionBind
+  // handshake for `connection_id`.
+  foundation::Result<std::unique_ptr<ByteChannel>> bind_tcp_connection(
+      std::uint32_t connection_id, const char* function);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
