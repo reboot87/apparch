@@ -1,0 +1,209 @@
+#pragma once
+
+// Minimal RFC 9000 QUIC framing and a caller-driven connection state machine.
+//
+// Built on the zero-dependency RFC 9001 packet protection in quic_crypto.hpp.
+// Traffic keys are supplied explicitly by the caller (from any TLS 1.3 stack or
+// from a test fixture); no TLS handshake is performed here. The connection is
+// driven by feeding protected datagrams into receive_packet() and pulling
+// protected datagrams out of send_stream()/take_ack()/retransmit(). There is no
+// background thread, socket, congestion controller or loss detector beyond a
+// simple RTO retransmission of unacknowledged STREAM frames.
+//
+// Boundaries: no TLS 1.3 / QUIC handshake integration, no packet coalescing,
+// no Retry/Version Negotiation, no connection migration, no ECN, no BBR/CUBIC
+// congestion control, no DATAGRAM frames and no multi-path scheduling.
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "foundation/core/result.hpp"
+#include "platform/quic_crypto.hpp"
+
+namespace apparch::platform {
+
+// RFC 9000 section 16 variable-length integers (1, 2, 4 or 8 bytes).
+foundation::Result<std::string> quic_encode_varint(std::uint64_t value);
+foundation::Result<std::pair<std::uint64_t, std::size_t>> quic_decode_varint(
+    std::string_view data);
+
+// RFC 9000 section 19 frame types.
+enum class QuicFrameType : std::uint64_t {
+  kPadding = 0x00,
+  kPing = 0x01,
+  kAck = 0x02,
+  kAckEcn = 0x03,
+  kResetStream = 0x04,
+  kStopSending = 0x05,
+  kCrypto = 0x06,
+  kNewToken = 0x07,
+  kStream = 0x08,  // 0x08..0x0f with OFF/LEN/FIN bits
+  kMaxData = 0x10,
+  kMaxStreamData = 0x11,
+  kMaxStreams = 0x12,  // 0x12 (bidi) / 0x13 (uni)
+  kDataBlocked = 0x14,
+  kStreamDataBlocked = 0x15,
+  kStreamsBlocked = 0x16,
+  kNewConnectionId = 0x18,
+  kRetireConnectionId = 0x19,
+  kPathChallenge = 0x1A,
+  kPathResponse = 0x1B,
+  kConnectionClose = 0x1C,  // 0x1c (transport) / 0x1d (application)
+  kHandshakeDone = 0x1E,
+};
+
+constexpr std::uint8_t kQuicStreamBitOff = 0x04;
+constexpr std::uint8_t kQuicStreamBitLen = 0x02;
+constexpr std::uint8_t kQuicStreamBitFin = 0x01;
+
+struct QuicAckRange {
+  std::uint64_t largest = 0;
+  std::uint64_t gap = 0;
+  std::uint64_t ack_range_length = 0;
+};
+
+struct QuicFrame {
+  std::uint64_t type = 0;  // full frame type (STREAM includes flag bits)
+  std::uint64_t stream_id = 0;
+  std::uint64_t offset = 0;
+  bool fin = false;
+  std::uint64_t largest_ack = 0;
+  std::uint64_t ack_delay = 0;
+  std::vector<QuicAckRange> ack_ranges;
+  std::string data;  // STREAM / CRYPTO / CONNECTION_CLOSE reason / NEW_TOKEN
+  std::uint64_t value = 0;       // MAX_DATA / MAX_STREAM_DATA / MAX_STREAMS
+  std::uint64_t error_code = 0;  // CONNECTION_CLOSE / RESET_STREAM
+  std::uint64_t frame_type_violated = 0;
+};
+
+foundation::Result<std::string> quic_encode_frame(const QuicFrame& frame);
+foundation::Result<std::vector<QuicFrame>> quic_decode_frames(
+    std::string_view payload);
+
+// RFC 9000 section 17 packet header.
+enum class QuicLongPacketType : std::uint8_t {
+  kInitial = 0,
+  kZeroRtt = 1,
+  kHandshake = 2,
+  kRetry = 3,
+};
+
+struct QuicHeader {
+  bool long_header = true;
+  QuicLongPacketType long_type = QuicLongPacketType::kInitial;
+  std::uint32_t version = kQuicVersion1;
+  std::string dcid;
+  std::string scid;
+  std::string token;
+  std::uint64_t packet_number = 0;
+};
+
+// Encodes a plaintext header (including the packet number of `pn_length`
+// bytes) and returns it together with the packet number offset. For long
+// headers, `payload_length` is the plaintext frame payload size (the AEAD tag
+// of 16 bytes is added automatically to the Length field).
+struct QuicEncodedHeader {
+  std::string bytes;
+  std::size_t pn_offset = 0;
+  std::size_t pn_length = 0;
+};
+foundation::Result<QuicEncodedHeader> quic_encode_header(
+    const QuicHeader& header, std::size_t pn_length,
+    std::size_t payload_length = 0U);
+
+// Computes the packet number offset of a protected packet from its cleartext
+// prefix (`dcid_length` is required for short-header packets).
+foundation::Result<std::size_t> quic_packet_pn_offset(
+    std::string_view protected_packet, std::size_t dcid_length);
+
+struct QuicDecodedPacket {
+  QuicHeader header;
+  std::string payload;
+  std::uint64_t packet_number = 0;
+};
+// Encodes `header` and protects `payload` into a single datagram.
+foundation::Result<std::string> quic_protect(
+    const QuicKeys& keys, const QuicHeader& header, std::size_t pn_length,
+    std::string_view payload);
+foundation::Result<QuicDecodedPacket> quic_unprotect(
+    const QuicKeys& keys, std::string_view protected_packet,
+    std::size_t dcid_length, std::uint64_t largest_acknowledged);
+
+struct QuicConnectionOptions {
+  bool is_server = false;
+  // `dcid` is written into outgoing short headers (the peer's SCID).
+  // `scid` is our own connection ID; its length is used to locate the packet
+  // number in incoming short headers (the peer echoes it as DCID).
+  std::string dcid;
+  std::string scid;
+  QuicKeys read_keys;
+  QuicKeys write_keys;
+  std::uint64_t peer_max_data = 65535U;
+  std::uint64_t peer_max_stream_data = 65535U;
+  std::uint64_t max_data = 65535U;
+  std::uint64_t max_stream_data = 65535U;
+  std::size_t max_packet_payload = 1200U;
+  std::int64_t rto_ms = 200;
+};
+
+struct QuicStreamData {
+  std::uint64_t stream_id = 0;
+  std::string data;
+  bool fin = false;
+};
+
+// A caller-driven single-encryption-level QUIC connection. One instance
+// carries a single set of read/write keys; key updates or handshake levels are
+// handled by creating/switching connections at the caller.
+class QuicConnection final {
+ public:
+  QuicConnection();
+  ~QuicConnection();
+
+  QuicConnection(const QuicConnection&) = delete;
+  QuicConnection& operator=(const QuicConnection&) = delete;
+  QuicConnection(QuicConnection&&) noexcept;
+  QuicConnection& operator=(QuicConnection&&) noexcept;
+
+  static foundation::Result<QuicConnection> create(
+      QuicConnectionOptions options);
+
+  // Sends `data` on `stream_id` as one or more STREAM frames, each wrapped in
+  // a protected QUIC packet. Returns the datagrams to write to the UDP socket.
+  foundation::Result<std::vector<std::string>> send_stream(
+      std::uint64_t stream_id, std::string_view data, bool fin = false);
+
+  // Feeds one protected datagram, decrypting it and processing its frames.
+  // Returns the number of frames processed.
+  foundation::Result<std::size_t> receive_packet(std::string_view packet);
+
+  // Returns reassembled bytes for `stream_id` (removing them from the buffer).
+  foundation::Result<QuicStreamData> read_stream(std::uint64_t stream_id);
+
+  // Takes a pending ACK datagram for packets received since the last call.
+  foundation::Result<std::optional<std::string>> take_ack();
+
+  // Takes a pending flow-control / control datagram (MAX_DATA etc.).
+  foundation::Result<std::optional<std::string>> take_control();
+
+  // Retransmits unacknowledged STREAM frames whose RTO has expired at `now_ms`.
+  foundation::Result<std::vector<std::string>> retransmit(std::int64_t now_ms);
+
+  std::uint64_t next_packet_number() const noexcept;
+  bool closed() const noexcept;
+  std::uint64_t peer_max_data() const noexcept;
+  std::uint64_t peer_max_stream_data() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace apparch::platform

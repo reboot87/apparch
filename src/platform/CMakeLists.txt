@@ -59,6 +59,8 @@ add_library(apparch_platform STATIC
   http2_hpack.cpp
   http2.cpp
   http_transfer.cpp
+  quic_crypto.cpp
+  quic.cpp
   network_watch.cpp
   net_media.cpp
   rtp.cpp

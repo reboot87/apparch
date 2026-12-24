@@ -1,0 +1,703 @@
+// QUIC v1 (RFC 9001) packet protection coverage: HKDF-Expand-Label, Initial
+// key derivation, header protection and AEAD against the official Appendix A
+// Client/Server Initial vectors, plus short-header roundtrips and tamper checks.
+#include "support/test_helpers.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include "foundation/diagnostics/test.hpp"
+#include "foundation/text/checksum.hpp"
+#include "platform/quic.hpp"
+#include "platform/quic_crypto.hpp"
+
+namespace {
+
+using apparch::platform::QuicAckRange;
+using apparch::platform::QuicConnection;
+using apparch::platform::QuicConnectionOptions;
+using apparch::platform::QuicFrame;
+using apparch::platform::QuicFrameType;
+using apparch::platform::QuicHeader;
+using apparch::platform::QuicKeys;
+using apparch::platform::kQuicVersion1;
+using apparch::platform::QuicLongPacketType;
+using apparch::platform::QuicStreamData;
+using apparch::platform::kQuicStreamBitFin;
+using apparch::platform::kQuicStreamBitLen;
+using apparch::platform::kQuicStreamBitOff;
+using apparch::platform::quic_aes128_ecb_encrypt;
+using apparch::platform::quic_aes128_gcm_decrypt;
+using apparch::platform::quic_aes128_gcm_encrypt;
+using apparch::platform::quic_decode_frames;
+using apparch::platform::quic_decode_packet_number;
+using apparch::platform::quic_decode_varint;
+using apparch::platform::quic_encode_frame;
+using apparch::platform::quic_encode_header;
+using apparch::platform::quic_encode_packet_number;
+using apparch::platform::quic_encode_varint;
+using apparch::platform::quic_header_protection_mask;
+using apparch::platform::quic_hkdf_expand_label;
+using apparch::platform::quic_initial_keys;
+using apparch::platform::quic_packet_number_length;
+using apparch::platform::quic_packet_pn_offset;
+using apparch::platform::quic_protect;
+using apparch::platform::quic_protect_packet;
+using apparch::platform::quic_unprotect;
+using apparch::platform::quic_unprotect_packet;
+
+std::string unhex(std::string_view text) {
+  auto digit = [](char c) -> int {
+    return c <= '9' ? c - '0' : (c <= 'f' ? c - 'a' + 10 : c - 'A' + 10);
+  };
+  std::string out;
+  for (std::size_t i = 0U; i + 1U < text.size(); i += 2U) {
+    out.push_back(static_cast<char>((digit(text[i]) << 4) | digit(text[i + 1])));
+  }
+  return out;
+}
+
+std::string hex(const std::string& data) {
+  static const char* digits = "0123456789abcdef";
+  std::string out;
+  for (unsigned char c : data) {
+    out.push_back(digits[c >> 4]);
+    out.push_back(digits[c & 0x0FU]);
+  }
+  return out;
+}
+
+constexpr char kA2Unprot[] =
+    "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c0000"
+    "0413011302010000c000000010000e00000b6578616d706c652e636f6dff01000100000a00080006001d0017"
+    "001800100007000504616c706e000500050100000000003300260024001d00209370b2c9caa47fbabaf4559f"
+    "edba753de171fa71f50f1ce15d43e994ec74d748002b0003020304000d0010000e0403050306030203080408"
+    "050806002d00020101001c00024001003900320408ffffffffffffffff05048000ffff07048000ffff080110"
+    "0104800075300901100f088394c8f03e51570806048000ffff";
+
+constexpr char kA2Hdr[] =
+    "c300000001088394c8f03e5157080000449e00000002";
+
+constexpr char kA2Prot[] =
+    "c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11d242b123dc9bd8bab936b47d"
+    "92ec356c0bab7df5976d27cd449f63300099f3991c260ec4c60d17b31f8429157bb35a1282a643a8d2262cad"
+    "67500cadb8e7378c8eb7539ec4d4905fed1bee1fc8aafba17c750e2c7ace01e6005f80fcb7df621230c83711"
+    "b39343fa028cea7f7fb5ff89eac2308249a02252155e2347b63d58c5457afd84d05dfffdb20392844ae81215"
+    "4682e9cf012f9021a6f0be17ddd0c2084dce25ff9b06cde535d0f920a2db1bf362c23e596d11a4f5a6cf3948"
+    "838a3aec4e15daf8500a6ef69ec4e3feb6b1d98e610ac8b7ec3faf6ad760b7bad1db4ba3485e8a94dc250ae3"
+    "fdb41ed15fb6a8e5eba0fc3dd60bc8e30c5c4287e53805db059ae0648db2f64264ed5e39be2e20d82df566da"
+    "8dd5998ccabdae053060ae6c7b4378e846d29f37ed7b4ea9ec5d82e7961b7f25a9323851f681d582363aa5f8"
+    "9937f5a67258bf63ad6f1a0b1d96dbd4faddfcefc5266ba6611722395c906556be52afe3f565636ad1b17d50"
+    "8b73d8743eeb524be22b3dcbc2c7468d54119c7468449a13d8e3b95811a198f3491de3e7fe942b330407abf8"
+    "2a4ed7c1b311663ac69890f4157015853d91e923037c227a33cdd5ec281ca3f79c44546b9d90ca00f064c99e"
+    "3dd97911d39fe9c5d0b23a229a234cb36186c4819e8b9c5927726632291d6a418211cc2962e20fe47feb3edf"
+    "330f2c603a9d48c0fcb5699dbfe5896425c5bac4aee82e57a85aaf4e2513e4f05796b07ba2ee47d80506f8d2"
+    "c25e50fd14de71e6c418559302f939b0e1abd576f279c4b2e0feb85c1f28ff18f58891ffef132eef2fa09346"
+    "aee33c28eb130ff28f5b766953334113211996d20011a198e3fc433f9f2541010ae17c1bf202580f6047472f"
+    "b36857fe843b19f5984009ddc324044e847a4f4a0ab34f719595de37252d6235365e9b84392b061085349d73"
+    "203a4a13e96f5432ec0fd4a1ee65accdd5e3904df54c1da510b0ff20dcc0c77fcb2c0e0eb605cb0504db8763"
+    "2cf3d8b4dae6e705769d1de354270123cb11450efc60ac47683d7b8d0f811365565fd98c4c8eb936bcab8d06"
+    "9fc33bd801b03adea2e1fbc5aa463d08ca19896d2bf59a071b851e6c239052172f296bfb5e72404790a21810"
+    "14f3b94a4e97d117b438130368cc39dbb2d198065ae3986547926cd2162f40a29f0c3c8745c0f50fba3852e5"
+    "66d44575c29d39a03f0cda721984b6f440591f355e12d439ff150aab7613499dbd49adabc8676eef023b15b6"
+    "5bfc5ca06948109f23f350db82123535eb8a7433bdabcb909271a6ecbcb58b936a88cd4e8f2e6ff5800175f1"
+    "13253d8fa9ca8885c2f552e657dc603f252e1a8e308f76f0be79e2fb8f5d5fbbe2e30ecadd220723c8c0aea8"
+    "078cdfcb3868263ff8f0940054da48781893a7e49ad5aff4af300cd804a6b6279ab3ff3afb64491c85194aab"
+    "760d58a606654f9f4400e8b38591356fbf6425aca26dc85244259ff2b19c41b9f96f3ca9ec1dde434da7d2d3"
+    "92b905ddf3d1f9af93d1af5950bd493f5aa731b4056df31bd267b6b90a079831aaf579be0a39013137aac6d4"
+    "04f518cfd46840647e78bfe706ca4cf5e9c5453e9f7cfd2b8b4c8d169a44e55c88d4a9a7f9474241e221af44"
+    "860018ab0856972e194cd934";
+
+constexpr char kA2Sample[] =
+    "d1b1c98dd7689fb8ec11d242b123dc9b";
+
+constexpr char kA2Mask[] =
+    "437b9aec36";
+
+constexpr char kA2Phdr[] =
+    "c000000001088394c8f03e5157080000449e7b9aec34";
+
+constexpr char kA3Unprot[] =
+    "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a"
+    "045a1200130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bc"
+    "f32bb9da1a002b00020304";
+
+constexpr char kA3Hdr[] =
+    "c1000000010008f067a5502a4262b50040750001";
+
+constexpr char kA3Prot[] =
+    "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a5816b6394100f37a1c697975"
+    "54780bb38cc5a99f5ede4cf73c3ec2493a1839b3dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bde"
+    "d74b562bfb19fb84022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407d"
+    "d074ee";
+
+constexpr char kA3Sample[] =
+    "2cd0991cd25b0aac406a5816b6394100";
+
+constexpr char kA3Mask[] =
+    "2ec0d8356a";
+
+constexpr char kA3Phdr[] =
+    "cf000000010008f067a5502a4262b5004075c0d9";
+
+std::int64_t steady_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+QuicKeys make_keys(unsigned char seed) {
+  QuicKeys keys;
+  for (int i = 0; i < 16; ++i) {
+    keys.key.push_back(static_cast<char>(seed + i));
+    keys.hp.push_back(static_cast<char>(seed + i + 32));
+  }
+  for (int i = 0; i < 12; ++i) {
+    keys.iv.push_back(static_cast<char>(seed + i + 64));
+  }
+  return keys;
+}
+
+QuicConnectionOptions make_peer_options(bool client, const QuicKeys& c2s,
+                                        const QuicKeys& s2c) {
+  QuicConnectionOptions options;
+  options.is_server = !client;
+  options.dcid = client ? std::string("server-scid") : std::string("client-scid");
+  options.scid = client ? std::string("client-scid") : std::string("server-scid");
+  options.read_keys = client ? s2c : c2s;
+  options.write_keys = client ? c2s : s2c;
+  options.peer_max_data = 65535U;
+  options.peer_max_stream_data = 65535U;
+  options.max_data = 65535U;
+  options.max_stream_data = 65535U;
+  options.max_packet_payload = 1200U;
+  options.rto_ms = 200;
+  return options;
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("QUIC AES-128-GCM NIST SP 800-38D Test Case 2") {
+  const std::string key = unhex("feffe9928665731c6d6a8f9467308308");
+  const std::string nonce = unhex("cafebabefacedbaddecaf888");
+  const std::string pt = unhex(
+      "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+      "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+  const std::string expected = unhex(
+      "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+      "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"
+      "cc15abcc191161501aabab46b8fbac85");
+  auto ct = quic_aes128_gcm_encrypt(key, nonce, {}, pt);
+  APPARCH_CHECK(ct.ok());
+  APPARCH_CHECK_EQ(hex(ct.value()), hex(expected));
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9001 Initial keys and HKDF-Expand-Label vectors") {
+  // HkdfLabel prefix for "client in" / "quic key" / "quic iv" / "quic hp".
+  auto label = quic_hkdf_expand_label(
+      unhex("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"),
+      "client in", "", 32U);
+  APPARCH_CHECK(label.ok());
+  APPARCH_CHECK_EQ(hex(label.value()),
+                   std::string("c00cf151ca5be075ed0ebfb5c80323c4"
+                               "2d6b7db67881289af4008f1f6c357aea"));
+
+  auto keys = quic_initial_keys(unhex("8394c8f03e515708"));
+  APPARCH_CHECK(keys.ok());
+  APPARCH_CHECK_EQ(hex(keys.value().client.key),
+                   std::string("1f369613dd76d5467730efcbe3b1a22d"));
+  APPARCH_CHECK_EQ(hex(keys.value().client.iv),
+                   std::string("fa044b2f42a3fd3b46fb255c"));
+  APPARCH_CHECK_EQ(hex(keys.value().client.hp),
+                   std::string("9f50449e04a0e810283a1e9933adedd2"));
+  APPARCH_CHECK_EQ(hex(keys.value().server.key),
+                   std::string("cf3a5331653c364c88f0f379b6067e37"));
+  APPARCH_CHECK_EQ(hex(keys.value().server.iv),
+                   std::string("0ac1493ca1905853b0bba03e"));
+  APPARCH_CHECK_EQ(hex(keys.value().server.hp),
+                   std::string("c206b8d9b9f0f37644430b490eeaa314"));
+  APPARCH_CHECK(!quic_initial_keys("").ok());
+  APPARCH_CHECK(!quic_initial_keys(unhex("8394c8f03e515708"), 0x12345678U).ok());
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9001 header protection mask vectors") {
+  auto keys = quic_initial_keys(unhex("8394c8f03e515708"));
+  APPARCH_CHECK(keys.ok());
+  auto client_mask = quic_header_protection_mask(keys.value().client.hp,
+                                                 unhex(kA2Sample));
+  APPARCH_CHECK(client_mask.ok());
+  APPARCH_CHECK_EQ(hex(client_mask.value()).substr(0, 10), std::string(kA2Mask));
+  auto server_mask = quic_header_protection_mask(keys.value().server.hp,
+                                                 unhex(kA3Sample));
+  APPARCH_CHECK(server_mask.ok());
+  APPARCH_CHECK_EQ(hex(server_mask.value()).substr(0, 10), std::string(kA3Mask));
+  auto ecb = quic_aes128_ecb_encrypt(keys.value().client.hp, unhex(kA2Sample));
+  APPARCH_CHECK(ecb.ok());
+  APPARCH_CHECK_EQ(hex(ecb.value()).substr(0, 10), std::string(kA2Mask));
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9001 Client Initial protect and unprotect") {
+  auto keys = quic_initial_keys(unhex("8394c8f03e515708"));
+  APPARCH_CHECK(keys.ok());
+  std::string payload = unhex(kA2Unprot);
+  // RFC 9001 A.2 pads the CRYPTO frame with PADDING to a 1162-byte payload.
+  payload.append(1162U - payload.size(), char{0});
+  auto protected_packet = quic_protect_packet(
+      keys.value().client, true, unhex(kA2Hdr), 18U, 4U, 2U, payload);
+  APPARCH_CHECK(protected_packet.ok());
+  APPARCH_CHECK_EQ(hex(protected_packet.value()), std::string(kA2Prot));
+
+  auto restored = quic_unprotect_packet(keys.value().client, true,
+                                        unhex(kA2Prot), 18U, 0U);
+  APPARCH_CHECK(restored.ok());
+  APPARCH_CHECK_EQ(restored.value().packet_number, 2U);
+  APPARCH_CHECK_EQ(restored.value().pn_length, 4U);
+  APPARCH_CHECK_EQ(hex(restored.value().header), std::string(kA2Hdr));
+  APPARCH_CHECK_EQ(restored.value().payload, payload);
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9001 Server Initial protect and unprotect") {
+  auto keys = quic_initial_keys(unhex("8394c8f03e515708"));
+  APPARCH_CHECK(keys.ok());
+  auto protected_packet = quic_protect_packet(
+      keys.value().server, true, unhex(kA3Hdr), 18U, 2U, 1U, unhex(kA3Unprot));
+  APPARCH_CHECK(protected_packet.ok());
+  APPARCH_CHECK_EQ(hex(protected_packet.value()), std::string(kA3Prot));
+
+  auto restored = quic_unprotect_packet(keys.value().server, true,
+                                        unhex(kA3Prot), 18U, 0U);
+  APPARCH_CHECK(restored.ok());
+  APPARCH_CHECK_EQ(restored.value().packet_number, 1U);
+  APPARCH_CHECK_EQ(restored.value().pn_length, 2U);
+  APPARCH_CHECK_EQ(hex(restored.value().header), std::string(kA3Hdr));
+  APPARCH_CHECK_EQ(restored.value().payload, unhex(kA3Unprot));
+}
+
+APPARCH_TEST_CASE("QUIC AEAD rejects tampering and packet numbers roundtrip") {
+  auto keys = quic_initial_keys(unhex("8394c8f03e515708"));
+  APPARCH_CHECK(keys.ok());
+  const std::string nonce = unhex("fa044b2f42a3fd3b46fb255c");
+  const std::string aad = "quic-aad";
+  auto ct = quic_aes128_gcm_encrypt(keys.value().client.key, nonce, aad,
+                                    "secret payload");
+  APPARCH_CHECK(ct.ok());
+  auto pt = quic_aes128_gcm_decrypt(keys.value().client.key, nonce, aad,
+                                    ct.value());
+  APPARCH_CHECK(pt.ok());
+  APPARCH_CHECK_EQ(pt.value(), std::string("secret payload"));
+  std::string tampered = ct.value();
+  tampered[0] ^= 0x01;
+  APPARCH_CHECK(!quic_aes128_gcm_decrypt(keys.value().client.key, nonce, aad,
+                                          tampered)
+                     .ok());
+  APPARCH_CHECK(!quic_aes128_gcm_decrypt(keys.value().client.key, nonce,
+                                          "other-aad", ct.value())
+                     .ok());
+  APPARCH_CHECK(!quic_aes128_gcm_decrypt(keys.value().client.key, nonce, aad,
+                                          std::string(8, char{0}))
+                     .ok());
+
+  APPARCH_CHECK_EQ(quic_packet_number_length(100U, 0U), 1U);
+  APPARCH_CHECK_EQ(quic_packet_number_length(1000U, 0U), 2U);
+  APPARCH_CHECK_EQ(quic_packet_number_length(100000U, 0U), 3U);
+  for (std::uint64_t pn : {0ULL, 1ULL, 127ULL, 128ULL, 65535ULL, 1000000ULL}) {
+    for (std::size_t len = 1U; len <= 4U; ++len) {
+      const std::string encoded = quic_encode_packet_number(pn, len);
+      APPARCH_CHECK_EQ(encoded.size(), len);
+      std::uint64_t truncated = 0U;
+      for (char c : encoded) truncated = (truncated << 8) | (unsigned char)c;
+      APPARCH_CHECK_EQ(quic_decode_packet_number(truncated, len, pn), pn);
+    }
+  }
+}
+
+APPARCH_TEST_CASE("QUIC short header packet protect and unprotect roundtrip") {
+  auto keys = quic_initial_keys(unhex("8394c8f03e515708"));
+  APPARCH_CHECK(keys.ok());
+  // Short header: 0x42 (fixed bit | pn_length-1 = 2) + 8-byte DCID + 3-byte pn.
+  const std::string header =
+      std::string(1, char{0x42}) + unhex("8394c8f03e515708") +
+      quic_encode_packet_number(0x123456U, 3U);
+  const std::size_t pn_offset = 9U;
+  auto packet = quic_protect_packet(keys.value().client, false, header,
+                                    pn_offset, 3U, 0x123456U,
+                                    "short-header-payload");
+  APPARCH_CHECK(packet.ok());
+  auto restored = quic_unprotect_packet(keys.value().client, false,
+                                        packet.value(), pn_offset, 0U);
+  APPARCH_CHECK(restored.ok());
+  APPARCH_CHECK_EQ(restored.value().packet_number, 0x123456U);
+  APPARCH_CHECK_EQ(restored.value().header, header);
+  APPARCH_CHECK_EQ(restored.value().payload,
+                   std::string("short-header-payload"));
+  APPARCH_CHECK(!quic_unprotect_packet(keys.value().server, false,
+                                       packet.value(), pn_offset, 0U)
+                     .ok());
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9000 varint encode and decode boundaries") {
+  const std::vector<std::uint64_t> values = {
+      0ULL, 63ULL, 64ULL, 16383ULL, 16384ULL, 1073741823ULL, 1073741824ULL,
+      (1ULL << 62) - 1U};
+  for (std::size_t i = 0U; i < values.size(); ++i) {
+    auto encoded = quic_encode_varint(values[i]);
+    APPARCH_CHECK(encoded.ok());
+    const std::size_t expected_len = i < 2U ? 1U : i < 4U ? 2U : i < 6U ? 4U : 8U;
+    APPARCH_CHECK_EQ(encoded.value().size(), expected_len);
+    auto decoded = quic_decode_varint(encoded.value());
+    APPARCH_CHECK(decoded.ok());
+    APPARCH_CHECK_EQ(decoded.value().first, values[i]);
+    APPARCH_CHECK_EQ(decoded.value().second, expected_len);
+  }
+  APPARCH_CHECK(!quic_encode_varint(1ULL << 62).ok());
+  APPARCH_CHECK(!quic_decode_varint("").ok());
+  APPARCH_CHECK(!quic_decode_varint(std::string(1, char{0x40})).ok());
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9000 frame encode and decode roundtrips") {
+  std::vector<QuicFrame> frames;
+
+  QuicFrame padding;
+  padding.type = static_cast<std::uint64_t>(QuicFrameType::kPadding);
+  frames.push_back(padding);
+  QuicFrame ping;
+  ping.type = static_cast<std::uint64_t>(QuicFrameType::kPing);
+  frames.push_back(ping);
+  QuicFrame done;
+  done.type = static_cast<std::uint64_t>(QuicFrameType::kHandshakeDone);
+  frames.push_back(done);
+
+  QuicFrame stream;
+  stream.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
+                kQuicStreamBitOff | kQuicStreamBitLen | kQuicStreamBitFin;
+  stream.stream_id = 4U;
+  stream.offset = 1024U;
+  stream.fin = true;
+  stream.data = "quic-stream-payload";
+  frames.push_back(stream);
+
+  QuicFrame crypto;
+  crypto.type = static_cast<std::uint64_t>(QuicFrameType::kCrypto);
+  crypto.offset = 7U;
+  crypto.data = "crypto-bytes";
+  frames.push_back(crypto);
+
+  QuicFrame max_data;
+  max_data.type = static_cast<std::uint64_t>(QuicFrameType::kMaxData);
+  max_data.value = 131072U;
+  frames.push_back(max_data);
+
+  QuicFrame max_stream_data;
+  max_stream_data.type =
+      static_cast<std::uint64_t>(QuicFrameType::kMaxStreamData);
+  max_stream_data.stream_id = 8U;
+  max_stream_data.value = 65536U;
+  frames.push_back(max_stream_data);
+
+  QuicFrame reset;
+  reset.type = static_cast<std::uint64_t>(QuicFrameType::kResetStream);
+  reset.stream_id = 12U;
+  reset.value = 0x0AU;  // application error code
+  reset.offset = 4096U;  // final size
+  frames.push_back(reset);
+
+  QuicFrame max_streams;
+  max_streams.type = static_cast<std::uint64_t>(QuicFrameType::kMaxStreams) + 1U;
+  max_streams.value = 100U;
+  frames.push_back(max_streams);
+
+  QuicFrame close;
+  close.type = static_cast<std::uint64_t>(QuicFrameType::kConnectionClose);
+  close.error_code = 0x0CU;
+  close.frame_type_violated = 0x02U;
+  close.data = "bye";
+  frames.push_back(close);
+
+  QuicFrame path;
+  path.type = static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
+  path.data = "12345678";
+  frames.push_back(path);
+
+  QuicFrame ack;
+  ack.type = static_cast<std::uint64_t>(QuicFrameType::kAck);
+  ack.largest_ack = 100U;
+  ack.ack_delay = 12U;
+  ack.ack_ranges = {{100U, 0U, 2U}, {95U, 1U, 3U}, {90U, 0U, 1U}};
+  frames.push_back(ack);
+
+  std::string payload;
+  for (const auto& frame : frames) {
+    auto encoded = quic_encode_frame(frame);
+    APPARCH_CHECK(encoded.ok());
+    payload.append(encoded.value());
+  }
+  auto decoded = quic_decode_frames(payload);
+  APPARCH_CHECK(decoded.ok());
+  APPARCH_CHECK_EQ(decoded.value().size(), frames.size());
+  for (std::size_t i = 0U; i < frames.size(); ++i) {
+    APPARCH_CHECK_EQ(decoded.value()[i].type, frames[i].type);
+  }
+  // Verify key semantic fields on representative frames.
+  APPARCH_CHECK_EQ(decoded.value()[3].stream_id, 4U);
+  APPARCH_CHECK_EQ(decoded.value()[3].offset, 1024U);
+  APPARCH_CHECK(decoded.value()[3].fin);
+  APPARCH_CHECK_EQ(decoded.value()[3].data, std::string("quic-stream-payload"));
+  APPARCH_CHECK_EQ(decoded.value()[4].data, std::string("crypto-bytes"));
+  APPARCH_CHECK_EQ(decoded.value()[5].value, 131072U);
+  APPARCH_CHECK_EQ(decoded.value()[6].stream_id, 8U);
+  APPARCH_CHECK_EQ(decoded.value()[7].offset, 4096U);
+  APPARCH_CHECK_EQ(decoded.value()[9].data, std::string("bye"));
+  APPARCH_CHECK_EQ(decoded.value()[10].data, std::string("12345678"));
+  const auto& ack_decoded = decoded.value()[11];
+  APPARCH_CHECK_EQ(ack_decoded.largest_ack, 100U);
+  APPARCH_CHECK_EQ(ack_decoded.ack_delay, 12U);
+  APPARCH_CHECK_EQ(ack_decoded.ack_ranges.size(), 3U);
+  APPARCH_CHECK_EQ(ack_decoded.ack_ranges[0].largest, 100U);
+  APPARCH_CHECK_EQ(ack_decoded.ack_ranges[0].ack_range_length, 2U);
+  APPARCH_CHECK_EQ(ack_decoded.ack_ranges[1].largest, 95U);
+  APPARCH_CHECK_EQ(ack_decoded.ack_ranges[1].gap, 1U);
+  APPARCH_CHECK_EQ(ack_decoded.ack_ranges[2].largest, 90U);
+  APPARCH_CHECK_EQ(ack_decoded.ack_ranges[2].ack_range_length, 1U);
+
+  APPARCH_CHECK(!quic_decode_frames(std::string(1, char{0x1C})).ok());
+  APPARCH_CHECK(!quic_decode_frames(std::string(1, char{0x1F})).ok());
+  QuicFrame bad_path;
+  bad_path.type = static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
+  bad_path.data = "short";
+  APPARCH_CHECK(!quic_encode_frame(bad_path).ok());
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9000 header and packet protect wrappers") {
+  auto keys = quic_initial_keys(unhex("8394c8f03e515708"));
+  APPARCH_CHECK(keys.ok());
+  QuicHeader header;
+  header.long_header = true;
+  header.long_type = QuicLongPacketType::kInitial;
+  header.dcid = unhex("8394c8f03e515708");
+  header.scid = unhex("0a0b0c0d0e0f1011");
+  header.token = "tok";
+  header.packet_number = 0x1234U;
+  const std::string payload = "packet-payload";
+  auto protected_packet = quic_protect(keys.value().client, header, 2U, payload);
+  APPARCH_CHECK(protected_packet.ok());
+  auto pn_offset = quic_packet_pn_offset(protected_packet.value(), 0U);
+  APPARCH_CHECK(pn_offset.ok());
+  auto restored =
+      quic_unprotect(keys.value().client, protected_packet.value(), 0U, 0U);
+  APPARCH_CHECK(restored.ok());
+  APPARCH_CHECK_EQ(restored.value().packet_number, 0x1234U);
+  APPARCH_CHECK_EQ(restored.value().payload, payload);
+  APPARCH_CHECK_EQ(restored.value().header.dcid, header.dcid);
+  APPARCH_CHECK_EQ(restored.value().header.scid, header.scid);
+  APPARCH_CHECK_EQ(restored.value().header.token, header.token);
+  APPARCH_CHECK_EQ(restored.value().header.version, kQuicVersion1);
+  APPARCH_CHECK(!quic_unprotect(keys.value().server, protected_packet.value(),
+                                0U, 0U)
+                     .ok());
+
+  QuicHeader short_hdr;
+  short_hdr.long_header = false;
+  short_hdr.dcid = unhex("8394c8f03e515708");
+  short_hdr.packet_number = 42U;
+  auto short_packet =
+      quic_protect(keys.value().server, short_hdr, 1U, "short-payload");
+  APPARCH_CHECK(short_packet.ok());
+  auto short_restored = quic_unprotect(keys.value().server, short_packet.value(),
+                                       8U, 0U);
+  APPARCH_CHECK(short_restored.ok());
+  APPARCH_CHECK_EQ(short_restored.value().packet_number, 42U);
+  APPARCH_CHECK_EQ(short_restored.value().payload, std::string("short-payload"));
+  APPARCH_CHECK_EQ(short_restored.value().header.dcid, short_hdr.dcid);
+}
+
+APPARCH_TEST_CASE("QUIC connection stream transfer, ACK and retransmit") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(server.ok());
+
+  auto datagrams = client.value().send_stream(0U, "hello quic", true);
+  APPARCH_CHECK(datagrams.ok());
+  APPARCH_CHECK_EQ(datagrams.value().size(), 1U);
+
+  auto processed = server.value().receive_packet(datagrams.value().front());
+  APPARCH_CHECK(processed.ok());
+  APPARCH_CHECK_EQ(processed.value(), 1U);
+  auto data = server.value().read_stream(0U);
+  APPARCH_CHECK(data.ok());
+  APPARCH_CHECK_EQ(data.value().data, std::string("hello quic"));
+  APPARCH_CHECK(data.value().fin);
+
+  // Retransmission without ACK fires after RTO.
+  const std::int64_t now = steady_ms();
+  auto retransmit_early = client.value().retransmit(now);
+  APPARCH_CHECK(retransmit_early.ok());
+  APPARCH_CHECK_EQ(retransmit_early.value().size(), 0U);
+  auto retransmit_due = client.value().retransmit(now + 10000);
+  APPARCH_CHECK(retransmit_due.ok());
+  APPARCH_CHECK_EQ(retransmit_due.value().size(), 1U);
+  APPARCH_CHECK(server.value().receive_packet(retransmit_due.value().front()).ok());
+
+  // Server emits an ACK; client consumes it and stops retransmitting.
+  auto ack = server.value().take_ack();
+  APPARCH_CHECK(ack.ok());
+  APPARCH_CHECK(ack.value().has_value());
+  auto ack_frames = client.value().receive_packet(ack.value().value());
+  APPARCH_CHECK(ack_frames.ok());
+  APPARCH_CHECK(ack_frames.value() >= 1U);
+  auto retransmit_after_ack = client.value().retransmit(now + 20000);
+  APPARCH_CHECK(retransmit_after_ack.ok());
+  APPARCH_CHECK_EQ(retransmit_after_ack.value().size(), 0U);
+
+  // Reverse direction.
+  auto reply = server.value().send_stream(4U, "server reply", false);
+  APPARCH_CHECK(reply.ok());
+  auto reply_frames = client.value().receive_packet(reply.value().front());
+  APPARCH_CHECK(reply_frames.ok());
+  auto reply_data = client.value().read_stream(4U);
+  APPARCH_CHECK(reply_data.ok());
+  APPARCH_CHECK_EQ(reply_data.value().data, std::string("server reply"));
+  APPARCH_CHECK(!reply_data.value().fin);
+}
+
+APPARCH_TEST_CASE("QUIC connection reassembles out-of-order stream frames") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(server.ok());
+
+  // Build two protected short-header packets carrying STREAM frames out of order.
+  auto make_packet = [&](std::uint64_t pn, std::uint64_t offset,
+                         std::string_view text, bool fin) {
+    QuicFrame frame;
+    frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
+                 kQuicStreamBitOff | kQuicStreamBitLen |
+                 (fin ? kQuicStreamBitFin : 0U);
+    frame.stream_id = 8U;
+    frame.offset = offset;
+    frame.fin = fin;
+    frame.data.assign(text);
+    std::string payload = quic_encode_frame(frame).value();
+    QuicHeader hdr;
+    hdr.long_header = false;
+    hdr.dcid = "client-scid";
+    hdr.packet_number = pn;
+    auto enc = quic_encode_header(hdr, quic_packet_number_length(pn, 0U),
+                                  payload.size());
+    auto protected_packet = quic_protect_packet(
+        c2s, false, enc.value().bytes, enc.value().pn_offset,
+        enc.value().pn_length, pn, payload);
+    return protected_packet.value();
+  };
+
+  auto second = make_packet(2U, 6U, "world", true);
+  auto first = make_packet(1U, 0U, "hello ", false);
+  APPARCH_CHECK(server.value().receive_packet(second).ok());
+  auto partial = server.value().read_stream(8U);
+  APPARCH_CHECK(partial.ok());
+  APPARCH_CHECK_EQ(partial.value().data, std::string());
+  APPARCH_CHECK(partial.value().fin);
+  APPARCH_CHECK(server.value().receive_packet(first).ok());
+  auto whole = server.value().read_stream(8U);
+  APPARCH_CHECK(whole.ok());
+  APPARCH_CHECK_EQ(whole.value().data, std::string("hello world"));
+}
+
+APPARCH_TEST_CASE("QUIC connection flow control and control frames") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto options = make_peer_options(true, c2s, s2c);
+  options.peer_max_data = 16U;
+  options.peer_max_stream_data = 16U;
+  options.max_data = 20U;
+  options.max_stream_data = 20U;
+  auto client = QuicConnection::create(options);
+  APPARCH_CHECK(client.ok());
+  auto server_opts = make_peer_options(false, c2s, s2c);
+  server_opts.max_data = 20U;
+  server_opts.max_stream_data = 20U;
+  auto server = QuicConnection::create(server_opts);
+  APPARCH_CHECK(server.ok());
+
+  auto blocked = client.value().send_stream(0U, std::string(17, 'x'));
+  APPARCH_CHECK(!blocked.ok());
+  auto ok = client.value().send_stream(0U, "0123456789abcdef");
+  APPARCH_CHECK(ok.ok());
+  APPARCH_CHECK_EQ(client.value().send_stream(0U, "more").ok(), false);
+
+  // MAX_DATA from peer lifts the connection-level limit.
+  QuicFrame max_data;
+  max_data.type = static_cast<std::uint64_t>(QuicFrameType::kMaxData);
+  max_data.value = 4096U;
+  auto packet = [&](const QuicKeys& keys, const QuicFrame& frame,
+                    std::uint64_t pn) {
+    std::string payload = quic_encode_frame(frame).value();
+    QuicHeader hdr;
+    hdr.long_header = false;
+    hdr.dcid = "client-scid";
+    hdr.packet_number = pn;
+    auto enc = quic_encode_header(hdr, quic_packet_number_length(pn, 0U),
+                                  payload.size());
+    return quic_protect_packet(keys, false, enc.value().bytes,
+                               enc.value().pn_offset, enc.value().pn_length, pn,
+                               payload)
+        .value();
+  };
+  APPARCH_CHECK(
+      client.value().receive_packet(packet(s2c, max_data, 0U)).ok());
+  APPARCH_CHECK_EQ(client.value().peer_max_data(), 4096U);
+  APPARCH_CHECK(client.value().send_stream(4U, "extra").ok());
+
+  // Receiving half the window triggers MAX_DATA / MAX_STREAM_DATA credit.
+  std::string big(12, 'z');
+  APPARCH_CHECK(server.value().receive_packet(packet(c2s, [&] {
+                  QuicFrame f;
+                  f.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
+                           kQuicStreamBitOff | kQuicStreamBitLen;
+                  f.stream_id = 0U;
+                  f.data = big;
+                  return f;
+                }(), 0U))
+                    .ok());
+  auto control = server.value().take_control();
+  APPARCH_CHECK(control.ok());
+  APPARCH_CHECK(control.value().has_value());
+  auto control_frames =
+      quic_unprotect(s2c, control.value().value(), 11U, 0U);
+  APPARCH_CHECK(control_frames.ok());
+  auto decoded_control = quic_decode_frames(control_frames.value().payload);
+  APPARCH_CHECK(decoded_control.ok());
+  APPARCH_CHECK(!decoded_control.value().empty());
+  APPARCH_CHECK_EQ(decoded_control.value().front().type,
+                   static_cast<std::uint64_t>(QuicFrameType::kMaxData));
+}
+
+APPARCH_TEST_CASE("QUIC connection close rejects further sends") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+
+  QuicFrame close;
+  close.type = static_cast<std::uint64_t>(QuicFrameType::kConnectionClose);
+  close.error_code = 0x0CU;
+  close.data = "done";
+  std::string payload = quic_encode_frame(close).value();
+  QuicHeader hdr;
+  hdr.long_header = false;
+  hdr.dcid = "client-scid";
+  hdr.packet_number = 0U;
+  auto enc = quic_encode_header(hdr, 1U, payload.size());
+  auto packet = quic_protect_packet(s2c, false, enc.value().bytes,
+                                    enc.value().pn_offset, 1U, 0U, payload);
+  APPARCH_CHECK(packet.ok());
+  APPARCH_CHECK(client.value().receive_packet(packet.value()).ok());
+  APPARCH_CHECK(client.value().closed());
+  APPARCH_CHECK(!client.value().send_stream(0U, "no").ok());
+}
