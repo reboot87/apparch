@@ -794,6 +794,15 @@ Result<QuicStreamData> QuicConnection::read_stream(std::uint64_t stream_id) {
   return result;
 }
 
+std::vector<std::uint64_t> QuicConnection::inbound_streams() const noexcept {
+  std::vector<std::uint64_t> ids;
+  if (impl_) {
+    ids.reserve(impl_->rx.size());
+    for (const auto& entry : impl_->rx) ids.push_back(entry.first);
+  }
+  return ids;
+}
+
 Result<std::optional<std::string>> QuicConnection::take_ack() {
   if (!impl_ || impl_->pending_ack_pns.empty()) return std::optional<std::string>{};
   auto& s = *impl_;

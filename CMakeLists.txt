@@ -160,6 +160,7 @@ add_executable(apparch_tests
   tests/test_turn.cpp
   tests/test_ice.cpp
   tests/test_quic.cpp
+  tests/test_http3.cpp
   tests/test_mdns.cpp
   tests/test_http_transfer.cpp
   tests/test_network_watch.cpp

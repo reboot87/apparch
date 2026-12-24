@@ -187,6 +187,9 @@ class QuicConnection final {
   // Returns reassembled bytes for `stream_id` (removing them from the buffer).
   foundation::Result<QuicStreamData> read_stream(std::uint64_t stream_id);
 
+  // Lists stream IDs that currently have unread inbound bytes.
+  std::vector<std::uint64_t> inbound_streams() const noexcept;
+
   // Takes a pending ACK datagram for packets received since the last call.
   foundation::Result<std::optional<std::string>> take_ack();
 
