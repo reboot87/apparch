@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -523,4 +524,450 @@ APPARCH_TEST_CASE("HTTP/2 session serialises multiple requests and honours limit
   auto too_big = session.value().request(h2);
   APPARCH_CHECK(!too_big.ok());
   APPARCH_CHECK(too_big.error().is(ErrorCode::kInvalidArgument));
+}
+
+// ------------------- HTTP/2 completeness (RFC 7540) ----------------------
+
+namespace {
+
+using apparch::platform::Http2PushedResponse;
+using apparch::platform::Http2Priority;
+using apparch::platform::Http2PriorityTree;
+using apparch::platform::Http2ServerOptions;
+using apparch::platform::Http2ServerSession;
+using apparch::platform::http2_decode_priority;
+using apparch::platform::http2_encode_priority;
+using apparch::platform::http2_upgrade;
+using apparch::platform::http2_upgrade_headers;
+
+void write_frame(ByteChannel& ch, std::uint8_t type, std::uint8_t flags,
+                 std::uint32_t stream, const std::string& payload) {
+  auto frame = http2_encode_frame(type, flags, stream, payload);
+  if (frame) ch.send(frame.value().data(), frame.value().size());
+}
+
+// A scripted HTTP/2 peer that completes the preface/SETTINGS handshake and
+// hands the live channel to a caller-provided script.
+class FramePeer {
+ public:
+  using Handler =
+      std::function<void(ByteChannel&, HpackEncoder&, HpackDecoder&)>;
+  FramePeer() = default;
+  ~FramePeer() { stop(); }
+  FramePeer(const FramePeer&) = delete;
+  FramePeer& operator=(const FramePeer&) = delete;
+
+  bool start(Handler handler) {
+    handler_ = std::move(handler);
+    auto listener = TcpListener::bind(Endpoint{"127.0.0.1", 0});
+    if (!listener) return false;
+    listener_ = std::move(listener).take();
+    port_ = listener_->port();
+    thread_ = std::thread([this]() { serve(); });
+    return true;
+  }
+  int port() const noexcept { return port_; }
+  void stop() {
+    if (listener_) {
+      listener_->close();
+      listener_.reset();
+    }
+    if (thread_.joinable()) thread_.join();
+  }
+
+ private:
+  void serve() {
+    auto accepted = listener_->accept(5000);
+    if (accepted.status != apparch::platform::AcceptStatus::kAccepted ||
+        !accepted.connection) {
+      return;
+    }
+    auto& ch = *accepted.connection;
+    char buf[24];
+    std::string got;
+    while (got.size() < 24U) {
+      auto r = ch.receive(buf + got.size(), 24U - got.size(), 3000);
+      if (r.status != apparch::platform::IoStatus::kOk || r.bytes == 0U) return;
+      got.append(buf, r.bytes);
+    }
+    if (got != std::string(apparch::platform::kHttp2ClientPreface, 24U)) return;
+    write_frame(ch, 0x4, 0x0, 0U, {});
+    HpackEncoder encoder;
+    HpackDecoder decoder;
+    for (int guard = 0; guard < 32; ++guard) {
+      auto frame = http2_read_frame(ch, 3000, 65536);
+      if (!frame) return;
+      if (frame.value().type == 0x4 &&
+          (frame.value().flags & 0x1U) == 0U) {
+        write_frame(ch, 0x4, 0x1U, 0U, {});
+        break;
+      }
+    }
+    handler_(ch, encoder, decoder);
+    // Drain trailing client frames (SETTINGS ACK etc.) so closing the socket
+    // does not send a TCP RST that discards bytes already queued for the peer.
+    char drain[256];
+    for (int guard = 0; guard < 32; ++guard) {
+      auto r = ch.receive(drain, sizeof(drain), 20);
+      if (r.status != apparch::platform::IoStatus::kOk || r.bytes == 0U) break;
+    }
+  }
+
+  Handler handler_;
+  int port_ = 0;
+  std::unique_ptr<TcpListener> listener_;
+  std::thread thread_;
+};
+
+Http2Request h2c_get(const char* path) {
+  Http2Request req;
+  req.method = "GET";
+  req.scheme = "http";
+  req.authority = "127.0.0.1";
+  req.path = path;
+  return req;
+}
+
+std::string status_block(HpackEncoder& encoder, int status) {
+  return encoder.encode({{":status", std::to_string(status)}});
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("HTTP/2 PRIORITY frame and priority tree") {
+  const Http2Priority priority{true, 7U, 256U};
+  auto encoded = http2_encode_priority(priority);
+  APPARCH_CHECK_EQ(encoded.size(), apparch::platform::kHttp2PriorityFieldSize);
+  auto decoded = http2_decode_priority(encoded);
+  APPARCH_CHECK(decoded.ok());
+  APPARCH_CHECK_EQ(decoded.value().exclusive, true);
+  APPARCH_CHECK_EQ(decoded.value().stream_dependency, 7U);
+  APPARCH_CHECK_EQ(decoded.value().weight, 256U);
+  APPARCH_CHECK(!http2_decode_priority(std::string(3, '\0')).ok());
+
+  Http2PriorityTree tree;
+  APPARCH_CHECK(tree.set(1, {false, 0U, 16U}).ok());
+  APPARCH_CHECK(tree.set(3, {false, 1U, 32U}).ok());
+  APPARCH_CHECK(tree.set(5, {false, 1U, 200U}).ok());
+  APPARCH_CHECK(tree.contains(5));
+  APPARCH_CHECK_EQ(tree.size(), 3U);
+  APPARCH_CHECK(!tree.set(0U, {}).ok());
+  APPARCH_CHECK(!tree.set(1, {false, 1U, 16U}).ok());
+  APPARCH_CHECK(!tree.set(1, {false, 5U, 16U}).ok());
+  APPARCH_CHECK(!tree.set(9, {false, 3U, 300U}).ok());
+  const auto ordered = tree.ordered_streams();
+  APPARCH_CHECK_EQ(ordered.front(), 5U);
+  APPARCH_CHECK(tree.effective_weight(5) > tree.effective_weight(3));
+
+  // Exclusive insertion reparents existing children under the new stream.
+  APPARCH_CHECK(tree.set(7, {true, 1U, 16U}).ok());
+  APPARCH_CHECK_EQ(tree.ordered_streams().size(), 4U);
+  APPARCH_CHECK(tree.remove(7).ok());
+  APPARCH_CHECK(tree.remove(7).error().is(ErrorCode::kNotFound));
+  APPARCH_CHECK_EQ(tree.size(), 3U);
+  APPARCH_CHECK(tree.effective_weight(5) > 0.0);
+}
+
+APPARCH_TEST_CASE("HTTP/2 client separates response trailers") {
+  FramePeer peer;
+  APPARCH_CHECK(peer.start([](ByteChannel& ch, HpackEncoder& encoder,
+                              HpackDecoder&) {
+    write_frame(ch, 0x1, 0x4, 1U,
+                encoder.encode({{":status", "200"}, {"x-head", "a"}}));
+    write_frame(ch, 0x0, 0x0, 1U, "trailer-body");
+    write_frame(ch, 0x1, 0x5, 1U,
+                encoder.encode({{"x-checksum", "abc"}, {"x-tail", "b"}}));
+  }));
+  auto connected = apparch::platform::tcp_connect(
+      Endpoint{"127.0.0.1", static_cast<std::uint16_t>(peer.port())}, 3000);
+  APPARCH_CHECK(connected.ok());
+  auto session = Http2Session::create(std::move(connected).take());
+  APPARCH_CHECK(session.ok());
+  auto response = session.value().request(h2c_get("/trailers"));
+  APPARCH_CHECK(response.ok());
+  APPARCH_CHECK_EQ(response.value().status, 200);
+  APPARCH_CHECK_EQ(response.value().body, std::string("trailer-body"));
+  APPARCH_CHECK_EQ(response.value().headers.size(), 1U);
+  APPARCH_CHECK_EQ(response.value().trailers.size(), 2U);
+  APPARCH_CHECK_EQ(response.value().trailers[0].name, std::string("x-checksum"));
+  APPARCH_CHECK_EQ(response.value().trailers[0].value, std::string("abc"));
+}
+
+APPARCH_TEST_CASE("HTTP/2 client multiplexes concurrent submitted streams") {
+  FramePeer peer;
+  APPARCH_CHECK(peer.start([](ByteChannel& ch, HpackEncoder& encoder,
+                              HpackDecoder& decoder) {
+    std::uint32_t first = 0U;
+    std::uint32_t second = 0U;
+    for (int guard = 0; guard < 32; ++guard) {
+      auto frame = http2_read_frame(ch, 3000, 65536);
+      if (!frame) return;
+      if (frame.value().type == 0x1) {
+        auto decoded = decoder.decode(frame.value().payload);
+        if (!decoded) return;
+        std::string path;
+        for (const auto& h : decoded.value()) {
+          if (h.name == ":path") path = h.value;
+        }
+        if (path == "/one") first = frame.value().stream_id;
+        if (path == "/two") second = frame.value().stream_id;
+        if (first != 0U && second != 0U) break;
+      }
+    }
+    if (first == 0U || second == 0U) return;
+    // Deliberately answer stream 3 before stream 1, interleaving DATA.
+    write_frame(ch, 0x1, 0x4, second, status_block(encoder, 202));
+    write_frame(ch, 0x1, 0x4, first, status_block(encoder, 200));
+    write_frame(ch, 0x0, 0x0, second, "second-");
+    write_frame(ch, 0x0, 0x0, first, "first-");
+    write_frame(ch, 0x0, 0x1, second, "part");
+    write_frame(ch, 0x0, 0x1, first, "part");
+  }));
+  auto connected = apparch::platform::tcp_connect(
+      Endpoint{"127.0.0.1", static_cast<std::uint16_t>(peer.port())}, 3000);
+  APPARCH_CHECK(connected.ok());
+  Http2Options options;
+  options.max_concurrent_streams = 2;
+  auto session = Http2Session::create(std::move(connected).take(), options);
+  APPARCH_CHECK(session.ok());
+  auto id1 = session.value().submit(h2c_get("/one"));
+  auto id2 = session.value().submit(h2c_get("/two"));
+  APPARCH_CHECK(id1.ok());
+  APPARCH_CHECK(id2.ok());
+  APPARCH_CHECK_EQ(id1.value(), 1U);
+  APPARCH_CHECK_EQ(id2.value(), 3U);
+  for (int guard = 0; guard < 16; ++guard) {
+    auto r1 = session.value().response(id1.value());
+    auto r2 = session.value().response(id2.value());
+    if (r1.ok() && r2.ok()) {
+      APPARCH_CHECK_EQ(r1.value().status, 200);
+      APPARCH_CHECK_EQ(r1.value().body, std::string("first-part"));
+      APPARCH_CHECK_EQ(r2.value().status, 202);
+      APPARCH_CHECK_EQ(r2.value().body, std::string("second-part"));
+      return;
+    }
+    auto polled = session.value().poll(2000);
+    APPARCH_CHECK(polled.ok());
+    if (!polled.ok()) return;
+  }
+  APPARCH_CHECK(false);  // responses never completed
+}
+
+APPARCH_TEST_CASE("HTTP/2 client receives server push via PUSH_PROMISE") {
+  FramePeer peer;
+  APPARCH_CHECK(peer.start([](ByteChannel& ch, HpackEncoder& encoder,
+                              HpackDecoder&) {
+    std::string promise(4U, '\0');
+    promise[3] = 2;  // promised stream id
+    promise.append(encoder.encode({{":method", "GET"},
+                                   {":scheme", "http"},
+                                   {":path", "/pushed.css"},
+                                   {":authority", "127.0.0.1"}}));
+    write_frame(ch, 0x5, 0x4, 1U, promise);
+    write_frame(ch, 0x1, 0x4, 2U, status_block(encoder, 200));
+    write_frame(ch, 0x0, 0x1, 2U, "body{}");
+    write_frame(ch, 0x1, 0x5, 1U, status_block(encoder, 200));
+  }));
+  auto connected = apparch::platform::tcp_connect(
+      Endpoint{"127.0.0.1", static_cast<std::uint16_t>(peer.port())}, 3000);
+  APPARCH_CHECK(connected.ok());
+  Http2Options options;
+  options.enable_push = true;
+  auto session = Http2Session::create(std::move(connected).take(), options);
+  APPARCH_CHECK(session.ok());
+  auto response = session.value().request(h2c_get("/"));
+  APPARCH_CHECK(response.ok());
+  const auto pushed = session.value().take_pushed();
+  APPARCH_CHECK_EQ(pushed.size(), 1U);
+  if (pushed.empty()) return;
+  APPARCH_CHECK_EQ(pushed[0].stream_id, 2U);
+  APPARCH_CHECK_EQ(pushed[0].associated_stream_id, 1U);
+  APPARCH_CHECK_EQ(pushed[0].body, std::string("body{}"));
+  bool saw_path = false;
+  for (const auto& h : pushed[0].headers) {
+    if (h.name == ":path" && h.value == "/pushed.css") saw_path = true;
+  }
+  APPARCH_CHECK(saw_path);
+  APPARCH_CHECK(session.value().take_pushed().empty());
+}
+
+APPARCH_TEST_CASE("HTTP/2 client rejects PUSH_PROMISE when push disabled") {
+  FramePeer peer;
+  APPARCH_CHECK(peer.start([](ByteChannel& ch, HpackEncoder& encoder,
+                              HpackDecoder&) {
+    std::string promise(4U, '\0');
+    promise[3] = 2;
+    promise.append(encoder.encode({{":method", "GET"}, {":path", "/x"}}));
+    write_frame(ch, 0x5, 0x4, 1U, promise);
+  }));
+  auto connected = apparch::platform::tcp_connect(
+      Endpoint{"127.0.0.1", static_cast<std::uint16_t>(peer.port())}, 3000);
+  APPARCH_CHECK(connected.ok());
+  auto session = Http2Session::create(std::move(connected).take());
+  APPARCH_CHECK(session.ok());
+  bool rejected = false;
+  for (int guard = 0; guard < 8; ++guard) {
+    auto polled = session.value().poll(2000);
+    if (!polled.ok()) { rejected = polled.error().is(ErrorCode::kFormat); break; }
+  }
+  APPARCH_CHECK(rejected);
+}
+
+APPARCH_TEST_CASE("HTTP/2 h2c upgrade switches protocols from HTTP/1.1") {
+  auto headers = http2_upgrade_headers({{apparch::platform::kHttp2SettingMaxFrameSize, 16384}});
+  APPARCH_CHECK(headers.ok());
+  APPARCH_CHECK(headers.value().find("Upgrade: h2c\r\n") != std::string::npos);
+  APPARCH_CHECK(headers.value().find("HTTP2-Settings: ") != std::string::npos);
+
+  // A plain TCP server that speaks one HTTP/1.1 upgrade exchange and then
+  // immediately switches to HTTP/2, coalescing 101 + SETTINGS + response into
+  // one write to exercise PrefixedChannel buffering.
+  auto listener = TcpListener::bind(Endpoint{"127.0.0.1", 0});
+  APPARCH_CHECK(listener.ok());
+  const int port = listener.value()->port();
+  std::thread server([listener = std::move(listener).take()]() mutable {
+    auto accepted = listener->accept(5000);
+    if (accepted.status != apparch::platform::AcceptStatus::kAccepted ||
+        !accepted.connection) {
+      return;
+    }
+    auto& ch = *accepted.connection;
+    char buf[2048];
+    std::string req;
+    while (req.find("\r\n\r\n") == std::string::npos) {
+      auto r = ch.receive(buf, sizeof(buf), 3000);
+      if (r.status != apparch::platform::IoStatus::kOk || r.bytes == 0U) return;
+      req.append(buf, r.bytes);
+    }
+    if (req.find("Upgrade: h2c") == std::string::npos) return;
+    if (req.find("HTTP2-Settings: ") == std::string::npos) return;
+    HpackEncoder encoder;
+    std::string reply = "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Upgrade: h2c\r\n\r\n";
+    auto settings = http2_encode_frame(0x4, 0x0, 0U, {});
+    reply.append(settings.value());
+    auto head = http2_encode_frame(
+        0x1, 0x4, 1U, encoder.encode({{":status", "200"}}));
+    reply.append(head.value());
+    auto data = http2_encode_frame(0x0, 0x1, 1U, "upgraded");
+    reply.append(data.value());
+    ch.send(reply.data(), reply.size());
+    char preface2[24];
+    std::string got2;
+    while (got2.size() < 24U) {
+      auto r = ch.receive(preface2 + got2.size(), 24U - got2.size(), 3000);
+      if (r.status != apparch::platform::IoStatus::kOk || r.bytes == 0U) return;
+      got2.append(preface2, r.bytes);
+    }
+    // Wait for the client's SETTINGS and acknowledge it.
+    for (int guard = 0; guard < 16; ++guard) {
+      auto frame = http2_read_frame(ch, 3000, 65536);
+      if (!frame) return;
+      if (frame.value().type == 0x4 && (frame.value().flags & 0x1U) == 0U) {
+        write_frame(ch, 0x4, 0x1U, 0U, {});
+        break;
+      }
+    }
+    char drain[256];
+    for (int guard = 0; guard < 32; ++guard) {
+      auto r = ch.receive(drain, sizeof(drain), 20);
+      if (r.status != apparch::platform::IoStatus::kOk || r.bytes == 0U) break;
+    }
+  });
+  auto connected = apparch::platform::tcp_connect(
+      Endpoint{"127.0.0.1", static_cast<std::uint16_t>(port)}, 3000);
+  APPARCH_CHECK(connected.ok());
+  std::string response_head;
+  auto session = http2_upgrade(std::move(connected).take(), h2c_get("/upgrade"),
+                               &response_head);
+  APPARCH_CHECK(session.ok());
+  APPARCH_CHECK(response_head.find(" 101 ") != std::string::npos);
+  auto response = session.value().request(h2c_get("/upgrade"));
+  APPARCH_CHECK(response.ok());
+  APPARCH_CHECK_EQ(response.value().status, 200);
+  APPARCH_CHECK_EQ(response.value().body, std::string("upgraded"));
+  server.join();
+}
+
+APPARCH_TEST_CASE("HTTP/2 server session exchanges requests, bodies and trailers") {
+  auto listener = TcpListener::bind(Endpoint{"127.0.0.1", 0});
+  APPARCH_CHECK(listener.ok());
+  const int port = listener.value()->port();
+  std::thread server([listener = std::move(listener).take()]() mutable {
+    auto accepted = listener->accept(5000);
+    if (accepted.status != apparch::platform::AcceptStatus::kAccepted ||
+        !accepted.connection) {
+      return;
+    }
+    auto session = Http2ServerSession::accept(std::move(accepted.connection));
+    if (!session) return;
+    auto req = session.value().read_request();
+    if (!req) return;
+    (void)session.value().send_response(
+        req.value().stream_id, 200, {{"x-reply", "yes"}}, "hello-server",
+        {{"x-trailer", "done"}});
+  });
+  auto connected = apparch::platform::tcp_connect(
+      Endpoint{"127.0.0.1", static_cast<std::uint16_t>(port)}, 3000);
+  APPARCH_CHECK(connected.ok());
+  Http2Options options;
+  options.max_concurrent_streams = 1;
+  auto client = Http2Session::create(std::move(connected).take(), options);
+  APPARCH_CHECK(client.ok());
+  Http2Request req = h2c_get("/server");
+  req.body = "client-body";
+  auto id = client.value().submit(req);
+  APPARCH_CHECK(id.ok());
+  for (int guard = 0; guard < 16; ++guard) {
+    auto response = client.value().response(id.value());
+    if (response.ok()) {
+      APPARCH_CHECK_EQ(response.value().status, 200);
+      APPARCH_CHECK_EQ(response.value().body, std::string("hello-server"));
+      APPARCH_CHECK_EQ(response.value().trailers.size(), 1U);
+      APPARCH_CHECK_EQ(response.value().trailers[0].name,
+                       std::string("x-trailer"));
+      server.join();
+      return;
+    }
+    auto polled = client.value().poll(2000);
+    APPARCH_CHECK(polled.ok());
+    if (!polled.ok()) break;
+  }
+  APPARCH_CHECK(false);
+  server.join();
+}
+
+APPARCH_TEST_CASE("HTTP/2 server session honours flow control on large bodies") {
+  auto listener = TcpListener::bind(Endpoint{"127.0.0.1", 0});
+  APPARCH_CHECK(listener.ok());
+  const int port = listener.value()->port();
+  const std::string body(100000, 'M');
+  std::thread server([listener = std::move(listener).take(), body]() mutable {
+    auto accepted = listener->accept(5000);
+    if (accepted.status != apparch::platform::AcceptStatus::kAccepted ||
+        !accepted.connection) {
+      return;
+    }
+    auto session = Http2ServerSession::accept(std::move(accepted.connection));
+    if (!session) return;
+    auto req = session.value().read_request();
+    if (!req) return;
+    auto sent = session.value().send_response(req.value().stream_id, 200, {}, body);
+    if (sent) (void)session.value().drain(300);
+    (void)sent;
+  });
+  auto connected = apparch::platform::tcp_connect(
+      Endpoint{"127.0.0.1", static_cast<std::uint16_t>(port)}, 3000);
+  APPARCH_CHECK(connected.ok());
+  auto client = Http2Session::create(std::move(connected).take());
+  APPARCH_CHECK(client.ok());
+  auto response = client.value().request(h2c_get("/large"));
+  APPARCH_CHECK(response.ok());
+  if (!response.ok()) {
+    server.join();
+    return;
+  }
+  APPARCH_CHECK_EQ(response.value().body, body);
+  server.join();
 }
