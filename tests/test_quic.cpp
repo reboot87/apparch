@@ -116,9 +116,6 @@ constexpr char kA2Sample[] =
 constexpr char kA2Mask[] =
     "437b9aec36";
 
-constexpr char kA2Phdr[] =
-    "c000000001088394c8f03e5157080000449e7b9aec34";
-
 constexpr char kA3Unprot[] =
     "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a"
     "045a1200130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bc"
@@ -138,9 +135,6 @@ constexpr char kA3Sample[] =
 
 constexpr char kA3Mask[] =
     "2ec0d8356a";
-
-constexpr char kA3Phdr[] =
-    "cf000000010008f067a5502a4262b5004075c0d9";
 
 std::int64_t steady_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
