@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -605,8 +606,8 @@ class TcpListenerImpl final : public TcpListener {
 
 class UdpSocketImpl final : public UdpSocket {
  public:
-  UdpSocketImpl(SocketHandle handle, std::uint16_t port)
-      : handle_(handle), port_(port) {}
+  UdpSocketImpl(SocketHandle handle, std::uint16_t port, int family)
+      : handle_(handle), port_(port), family_(family) {}
 
   ~UdpSocketImpl() override { close(); }
 
@@ -676,6 +677,37 @@ class UdpSocketImpl final : public UdpSocket {
     }
     const std::string group_text(group);
     const std::string local_text(local);
+    if (group_text.find(':') != std::string::npos) {
+      ipv6_mreq membership{};
+      if (::inet_pton(AF_INET6, group_text.c_str(),
+                      &membership.ipv6mr_multiaddr) != 1) {
+        return Error(ErrorCode::kInvalidArgument,
+                     std::string(__func__) + ": invalid multicast group " +
+                         group_text);
+      }
+      membership.ipv6mr_interface = 0U;
+      if (!local.empty()) {
+        // For IPv6 link-local multicast `local` is the interface index.
+        char* end = nullptr;
+        const unsigned long index =
+            std::strtoul(local_text.c_str(), &end, 10);
+        if (end == local_text.c_str() || *end != '\0' || index == 0UL) {
+          return Error(ErrorCode::kInvalidArgument,
+                       std::string(__func__) + ": invalid interface index " +
+                           local_text);
+        }
+        membership.ipv6mr_interface =
+            static_cast<decltype(membership.ipv6mr_interface)>(index);
+      }
+      if (::setsockopt(handle_, IPPROTO_IPV6, IPV6_JOIN_GROUP,
+                       reinterpret_cast<const char*>(&membership),
+                       sizeof(membership)) != 0) {
+        return Error(ErrorCode::kIo, std::string(__func__) +
+                                         ": cannot join multicast group " +
+                                         std::string(group));
+      }
+      return {};
+    }
     ip_mreq membership{};
     if (::inet_pton(AF_INET, group_text.c_str(), &membership.imr_multiaddr) !=
         1) {
@@ -707,8 +739,17 @@ class UdpSocketImpl final : public UdpSocket {
       return Error(ErrorCode::kInvalidState,
                    std::string(__func__) + ": socket already closed");
     }
-    const unsigned char value = static_cast<unsigned char>(
-        std::clamp(ttl, 0, 255));
+    const int clamped = std::clamp(ttl, 0, 255);
+    if (family_ == AF_INET6) {
+      if (::setsockopt(handle_, IPPROTO_IPV6, IPV6_MULTICAST_HOPS,
+                       reinterpret_cast<const char*>(&clamped),
+                       sizeof(clamped)) != 0) {
+        return Error(ErrorCode::kIo,
+                     std::string(__func__) + ": cannot set multicast TTL");
+      }
+      return {};
+    }
+    const unsigned char value = static_cast<unsigned char>(clamped);
     if (::setsockopt(handle_, IPPROTO_IP, IP_MULTICAST_TTL,
                      reinterpret_cast<const char*>(&value), sizeof(value)) !=
         0) {
@@ -721,6 +762,7 @@ class UdpSocketImpl final : public UdpSocket {
  private:
   SocketHandle handle_ = kInvalidSocket;
   std::uint16_t port_ = 0;
+  int family_ = AF_INET;
 };
 
 #if defined(_WIN32)
@@ -1690,17 +1732,16 @@ Result<std::unique_ptr<UdpSocket>> UdpSocket::bind(const Endpoint& endpoint) {
   const Result<sockaddr_storage> address =
       resolve_address(endpoint.host, endpoint.port, SOCK_DGRAM, true, &length);
   if (!address.ok()) return address.error();
-  const SocketHandle handle =
-      ::socket(reinterpret_cast<const sockaddr*>(&address.value())->sa_family,
-               SOCK_DGRAM, IPPROTO_UDP);
+  const int family =
+      reinterpret_cast<const sockaddr*>(&address.value())->sa_family;
+  const SocketHandle handle = ::socket(family, SOCK_DGRAM, IPPROTO_UDP);
   if (handle == kInvalidSocket) {
     return Error(ErrorCode::kIo,
                  std::string(__func__) + ": cannot create socket");
   }
   set_bind_reuse(handle);
   set_broadcast(handle);
-  set_dual_stack(handle,
-                 reinterpret_cast<const sockaddr*>(&address.value())->sa_family);
+  set_dual_stack(handle, family);
   if (::bind(handle, reinterpret_cast<const sockaddr*>(&address.value()),
              length) != 0) {
     close_socket(handle);
@@ -1717,7 +1758,8 @@ Result<std::unique_ptr<UdpSocket>> UdpSocket::bind(const Endpoint& endpoint) {
   }
   set_non_blocking(handle);
   set_no_sigpipe(handle);
-  return std::unique_ptr<UdpSocket>(new UdpSocketImpl(handle, port_of(bound)));
+  return std::unique_ptr<UdpSocket>(
+      new UdpSocketImpl(handle, port_of(bound), family));
 }
 
 Result<std::unique_ptr<TcpConnection>> tcp_connect(const Endpoint& endpoint,
