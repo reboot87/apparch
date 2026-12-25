@@ -7,7 +7,9 @@
 // return kNotConfigured from connect()/accept() rather than silently sending
 // plaintext. This is a session API, not a reliability layer: application
 // messages are still datagrams and must fit the DTLS MTU (the backend caps
-// records at 1200 bytes by default).
+// records at 1200 bytes by default). On the OpenSSL backend, non-DTLS
+// datagrams on a shared UDP socket (RFC 7983 first byte outside 20..63, such
+// as STUN or SRTP) are skipped rather than fed into OpenSSL.
 
 #include <cstddef>
 #include <cstdint>

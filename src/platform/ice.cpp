@@ -717,6 +717,62 @@ Result<IceInboundRequest> ice_handle_binding_request(
                "ice_handle_binding_request: timed out waiting for request");
 }
 
+bool ice_is_stun(std::string_view datagram) noexcept {
+  if (datagram.size() < 20U) return false;
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(datagram.data());
+  if ((bytes[0] & 0xC0U) != 0U) return false;
+  return std::memcmp(bytes + 4U, kMagic.data(), kMagic.size()) == 0;
+}
+
+std::uint64_t ice_random_tie_breaker() { return random_tie_breaker(); }
+
+Result<std::string> ice_build_binding_request_packet(
+    std::uint32_t local_priority, const IceCredentials& credentials,
+    const IceCheckOptions& options, std::array<std::uint8_t, 12>* txid_out) {
+  auto request = build_binding_request(local_priority, credentials, options);
+  if (!request) return request.error();
+  if (txid_out != nullptr) *txid_out = request.value().txid;
+  const auto* bytes = reinterpret_cast<const char*>(
+      request.value().message.data());
+  return std::string(bytes, request.value().message.size());
+}
+
+Result<std::optional<IceCheckResult>> ice_classify_binding_response_packet(
+    std::string_view datagram, const Endpoint& from, const Endpoint& remote,
+    const std::array<std::uint8_t, 12>& txid,
+    const IceCredentials& credentials) {
+  const auto* data = reinterpret_cast<const std::uint8_t*>(datagram.data());
+  return classify_binding_response(data, datagram.size(), from, remote, txid,
+                                   credentials);
+}
+
+Result<std::optional<IceBindingPacket>> ice_process_binding_datagram(
+    std::string_view datagram, const Endpoint& from,
+    const IceCredentials& credentials, bool local_controlling,
+    std::uint64_t local_tie_breaker) {
+  if (credentials.local_ufrag.empty() || credentials.remote_ufrag.empty() ||
+      credentials.local_password.empty()) {
+    return Error(ErrorCode::kInvalidArgument,
+                 std::string(__func__) + ": incomplete ICE credentials");
+  }
+  IceCheckOptions options;
+  options.controlling = local_controlling;
+  options.tie_breaker = local_tie_breaker;
+  const auto* data = reinterpret_cast<const std::uint8_t*>(datagram.data());
+  auto processed = process_binding_request(data, datagram.size(), from,
+                                           credentials, options,
+                                           local_tie_breaker);
+  if (!processed) {
+    return std::optional<IceBindingPacket>(std::nullopt);
+  }
+  IceBindingPacket packet;
+  packet.inbound = processed->first;
+  const auto& reply_bytes = processed->second;
+  packet.reply.assign(reinterpret_cast<const char*>(reply_bytes.data()),
+                      reply_bytes.size());
+  return std::optional<IceBindingPacket>(std::move(packet));
+}
+
 Result<IceInboundRequest> ice_handle_relay_binding_request(
     TurnSession& turn, const IceCredentials& credentials,
     const IceCheckOptions& options) {
@@ -1020,6 +1076,12 @@ struct IceAgent::Impl {
         pair.valid = true;
         pair.state = IcePairState::kSucceeded;
         pair.triggered = false;
+        if (inbound.use_candidate && !controlling) {
+          // RFC 8445 section 6.2.4.2.1: a controlled agent nominates the
+          // pair on which it receives a valid USE-CANDIDATE request.
+          pair.nominated = true;
+          selected = pair;
+        }
       } else if (pair.state == IcePairState::kWaiting) {
         pair.triggered = true;
       }
@@ -1221,16 +1283,15 @@ Result<std::size_t> IceAgent::add_remote_candidate(
 
 Result<IceCandidatePair> IceAgent::handle_inbound(UdpSocket& socket,
                                                   int timeout_ms) {
-  if (impl_->selected.has_value()) {
-    return Error(ErrorCode::kInvalidState,
-                 "IceAgent::handle_inbound: a pair has been nominated");
-  }
   IceCheckOptions options;
   options.controlling = impl_->controlling;
   options.tie_breaker = impl_->tie_breaker;
   options.timeout_ms = timeout_ms;
   auto inbound = ice_handle_binding_request(socket, impl_->credentials, options);
   if (!inbound) return inbound.error();
+  // Once a pair is nominated we still answer retransmitted Binding Requests
+  // (including USE-CANDIDATE) without disturbing the selected pair.
+  if (impl_->selected.has_value()) return *impl_->selected;
   return impl_->promote_inbound(inbound.value(), "IceAgent::handle_inbound");
 }
 
@@ -1239,10 +1300,6 @@ Result<IceCandidatePair> IceAgent::handle_relay_inbound(int timeout_ms) {
     return Error(ErrorCode::kInvalidState,
                  "IceAgent::handle_relay_inbound: requires create_with_relay()");
   }
-  if (impl_->selected.has_value()) {
-    return Error(ErrorCode::kInvalidState,
-                 "IceAgent::handle_relay_inbound: a pair has been nominated");
-  }
   IceCheckOptions options;
   options.controlling = impl_->controlling;
   options.tie_breaker = impl_->tie_breaker;
@@ -1250,6 +1307,7 @@ Result<IceCandidatePair> IceAgent::handle_relay_inbound(int timeout_ms) {
   auto inbound = ice_handle_relay_binding_request(
       *impl_->turn, impl_->credentials, options);
   if (!inbound) return inbound.error();
+  if (impl_->selected.has_value()) return *impl_->selected;
   return impl_->promote_inbound(inbound.value(),
                                 "IceAgent::handle_relay_inbound");
 }

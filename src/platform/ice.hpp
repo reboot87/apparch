@@ -25,10 +25,12 @@
 // with the rest of the STUN/TURN code, application payloads are not encrypted
 // here.
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "foundation/core/result.hpp"
@@ -152,6 +154,46 @@ foundation::Result<IceInboundRequest> ice_handle_binding_request(
     UdpSocket& socket, const IceCredentials& credentials,
     const IceCheckOptions& options);
 
+// Packet-level STUN helpers (RFC 8445 section 7.2) for callers that own a
+// shared UDP socket (for example ICE + DTLS + SRTP on one BUNDLE socket) and
+// must not let a blocking helper discard unrelated DTLS or SRTP datagrams.
+// None of these functions read from or write to a socket.
+
+// True for a STUN message (first two bits 00, >= 20 bytes, magic cookie).
+bool ice_is_stun(std::string_view datagram) noexcept;
+
+// Fresh 64-bit tie-breaker for ICE-CONTROLLING / ICE-CONTROLLED.
+std::uint64_t ice_random_tie_breaker();
+
+// Serializes one Binding Request and returns its transaction id.
+foundation::Result<std::string> ice_build_binding_request_packet(
+    std::uint32_t local_priority, const IceCredentials& credentials,
+    const IceCheckOptions& options, std::array<std::uint8_t, 12>* txid_out);
+
+// Matches `datagram` against a check transaction's txid, `remote` endpoint
+// and `credentials.remote_password`. Returns nullopt for any datagram that
+// is not an authenticated 200 OK or 487 response to this transaction.
+foundation::Result<std::optional<IceCheckResult>>
+ice_classify_binding_response_packet(
+    std::string_view datagram, const Endpoint& from, const Endpoint& remote,
+    const std::array<std::uint8_t, 12>& txid,
+    const IceCredentials& credentials);
+
+struct IceBindingPacket {
+  IceInboundRequest inbound;
+  std::string reply;  // 200 OK or 487 response to send to inbound.from
+};
+
+// Validates one inbound STUN Binding Request signed with local_password and
+// builds its reply (200 OK, or 487 on role conflict with role_flip set when we
+// must switch roles instead). Returns nullopt when the datagram is not an
+// authenticated Binding Request addressed to local_ufrag:remote_ufrag.
+foundation::Result<std::optional<IceBindingPacket>>
+ice_process_binding_datagram(std::string_view datagram, const Endpoint& from,
+                             const IceCredentials& credentials,
+                             bool local_controlling,
+                             std::uint64_t local_tie_breaker);
+
 // Relay equivalents of the UDP check/inbound helpers: they exchange the same
 // STUN Binding messages as TurnData through an existing TURN allocation. The
 // response/request is correlated by transaction id and authenticated with the
@@ -255,7 +297,10 @@ class IceAgent final {
   // 7.3.1.4) and returning the promoted pair. The new pair is marked valid
   // because the peer reached us from that address; subsequent check_next()
   // calls skip it. If the peer's role claim triggers a tie-break loss, this
-  // agent flips its role and recomputes pair priorities before returning.
+  // agent flips its role and recomputes pair priorities before returning. When
+  // controlled, a valid request with USE-CANDIDATE also nominates the pair and
+  // sets selected() (RFC 8445 6.2.4.2.1). After selection, further calls still
+  // answer retransmitted requests and return the selected pair.
   foundation::Result<IceCandidatePair> handle_inbound(
       UdpSocket& socket, int timeout_ms = 3000);
 

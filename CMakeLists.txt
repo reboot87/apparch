@@ -174,6 +174,7 @@ add_executable(apparch_tests
   tests/test_dtls.cpp
   tests/test_dtls_srtp.cpp
   tests/test_sdp.cpp
+  tests/test_webrtc.cpp
   tests/test_fuzz_stress.cpp
   tests/test_metrics_export.cpp
   tests/test_auth.cpp

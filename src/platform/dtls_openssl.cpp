@@ -86,22 +86,45 @@ int bio_write(BIO* bio, const char* data, int size) {
   return size;
 }
 
+bool is_dtls_record(const char* data, std::size_t size) {
+  // RFC 7983 section 5: DTLS records have content types 20..63, STUN uses
+  // 0..3 and SRTP/SRTCP 128..191. Shared-socket callers (ICE + SRTP on one
+  // socket) must not feed STUN or SRTP bytes into OpenSSL.
+  if (data == nullptr || size < 13U) return false;
+  const unsigned char type = static_cast<unsigned char>(data[0]);
+  return type >= 20U && type <= 63U;
+}
+
 int bio_read(BIO* bio, char* data, int size) {
   auto* state = static_cast<DtlsBioState*>(BIO_get_data(bio));
   if (state == nullptr || state->socket == nullptr || size <= 0) return -1;
   BIO_clear_retry_flags(bio);
-  Endpoint from;
-  const IoResult result = state->socket->receive_from(
-      data, static_cast<std::size_t>(size), state->read_timeout_ms, &from);
-  if (result.status == IoStatus::kTimeout || result.bytes == 0U) {
-    BIO_set_retry_read(bio);
-    return -1;
+  const int budget_ms = std::max(0, state->read_timeout_ms);
+  const std::int64_t deadline = now_ms() + budget_ms;
+  for (;;) {
+    const int wait_ms =
+        budget_ms == 0
+            ? 0
+            : static_cast<int>(std::max<std::int64_t>(
+                  0, std::min<std::int64_t>(deadline - now_ms(), 60000)));
+    Endpoint from;
+    const IoResult result = state->socket->receive_from(
+        data, static_cast<std::size_t>(size), wait_ms, &from);
+    if (result.status == IoStatus::kTimeout || result.bytes == 0U) break;
+    if (!is_dtls_record(data, result.bytes)) {
+      // Leave the non-DTLS datagram consumed and drop it from DTLS's view;
+      // WebRTC media loops handle STUN/SRTP outside the handshake.
+      if (budget_ms == 0 || now_ms() >= deadline) break;
+      continue;
+    }
+    if (!state->has_peer) {
+      state->peer = from;
+      state->has_peer = true;
+    }
+    return static_cast<int>(result.bytes);
   }
-  if (!state->has_peer) {
-    state->peer = from;
-    state->has_peer = true;
-  }
-  return static_cast<int>(result.bytes);
+  BIO_set_retry_read(bio);
+  return -1;
 }
 
 long bio_ctrl(BIO*, int command, long, void*) {

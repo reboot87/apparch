@@ -1,0 +1,799 @@
+// End-to-end WebRTC (ICE + DTLS-SRTP + SRTP/SRTCP + BUNDLE SDP) tests.
+#include "support/test_helpers.hpp"
+#include "support/tls_fixture.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "foundation/diagnostics/test.hpp"
+#include "platform/dtls.hpp"
+#include "platform/dtls_srtp.hpp"
+#include "platform/ice.hpp"
+#include "platform/rtp.hpp"
+#include "platform/sdp.hpp"
+#include "platform/socket.hpp"
+#include "platform/srtp.hpp"
+#include "platform/webrtc.hpp"
+
+namespace {
+
+using namespace apparch::platform;
+using apparch::foundation::ErrorCode;
+
+DtlsOptions test_webrtc_dtls_options() {
+  DtlsOptions options;
+  options.verify_peer = false;
+  options.certificate_pem = apparch::test_support::kTlsTestCertificate;
+  options.private_key_pem = apparch::test_support::kTlsTestPrivateKey;
+  options.handshake_timeout_ms = 4000;
+  return options;
+}
+
+WebRtcMediaSection audio_section() {
+  WebRtcMediaSection section;
+  section.mid = "0";
+  section.type = "audio";
+  section.codecs = {{111, "opus", 48000U, 2}, {0, "PCMU", 8000U, 0}};
+  section.fmtp = {"111 minptime=10;useinbandfec=1"};
+  section.rtcp_fb = {"111 nack"};
+  return section;
+}
+
+WebRtcMediaSection video_section() {
+  WebRtcMediaSection section;
+  section.mid = "1";
+  section.type = "video";
+  section.codecs = {{96, "H264", 90000U, 0}};
+  section.fmtp = {"96 profile-level-id=42e01f"};
+  section.rtcp_fb = {"96 nack", "96 pli"};
+  return section;
+}
+
+IceCredentials test_ice_creds() {
+  IceCredentials credentials;
+  credentials.local_ufrag = "localUfrag";
+  credentials.local_password = "localPassword123456";
+  credentials.remote_ufrag = "remoteUfrag";
+  credentials.remote_password = "remotePassword12345";
+  return credentials;
+}
+
+bool connect_webrtc_pair(WebRtcSession& offerer, WebRtcSession& answerer) {
+  std::atomic<bool> server_ok{false};
+  std::thread server_thread([&] {
+    auto connected = answerer.connect();
+    server_ok.store(connected.ok());
+  });
+  auto client_connected = offerer.connect();
+  server_thread.join();
+  return client_connected.ok() && server_ok.load();
+}
+
+bool connect_webrtc_pair_with_sdp(WebRtcSession& offerer,
+                                  WebRtcSession& answerer,
+                                  std::string* offer_out = nullptr,
+                                  std::string* answer_out = nullptr) {
+  WebRtcSdpOptions offer_opts;
+  offer_opts.dtls = test_webrtc_dtls_options();
+  offer_opts.local_candidates.clear();
+  auto offer = offerer.create_offer({audio_section(), video_section()},
+                                    offer_opts);
+  if (!offer.ok()) return false;
+
+  WebRtcSdpOptions answer_opts;
+  answer_opts.dtls = test_webrtc_dtls_options();
+  auto answer = answerer.create_answer(offer.value(),
+                                       {audio_section(), video_section()},
+                                       answer_opts);
+  if (!answer.ok()) return false;
+
+  auto remote_set = offerer.set_remote_description(answer.value());
+  if (!remote_set.ok()) return false;
+  if (offer_out != nullptr) *offer_out = offer.value();
+  if (answer_out != nullptr) *answer_out = answer.value();
+  return connect_webrtc_pair(offerer, answerer);
+}
+
+std::optional<WebRtcInboundPacket> receive_until(
+    WebRtcSession& session, WebRtcInboundType type, int timeout_ms) {
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               deadline - std::chrono::steady_clock::now())
+                               .count();
+    auto packet = session.receive(static_cast<int>(remaining > 0 ? remaining : 1));
+    if (!packet.ok()) return std::nullopt;
+    if (packet.value().has_value() && packet.value()->type == type) {
+      return std::move(packet.value());
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("ICE packet helpers build, verify and answer STUN without socket I/O") {
+  IceCredentials creds = test_ice_creds();
+  IceCheckOptions options;
+  options.controlling = true;
+  options.use_candidate = true;
+  options.tie_breaker = 1234567U;
+
+  std::array<std::uint8_t, 12> txid{};
+  auto request = ice_build_binding_request_packet(2130706431U, creds, options,
+                                                  &txid);
+  APPARCH_CHECK(request.ok());
+  if (!request.ok()) return;
+  APPARCH_CHECK(ice_is_stun(request.value()));
+  const std::array<std::uint8_t, 12> zero_txid{};
+  APPARCH_CHECK(txid != zero_txid);
+
+  IceCredentials peer_creds;
+  peer_creds.local_ufrag = creds.remote_ufrag;
+  peer_creds.local_password = creds.remote_password;
+  peer_creds.remote_ufrag = creds.local_ufrag;
+  peer_creds.remote_password = creds.local_password;
+
+  const Endpoint observed{"127.0.0.1", 45678U};
+  auto processed = ice_process_binding_datagram(request.value(), observed,
+                                                peer_creds, false, 99999U);
+  APPARCH_CHECK(processed.ok() && processed.value().has_value());
+  if (!processed.ok() || !processed.value().has_value()) return;
+  APPARCH_CHECK(processed.value()->inbound.use_candidate);
+  APPARCH_CHECK_EQ(processed.value()->inbound.from.port, observed.port);
+  APPARCH_CHECK(ice_is_stun(processed.value()->reply));
+
+  auto classified = ice_classify_binding_response_packet(
+      processed.value()->reply, observed, observed, txid, creds);
+  APPARCH_CHECK(classified.ok() && classified.value().has_value());
+  if (classified.ok() && classified.value().has_value()) {
+    APPARCH_CHECK(classified.value()->succeeded);
+    APPARCH_CHECK_EQ(classified.value()->mapped.port, observed.port);
+  }
+
+  // Wrong password or non-STUN datagrams are ignored with no reply.
+  IceCredentials wrong_creds = peer_creds;
+  wrong_creds.local_password = "wrong-password-0000";
+  auto rejected = ice_process_binding_datagram(request.value(), observed,
+                                               wrong_creds, false, 1U);
+  APPARCH_CHECK(rejected.ok() && !rejected.value().has_value());
+  APPARCH_CHECK(!ice_is_stun(std::string_view("\x80\x60\x00\x01", 4U)));
+}
+
+APPARCH_TEST_CASE("IceAgent controlled side nominates on USE-CANDIDATE and re-answers") {
+  auto server_sock = UdpSocket::bind({"127.0.0.1", 0U});
+  auto peer_sock = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(server_sock.ok() && peer_sock.ok());
+  if (!server_sock.ok() || !peer_sock.ok()) return;
+  auto server_socket = std::move(server_sock).take();
+  auto peer_socket = std::move(peer_sock).take();
+
+  IceCandidate local;
+  local.type = IceCandidateType::kHost;
+  local.foundation = "1";
+  local.endpoint = {"127.0.0.1", server_socket->port()};
+  local.base = local.endpoint;
+  local.priority = ice_candidate_priority(IceCandidateType::kHost, 65535U, 1);
+  IceCandidate remote = local;
+  remote.endpoint = {"127.0.0.1", peer_socket->port()};
+
+  IceCredentials creds;
+  creds.local_ufrag = "lufrag";
+  creds.local_password = "local-password-123456";
+  creds.remote_ufrag = "rufrag";
+  creds.remote_password = "remote-password-12345";
+  IceCredentials peer_creds;
+  peer_creds.local_ufrag = creds.remote_ufrag;
+  peer_creds.local_password = creds.remote_password;
+  peer_creds.remote_ufrag = creds.local_ufrag;
+  peer_creds.remote_password = creds.local_password;
+
+  auto agent = IceAgent::create({local}, {remote}, creds, false, 1000);
+  APPARCH_CHECK(agent.ok());
+  if (!agent.ok()) return;
+
+  IceCheckOptions check_options;
+  check_options.controlling = true;
+  check_options.use_candidate = true;
+  check_options.timeout_ms = 2000;
+
+  std::atomic<bool> agent_ok{false};
+  std::thread responder([&] {
+    auto first = agent.value().handle_inbound(*server_socket, 2000);
+    auto second = agent.value().handle_inbound(*server_socket, 2000);
+    agent_ok.store(first.ok() && second.ok());
+  });
+
+  auto c1 = ice_connectivity_check(*peer_socket, local.endpoint,
+                                   remote.priority, peer_creds, check_options);
+  auto c2 = ice_connectivity_check(*peer_socket, local.endpoint,
+                                   remote.priority, peer_creds, check_options);
+  responder.join();
+
+  APPARCH_CHECK(c1.ok() && c1.value().succeeded);
+  APPARCH_CHECK(c2.ok() && c2.value().succeeded);
+  APPARCH_CHECK(agent_ok.load());
+  APPARCH_CHECK(!agent.value().controlling());
+  APPARCH_CHECK(agent.value().selected().has_value());
+  if (agent.value().selected().has_value()) {
+    APPARCH_CHECK(agent.value().selected()->nominated);
+  }
+}
+
+APPARCH_TEST_CASE("WebRTC SDP offer/answer negotiates codecs, BUNDLE and rejections") {
+  WebRtcSdpOptions offer_opts;
+  offer_opts.dtls = test_webrtc_dtls_options();
+  offer_opts.connection_address = "127.0.0.1";
+  offer_opts.port = 9U;
+  IceCandidate candidate;
+  candidate.type = IceCandidateType::kHost;
+  candidate.foundation = "host1";
+  candidate.endpoint = {"127.0.0.1", 40000U};
+  candidate.base = candidate.endpoint;
+  candidate.priority = ice_candidate_priority(IceCandidateType::kHost, 65535U, 1);
+  offer_opts.local_candidates = {candidate};
+
+  auto offer = webrtc_make_offer({audio_section(), video_section()}, offer_opts);
+  APPARCH_CHECK(offer.ok());
+  if (!offer.ok()) return;
+  auto parsed_offer = parse_sdp(offer.value());
+  APPARCH_CHECK(parsed_offer.ok());
+  if (!parsed_offer.ok()) return;
+  APPARCH_CHECK_EQ(parsed_offer.value().bundle.size(), std::size_t{2});
+  APPARCH_CHECK_EQ(parsed_offer.value().media.size(), std::size_t{2});
+  APPARCH_CHECK_EQ(parsed_offer.value().media[0].ice_ufrag.size(),
+                   std::size_t{8});
+  APPARCH_CHECK_EQ(parsed_offer.value().media[0].ice_pwd.size(),
+                   std::size_t{24});
+  APPARCH_CHECK_EQ(parsed_offer.value().media[0].candidates.size(),
+                   std::size_t{1});
+  APPARCH_CHECK_EQ(parsed_offer.value().media[1].rtcp_fb.size(),
+                   std::size_t{2});
+
+  // Answerer accepts audio with a subset of codecs, and offers VP8-only for
+  // video -> video m= line is rejected with port=0 and excluded from BUNDLE.
+  WebRtcMediaSection answer_audio = audio_section();
+  answer_audio.codecs = {{111, "opus", 48000U, 2}};
+  answer_audio.formats = {"111"};
+  WebRtcMediaSection answer_video = video_section();
+  answer_video.codecs = {{98, "VP8", 90000U, 0}};
+  answer_video.formats = {"98"};
+  WebRtcSdpOptions answer_opts = offer_opts;
+  answer_opts.port = 41000U;
+  answer_opts.answer_setup = SdpSetup::kPassive;
+  answer_opts.ice_ufrag.clear();
+  answer_opts.ice_password.clear();
+
+  auto answer = webrtc_make_answer(offer.value(),
+                                   {answer_audio, answer_video}, answer_opts);
+  APPARCH_CHECK(answer.ok());
+  if (!answer.ok()) return;
+  auto parsed_answer = parse_sdp(answer.value());
+  APPARCH_CHECK(parsed_answer.ok());
+  if (!parsed_answer.ok()) return;
+  APPARCH_CHECK_EQ(parsed_answer.value().media.size(), std::size_t{2});
+  APPARCH_CHECK_EQ(parsed_answer.value().media[0].port,
+                   static_cast<std::uint16_t>(41000U));
+  APPARCH_CHECK(parsed_answer.value().media[0].setup.has_value() &&
+                *parsed_answer.value().media[0].setup == SdpSetup::kPassive);
+  APPARCH_CHECK(parsed_answer.value().media[0].rtcp_mux);
+  APPARCH_CHECK_EQ(parsed_answer.value().media[1].port,
+                   static_cast<std::uint16_t>(0U));
+  APPARCH_CHECK_EQ(parsed_answer.value().bundle.size(), std::size_t{1});
+  APPARCH_CHECK_EQ(parsed_answer.value().bundle[0], std::string("0"));
+
+  // Both perspectives select the same PT and mid.
+  auto from_offerer = webrtc_negotiated_media(offer.value(), answer.value());
+  auto from_answerer = webrtc_negotiated_media(answer.value(), offer.value());
+  APPARCH_CHECK(from_offerer.ok() && from_answerer.ok());
+  if (from_offerer.ok() && from_answerer.ok()) {
+    APPARCH_CHECK_EQ(from_offerer.value().size(), std::size_t{1});
+    APPARCH_CHECK_EQ(from_offerer.value().size(), from_answerer.value().size());
+    APPARCH_CHECK_EQ(from_offerer.value()[0].mid, std::string("0"));
+    APPARCH_CHECK_EQ(from_offerer.value()[0].payload_type, 111);
+    APPARCH_CHECK_EQ(from_offerer.value()[0].payload_type,
+                     from_answerer.value()[0].payload_type);
+    APPARCH_CHECK(from_offerer.value()[0].bundled);
+  }
+
+  auto reuse = webrtc_can_reuse_transport(offer.value(), answer.value(),
+                                         offer.value(), answer.value());
+  APPARCH_CHECK(reuse.ok() && reuse.value());
+
+  auto altered = parsed_answer.value();
+  altered.media[0].ice_pwd = "different-password-000";
+  auto no_reuse = webrtc_can_reuse_transport(
+      offer.value(), answer.value(), offer.value(), encode_sdp(altered));
+  APPARCH_CHECK(no_reuse.ok() && !no_reuse.value());
+}
+
+APPARCH_TEST_CASE("WebRTC SDP rejects malformed sections and setup roles") {
+  WebRtcSdpOptions options;
+  options.dtls = test_webrtc_dtls_options();
+  APPARCH_CHECK(!webrtc_make_offer({}, options).ok());
+
+  WebRtcMediaSection duplicate = audio_section();
+  APPARCH_CHECK(!webrtc_make_offer({audio_section(), duplicate}, options).ok());
+
+  WebRtcMediaSection bad_pt = audio_section();
+  bad_pt.codecs = {{300, "opus", 48000U, 2}};
+  APPARCH_CHECK(!webrtc_make_offer({bad_pt}, options).ok());
+
+  WebRtcSdpOptions bad_answer_opts = options;
+  bad_answer_opts.answer_setup = SdpSetup::kActpass;
+  auto offer = webrtc_make_offer({audio_section()}, options);
+  APPARCH_CHECK(offer.ok());
+  if (offer.ok()) {
+    APPARCH_CHECK(!webrtc_make_answer(offer.value(), {audio_section()},
+                                      bad_answer_opts)
+                       .ok());
+  }
+}
+
+APPARCH_TEST_CASE("RFC 8285 MID extension encodes, replaces and validates items") {
+  RtpPacket packet;
+  packet.ssrc = 42U;
+  packet.payload = "data";
+  APPARCH_CHECK(rtp_set_mid_extension(packet, 1U, "audio0").ok());
+  // Append a non-MID extension item of id 2 and length 2.
+  packet.extension.push_back(static_cast<char>(0x22));
+  packet.extension.push_back('x');
+  packet.extension.push_back('y');
+  // Replace the MID: old item must not shadow the new value.
+  APPARCH_CHECK(rtp_set_mid_extension(packet, 1U, "video1").ok());
+
+  auto wire = encode_rtp(packet);
+  APPARCH_CHECK(wire.ok());
+  if (!wire.ok()) return;
+  auto decoded = decode_rtp(wire.value());
+  APPARCH_CHECK(decoded.ok());
+  if (!decoded.ok()) return;
+  APPARCH_CHECK(decoded.value().has_extension);
+  APPARCH_CHECK_EQ(decoded.value().extension_profile,
+                   kRtpOneByteExtensionProfile);
+  auto mid = rtp_mid_extension(decoded.value(), 1U);
+  APPARCH_CHECK(mid.ok() && mid.value().has_value());
+  if (mid.ok() && mid.value().has_value()) {
+    APPARCH_CHECK_EQ(*mid.value(), std::string("video1"));
+  }
+
+  RtpPacket bad = decoded.value();
+  bad.extension = std::string(1U, static_cast<char>(0x15));  // claims 5 bytes
+  APPARCH_CHECK(!rtp_mid_extension(bad, 1U).ok());
+  APPARCH_CHECK(!rtp_set_mid_extension(packet, 0U, "x").ok());
+  APPARCH_CHECK(!rtp_set_mid_extension(packet, 15U, "x").ok());
+  APPARCH_CHECK(!rtp_set_mid_extension(packet, 1U, "").ok());
+  APPARCH_CHECK(!rtp_set_mid_extension(packet, 1U, "1234567890123456").ok());
+}
+
+APPARCH_TEST_CASE("WebRtcSession binds SDP and requires DTLS backend or connect") {
+  WebRtcSessionOptions offerer_options;
+  offerer_options.dtls = test_webrtc_dtls_options();
+  offerer_options.controlling = true;
+  WebRtcSessionOptions answerer_options = offerer_options;
+  answerer_options.controlling = false;
+
+  auto offerer = WebRtcSession::create(offerer_options);
+  auto answerer = WebRtcSession::create(answerer_options);
+  APPARCH_CHECK(offerer.ok() && answerer.ok());
+  if (!offerer.ok() || !answerer.ok()) return;
+
+  APPARCH_CHECK_EQ(offerer.value().local_ice_ufrag().size(), std::size_t{8});
+  APPARCH_CHECK(offerer.value().local_port() != 0U);
+  APPARCH_CHECK_EQ(offerer.value().local_candidates().front().endpoint.port,
+                   offerer.value().local_port());
+
+  std::string offer_sdp;
+  std::string answer_sdp;
+  const bool paired = [&]() {
+    WebRtcSdpOptions sdp_options;
+    sdp_options.dtls = test_webrtc_dtls_options();
+    auto offer = offerer.value().create_offer({audio_section(), video_section()},
+                                              sdp_options);
+    if (!offer.ok()) return false;
+    offer_sdp = offer.value();
+    auto answer = answerer.value().create_answer(offer_sdp,
+                                                 {audio_section(), video_section()},
+                                                 sdp_options);
+    if (!answer.ok()) return false;
+    answer_sdp = answer.value();
+    return offerer.value().set_remote_description(answer_sdp).ok();
+  }();
+  APPARCH_CHECK(paired);
+  if (!paired) return;
+
+  auto parsed_offer = parse_sdp(offer_sdp);
+  APPARCH_CHECK(parsed_offer.ok());
+  if (parsed_offer.ok()) {
+    APPARCH_CHECK_EQ(parsed_offer.value().media[0].port,
+                     offerer.value().local_port());
+    APPARCH_CHECK_EQ(parsed_offer.value().media[0].candidates.front().port,
+                     offerer.value().local_port());
+  }
+
+  RtpPacket packet;
+  packet.ssrc = 0x1234U;
+  APPARCH_CHECK(!offerer.value().send_rtp("0", packet).ok());
+
+  if (!dtls_available()) {
+    auto connected = offerer.value().connect();
+    APPARCH_CHECK(!connected.ok() && connected.error().is(ErrorCode::kNotConfigured));
+    APPARCH_CHECK(!offerer.value().connected());
+  }
+}
+
+namespace {
+
+bool run_dtls_pair_with_noise(DtlsSrtpSession* server_out,
+                              DtlsSrtpSession* client_out) {
+  if (!dtls_available()) return true;
+  auto server_socket_result = UdpSocket::bind({"127.0.0.1", 0U});
+  auto client_socket_result = UdpSocket::bind({"127.0.0.1", 0U});
+  auto noise_socket_result = UdpSocket::bind({"127.0.0.1", 0U});
+  if (!server_socket_result.ok() || !client_socket_result.ok() ||
+      !noise_socket_result.ok()) {
+    return false;
+  }
+  auto server_socket = std::move(server_socket_result).take();
+  auto client_socket = std::move(client_socket_result).take();
+  auto noise_socket = std::move(noise_socket_result).take();
+
+  DtlsSrtpOptions options;
+  options.dtls = test_webrtc_dtls_options();
+  auto offer = dtls_srtp_make_offer(options);
+  if (!offer.ok()) return false;
+  DtlsSrtpOptions answer_options;
+  answer_options.dtls = options.dtls;
+  auto answer = dtls_srtp_make_answer(offer.value(), answer_options);
+  if (!answer.ok()) return false;
+
+  std::atomic<bool> server_ok{false};
+  std::thread server_thread([&] {
+    auto negotiated = dtls_srtp_handshake(
+        *server_socket, Endpoint{}, offer.value(), answer.value(),
+        options.dtls, {SrtpSuite::kAeadAes128Gcm});
+    if (negotiated.ok()) {
+      *server_out = std::move(negotiated).take();
+      server_ok.store(true);
+    }
+  });
+
+  // Fire non-DTLS STUN datagrams from an unrelated socket before the client
+  // connects. Without DTLS BIO filtering, accept() would latch onto the noise
+  // socket as its peer or feed STUN bytes into OpenSSL.
+  IceCredentials noise_creds;
+  noise_creds.local_ufrag = "noiseUfrag";
+  noise_creds.local_password = "noisePassword1234567";
+  noise_creds.remote_ufrag = "noisePeer";
+  noise_creds.remote_password = "noisePeerPassword1234";
+  IceCheckOptions noise_options;
+  noise_options.controlling = true;
+  for (int i = 0; i < 5; ++i) {
+    auto packet = ice_build_binding_request_packet(12345U, noise_creds,
+                                                   noise_options, nullptr);
+    if (packet.ok()) {
+      (*noise_socket).send_to({"127.0.0.1", (*server_socket).port()},
+                              packet.value().data(), packet.value().size());
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  auto client_negotiated = dtls_srtp_handshake(
+      *client_socket, {"127.0.0.1", (*server_socket).port()}, answer.value(),
+      offer.value(), answer_options.dtls, {SrtpSuite::kAeadAes128Gcm});
+  server_thread.join();
+  if (!client_negotiated.ok() || !server_ok.load()) return false;
+  *client_out = std::move(client_negotiated).take();
+  return server_out->dtls.peer().port == (*client_socket).port();
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("DTLS BIO skips STUN packets and non-DTLS source endpoints") {
+  if (!dtls_available()) return;
+  DtlsSrtpSession server_session;
+  DtlsSrtpSession client_session;
+  const bool ok = run_dtls_pair_with_noise(&server_session, &client_session);
+  APPARCH_CHECK(ok);
+}
+
+APPARCH_TEST_CASE("WebRtcSession end-to-end ICE, DTLS-SRTP GCM, BUNDLE audio+video and RTCP") {
+  if (!dtls_available()) return;
+
+  WebRtcSessionOptions offerer_options;
+  offerer_options.dtls = test_webrtc_dtls_options();
+  offerer_options.controlling = true;
+  offerer_options.srtp_suites = {SrtpSuite::kAeadAes128Gcm,
+                                SrtpSuite::kAes128CmSha1_80};
+  WebRtcSessionOptions answerer_options = offerer_options;
+  answerer_options.controlling = false;
+
+  auto offerer = WebRtcSession::create(offerer_options);
+  auto answerer = WebRtcSession::create(answerer_options);
+  APPARCH_CHECK(offerer.ok() && answerer.ok());
+  if (!offerer.ok() || !answerer.ok()) return;
+
+  std::string offer_sdp;
+  std::string answer_sdp;
+  APPARCH_CHECK(connect_webrtc_pair_with_sdp(offerer.value(), answerer.value(),
+                                             &offer_sdp, &answer_sdp));
+  APPARCH_CHECK(offerer.value().connected() && answerer.value().connected());
+  APPARCH_CHECK(offerer.value().srtp_suite() == SrtpSuite::kAeadAes128Gcm);
+  APPARCH_CHECK_EQ(offerer.value().srtp_suite(), answerer.value().srtp_suite());
+  APPARCH_CHECK_EQ(offerer.value().selected_remote().port,
+                   answerer.value().local_port());
+  APPARCH_CHECK_EQ(answerer.value().selected_remote().port,
+                   offerer.value().local_port());
+
+  // Send video (mid "1") and audio (mid "0") multiplexed on the same socket.
+  RtpPacket video;
+  video.payload_type = 77U;  // stamped with negotiated PT 96 by send_rtp
+  video.ssrc = 0xAAAA0001U;
+  video.sequence = 10U;
+  video.timestamp = 9000U;
+  video.payload = "video-packet-1";
+  APPARCH_CHECK(offerer.value().send_rtp("1", video).ok());
+
+  RtpPacket audio;
+  audio.payload_type = 77U;
+  audio.ssrc = 0xBBBB0002U;
+  audio.sequence = 20U;
+  audio.timestamp = 48000U;
+  audio.payload = "audio-packet-1";
+  APPARCH_CHECK(offerer.value().send_rtp("0", audio).ok());
+
+  auto first = receive_until(answerer.value(), WebRtcInboundType::kRtp, 2000);
+  auto second = receive_until(answerer.value(), WebRtcInboundType::kRtp, 2000);
+  APPARCH_CHECK(first.has_value() && second.has_value());
+  if (first.has_value() && second.has_value()) {
+    APPARCH_CHECK_EQ(first->rtp.payload, std::string("video-packet-1"));
+    APPARCH_CHECK_EQ(first->mid, std::string("1"));
+    APPARCH_CHECK_EQ(first->rtp.payload_type, static_cast<std::uint8_t>(96U));
+    APPARCH_CHECK_EQ(second->rtp.payload, std::string("audio-packet-1"));
+    APPARCH_CHECK_EQ(second->mid, std::string("0"));
+    APPARCH_CHECK_EQ(second->rtp.payload_type, static_cast<std::uint8_t>(111U));
+  }
+
+  // Reverse direction audio from answerer back to offerer.
+  RtpPacket back;
+  back.ssrc = 0xCCCC0003U;
+  back.sequence = 7U;
+  back.timestamp = 960U;
+  back.payload = "answerer-audio";
+  APPARCH_CHECK(answerer.value().send_rtp("0", back).ok());
+  auto received_back = receive_until(offerer.value(), WebRtcInboundType::kRtp,
+                                     2000);
+  APPARCH_CHECK(received_back.has_value());
+  if (received_back.has_value()) {
+    APPARCH_CHECK_EQ(received_back->mid, std::string("0"));
+    APPARCH_CHECK_EQ(received_back->rtp.payload, std::string("answerer-audio"));
+    APPARCH_CHECK_EQ(received_back->rtp.ssrc, 0xCCCC0003U);
+  }
+
+  // Compound RTCP over SRTCP on the same BUNDLE socket.
+  RtcpPacket sr;
+  sr.packet_type = kRtcpTypeSr;
+  sr.ssrc = 0xAAAA0001U;
+  sr.ntp_timestamp = 0x0102030405060708ULL;
+  sr.rtp_timestamp = 90000U;
+  sr.packet_count = 2U;
+  sr.octet_count = 200U;
+  RtcpSdesChunk chunk;
+  chunk.ssrc = 0xAAAA0001U;
+  chunk.items = {{kRtcpSdesCname, "user@apparch"}};
+  RtcpPacket sdes;
+  sdes.packet_type = kRtcpTypeSdes;
+  sdes.sdes_chunks = {chunk};
+  auto compound = encode_rtcp_compound({sr, sdes});
+  APPARCH_CHECK(compound.ok());
+  if (compound.ok()) {
+    APPARCH_CHECK(offerer.value().send_rtcp("1", compound.value()).ok());
+  }
+  auto rtcp_event = receive_until(answerer.value(), WebRtcInboundType::kRtcp,
+                                  2000);
+  APPARCH_CHECK(rtcp_event.has_value());
+  if (rtcp_event.has_value()) {
+    APPARCH_CHECK_EQ(rtcp_event->rtcp.size(), std::size_t{2});
+    APPARCH_CHECK_EQ(rtcp_event->rtcp[0].packet_type,
+                     static_cast<std::uint8_t>(kRtcpTypeSr));
+  }
+}
+
+APPARCH_TEST_CASE("WebRtcSession BUNDLE keeps per-SSRC SRTP sequence state independent") {
+  if (!dtls_available()) return;
+
+  WebRtcSessionOptions offerer_options;
+  offerer_options.dtls = test_webrtc_dtls_options();
+  offerer_options.controlling = true;
+  offerer_options.mid_extension_id = 0U;  // exercise SSRC / PT demux
+  WebRtcSessionOptions answerer_options = offerer_options;
+  answerer_options.controlling = false;
+  answerer_options.srtp_suites = {SrtpSuite::kAes128CmSha1_80};
+
+  auto offerer = WebRtcSession::create(offerer_options);
+  auto answerer = WebRtcSession::create(answerer_options);
+  APPARCH_CHECK(offerer.ok() && answerer.ok());
+  if (!offerer.ok() || !answerer.ok()) return;
+  APPARCH_CHECK(connect_webrtc_pair_with_sdp(offerer.value(), answerer.value()));
+  APPARCH_CHECK(offerer.value().srtp_suite() == SrtpSuite::kAes128CmSha1_80);
+
+  APPARCH_CHECK(answerer.value().set_remote_ssrc("0", 0x55550002U).ok());
+  // Two audio streams interleaved with widely separated sequence numbers:
+  // sharing one SrtpContext per session would reject these as replays/rollover.
+  const std::uint32_t ssrc_a = 0x55550001U;
+  const std::uint32_t ssrc_b = 0x55550002U;
+  for (std::uint16_t step = 0U; step < 4U; ++step) {
+    RtpPacket a;
+    a.ssrc = ssrc_a;
+    a.sequence = static_cast<std::uint16_t>(100U + step);
+    a.timestamp = 48000U * (step + 1U);
+    a.payload = "stream-a-" + std::to_string(step);
+    APPARCH_CHECK(offerer.value().send_rtp("0", a).ok());
+
+    RtpPacket b;
+    b.ssrc = ssrc_b;
+    b.sequence = static_cast<std::uint16_t>(60000U + step);
+    b.timestamp = 48000U * (step + 1U);
+    b.payload = "stream-b-" + std::to_string(step);
+    APPARCH_CHECK(offerer.value().send_rtp("0", b).ok());
+  }
+
+  int count_a = 0;
+  int count_b = 0;
+  for (int i = 0; i < 8; ++i) {
+    auto got = receive_until(answerer.value(), WebRtcInboundType::kRtp, 2000);
+    APPARCH_CHECK(got.has_value());
+    if (!got.has_value()) return;
+    APPARCH_CHECK_EQ(got->mid, std::string("0"));
+    if (got->rtp.ssrc == ssrc_a) {
+      ++count_a;
+      APPARCH_CHECK_EQ(got->rtp.sequence, static_cast<std::uint16_t>(100 + count_a - 1));
+    } else if (got->rtp.ssrc == ssrc_b) {
+      ++count_b;
+      APPARCH_CHECK_EQ(got->rtp.sequence,
+                       static_cast<std::uint16_t>(60000 + count_b - 1));
+    } else {
+      APPARCH_CHECK(got->rtp.ssrc == ssrc_a || got->rtp.ssrc == ssrc_b);
+    }
+  }
+  APPARCH_CHECK_EQ(count_a, 4);
+  APPARCH_CHECK_EQ(count_b, 4);
+}
+
+APPARCH_TEST_CASE("WebRtcSession renegotiates media codecs in place and rejects ICE change") {
+  if (!dtls_available()) return;
+
+  WebRtcSessionOptions offerer_options;
+  offerer_options.dtls = test_webrtc_dtls_options();
+  offerer_options.controlling = true;
+  WebRtcSessionOptions answerer_options = offerer_options;
+  answerer_options.controlling = false;
+
+  auto offerer = WebRtcSession::create(offerer_options);
+  auto answerer = WebRtcSession::create(answerer_options);
+  APPARCH_CHECK(offerer.ok() && answerer.ok());
+  if (!offerer.ok() || !answerer.ok()) return;
+  std::string old_offer;
+  std::string old_answer;
+  APPARCH_CHECK(connect_webrtc_pair_with_sdp(offerer.value(), answerer.value(),
+                                             &old_offer, &old_answer));
+  auto old_offer_parsed = parse_sdp(old_offer);
+  auto old_answer_parsed = parse_sdp(old_answer);
+  APPARCH_CHECK(old_offer_parsed.ok() && old_answer_parsed.ok());
+  if (!old_offer_parsed.ok() || !old_answer_parsed.ok()) return;
+
+  // New offer switches audio codec to PCMU (PT 0) only. Offerer stays DTLS
+  // passive/server (it was offer with actpass answered by active).
+  WebRtcMediaSection pcmu_audio;
+  pcmu_audio.mid = "0";
+  pcmu_audio.type = "audio";
+  pcmu_audio.codecs = {{0, "PCMU", 8000U, 0}};
+
+  WebRtcSdpOptions new_offer_opts;
+  new_offer_opts.dtls = test_webrtc_dtls_options();
+  new_offer_opts.offer_setup = SdpSetup::kPassive;
+  new_offer_opts.ice_ufrag = old_offer_parsed.value().media[0].ice_ufrag;
+  new_offer_opts.ice_password = old_offer_parsed.value().media[0].ice_pwd;
+  new_offer_opts.local_candidates = offerer.value().local_candidates();
+  new_offer_opts.port = offerer.value().local_port();
+  auto new_offer = webrtc_make_offer({pcmu_audio}, new_offer_opts);
+  APPARCH_CHECK(new_offer.ok());
+  if (!new_offer.ok()) return;
+
+  WebRtcSdpOptions new_answer_opts = new_offer_opts;
+  new_answer_opts.answer_setup = SdpSetup::kActive;
+  new_answer_opts.ice_ufrag = old_answer_parsed.value().media[0].ice_ufrag;
+  new_answer_opts.ice_password = old_answer_parsed.value().media[0].ice_pwd;
+  new_answer_opts.local_candidates = answerer.value().local_candidates();
+  new_answer_opts.port = answerer.value().local_port();
+  auto new_answer = webrtc_make_answer(new_offer.value(), {pcmu_audio},
+                                       new_answer_opts);
+  APPARCH_CHECK(new_answer.ok());
+  if (!new_answer.ok()) return;
+
+  APPARCH_CHECK(offerer.value().renegotiate(new_offer.value(), new_answer.value()).ok());
+  APPARCH_CHECK(answerer.value().renegotiate(new_answer.value(), new_offer.value()).ok());
+
+  RtpPacket packet;
+  packet.ssrc = 0x33334444U;
+  packet.sequence = 1U;
+  packet.timestamp = 160U;
+  packet.payload = "pcmu-after-renegotiate";
+  APPARCH_CHECK(offerer.value().send_rtp("0", packet).ok());
+  auto got = receive_until(answerer.value(), WebRtcInboundType::kRtp, 2000);
+  APPARCH_CHECK(got.has_value());
+  if (got.has_value()) {
+    APPARCH_CHECK_EQ(got->rtp.payload_type, static_cast<std::uint8_t>(0U));
+    APPARCH_CHECK_EQ(got->rtp.payload, std::string("pcmu-after-renegotiate"));
+  }
+
+  // ICE credential change requires a fresh transport and is refused here.
+  auto changed = parse_sdp(new_answer.value());
+  APPARCH_CHECK(changed.ok());
+  if (changed.ok()) {
+    changed.value().media[0].ice_pwd = "brand-new-password-999";
+    auto bad_local = webrtc_make_offer({pcmu_audio}, new_offer_opts);
+    APPARCH_CHECK(bad_local.ok());
+    if (bad_local.ok()) {
+      auto rejected = offerer.value().renegotiate(bad_local.value(),
+                                                 encode_sdp(changed.value()));
+      APPARCH_CHECK(!rejected.ok());
+      if (!rejected.ok()) {
+        APPARCH_CHECK(rejected.error().is(ErrorCode::kInvalidState));
+      }
+    }
+  }
+}
+
+APPARCH_TEST_CASE("WebRtcSession rejects a mismatched remote DTLS fingerprint") {
+  if (!dtls_available()) return;
+
+  WebRtcSessionOptions offerer_options;
+  offerer_options.dtls = test_webrtc_dtls_options();
+  offerer_options.controlling = true;
+  offerer_options.ice_timeout_ms = 2500;
+  offerer_options.dtls.handshake_timeout_ms = 2000;
+  WebRtcSessionOptions answerer_options = offerer_options;
+  answerer_options.controlling = false;
+
+  auto offerer = WebRtcSession::create(offerer_options);
+  auto answerer = WebRtcSession::create(answerer_options);
+  APPARCH_CHECK(offerer.ok() && answerer.ok());
+  if (!offerer.ok() || !answerer.ok()) return;
+
+  WebRtcSdpOptions offer_opts;
+  offer_opts.dtls = test_webrtc_dtls_options();
+  auto offer = offerer.value().create_offer({audio_section()}, offer_opts);
+  APPARCH_CHECK(offer.ok());
+  if (!offer.ok()) return;
+  WebRtcSdpOptions answer_opts;
+  answer_opts.dtls = test_webrtc_dtls_options();
+  auto answer = answerer.value().create_answer(offer.value(), {audio_section()},
+                                               answer_opts);
+  APPARCH_CHECK(answer.ok());
+  if (!answer.ok()) return;
+
+  auto mutated = parse_sdp(answer.value());
+  APPARCH_CHECK(mutated.ok());
+  if (!mutated.ok()) return;
+  auto& fp = mutated.value().media[0].fingerprint->value;
+  fp[0] = fp[0] == 'A' ? 'B' : 'A';
+  APPARCH_CHECK(offerer.value().set_remote_description(encode_sdp(mutated.value())).ok());
+
+  std::atomic<bool> answerer_finished{false};
+  std::thread server_thread([&] {
+    (void)answerer.value().connect();
+    answerer_finished.store(true);
+  });
+  auto client_connect = offerer.value().connect();
+  server_thread.join();
+  APPARCH_CHECK(!client_connect.ok());
+  APPARCH_CHECK(answerer_finished.load());
+}
