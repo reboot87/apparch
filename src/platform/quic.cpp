@@ -17,6 +17,9 @@ using foundation::Result;
 
 namespace {
 
+// RFC 9438 section 4: CUBIC scaling constant C.
+constexpr double kCubicC = 0.4;
+
 std::int64_t steady_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -599,6 +602,13 @@ struct QuicConnection::Impl {
   std::int64_t recovery_start_ms = 0;
   std::uint64_t largest_sent_before_loss = 0;
 
+  // RFC 9438 CUBIC state (active when options.congestion.algorithm == kCubic).
+  double cubic_cwnd_mss = 0.0;       // precise congestion window in MSS units
+  double cubic_w_max_mss = 0.0;      // window prior to the last reduction (MSS)
+  double cubic_k = 0.0;              // K parameter in seconds
+  bool cubic_epoch_active = false;   // epoch starts on the first CA ACK
+  std::int64_t cubic_epoch_start_ms = 0;
+
   // RFC 9000 path validation.
   std::string path_challenge;
   bool path_validated = false;
@@ -631,6 +641,13 @@ struct QuicConnection::Impl {
     cwnd_bytes = std::max<std::uint64_t>(
         2U * options.max_packet_payload,
         options.congestion.initial_cwnd_packets * options.max_packet_payload);
+    cubic_cwnd_mss =
+        static_cast<double>(cwnd_bytes) /
+        static_cast<double>(std::max<std::uint64_t>(
+            1U, options.max_packet_payload));
+    cubic_w_max_mss = 0.0;
+    cubic_k = 0.0;
+    cubic_epoch_active = false;
   }
 
   // RFC 9002 section 5.3 RTT estimation. `ack_delay_raw` is in microseconds
@@ -659,16 +676,76 @@ struct QuicConnection::Impl {
     pto_ms = compute_pto_ms();
   }
 
-  // RFC 9002 section 7.3.3 congestion event (NewReno).
+  // Congestion event: RFC 9002 section 7.3.3 (NewReno) or RFC 9438 section 4.7
+  // (CUBIC multiplicative decrease by beta and epoch reset).
+  double cubic_beta_factor() const noexcept {
+    return std::min(0.95, std::max(0.1, options.congestion.cubic_beta));
+  }
+
   void on_congestion_event(std::int64_t now_ms) {
     if (in_recovery) return;
-    cwnd_bytes = std::max<std::uint64_t>(
-        2U * options.max_packet_payload, cwnd_bytes / 2U);
+    const std::uint64_t mss =
+        std::max<std::uint64_t>(1U, options.max_packet_payload);
+    if (options.congestion.algorithm == QuicCongestionAlgorithm::kCubic) {
+      const double beta = cubic_beta_factor();
+      cubic_w_max_mss =
+          static_cast<double>(cwnd_bytes) / static_cast<double>(mss);
+      cubic_cwnd_mss =
+          std::max(2.0, cubic_w_max_mss * beta);
+      cwnd_bytes = static_cast<std::uint64_t>(
+          std::llround(cubic_cwnd_mss * static_cast<double>(mss)));
+      cubic_k = std::cbrt(cubic_w_max_mss * (1.0 - beta) / kCubicC);
+      cubic_epoch_active = false;
+    } else {
+      cwnd_bytes = std::max<std::uint64_t>(2U * options.max_packet_payload,
+                                           cwnd_bytes / 2U);
+    }
     in_slow_start = false;
     in_recovery = true;
     recovery_start_ms = now_ms;
     largest_sent_before_loss = largest_sent_pn;
     ++congestion_events;
+  }
+
+  // RFC 9438 congestion avoidance ACK processing. The window approaches the
+  // target W(t) = max(W_cubic(t), W_est(t)) with gain proportional to the share
+  // of window acknowledged, so that one RTT of acknowledgements moves cwnd
+  // towards W(t) by roughly (W(t) - cwnd). Window stays constant in recovery.
+  void on_cubic_ack(std::uint64_t acked_bytes, std::int64_t now_ms) {
+    const double mss = static_cast<double>(
+        std::max<std::uint64_t>(1U, options.max_packet_payload));
+    if (in_slow_start) {
+      cwnd_bytes += acked_bytes;
+      cubic_cwnd_mss = static_cast<double>(cwnd_bytes) / mss;
+      cubic_epoch_active = false;
+      return;
+    }
+    if (in_recovery || acked_bytes == 0U) return;
+    if (!cubic_epoch_active) {
+      cubic_epoch_active = true;
+      cubic_epoch_start_ms = now_ms;
+      if (cubic_w_max_mss <= 0.0) cubic_w_max_mss = cubic_cwnd_mss;
+      cubic_k = std::cbrt(cubic_w_max_mss * (1.0 - cubic_beta_factor()) /
+                          kCubicC);
+    }
+    const double beta = cubic_beta_factor();
+    const double t =
+        std::max(0.0, static_cast<double>(now_ms - cubic_epoch_start_ms) / 1000.0);
+    const double dt = t - cubic_k;
+    const double w_cubic = kCubicC * dt * dt * dt + cubic_w_max_mss;
+    // W_est(t) = W_max*beta + [3*(1-beta)/(1+beta)] * t / RTT (RFC 9438 4.3).
+    const double rtt_s = std::max(1.0, smoothed_rtt_ms) / 1000.0;
+    const double w_est = cubic_w_max_mss * beta +
+                         (3.0 * (1.0 - beta) / (1.0 + beta)) * (t / rtt_s);
+    const double target = std::max(w_cubic, w_est);
+    if (target <= cubic_cwnd_mss) return;
+    const double share = static_cast<double>(acked_bytes) /
+                         static_cast<double>(std::max<std::uint64_t>(1U,
+                                                                    cwnd_bytes));
+    cubic_cwnd_mss += (target - cubic_cwnd_mss) * share;
+    if (cubic_cwnd_mss > target) cubic_cwnd_mss = target;
+    cwnd_bytes = static_cast<std::uint64_t>(
+        std::llround(cubic_cwnd_mss * static_cast<double>(mss)));
   }
 
   std::size_t estimate_packet_size(std::size_t frame_bytes) const {
@@ -795,7 +872,9 @@ struct QuicConnection::Impl {
         bytes_in_flight = bytes_in_flight >= sent.packet_size
                               ? bytes_in_flight - sent.packet_size
                               : 0U;
-        if (in_slow_start) {
+        if (options.congestion.algorithm == QuicCongestionAlgorithm::kCubic) {
+          on_cubic_ack(sent.packet_size, now_ms);
+        } else if (in_slow_start) {
           cwnd_bytes += sent.packet_size;
         } else {
           const std::uint64_t mss = options.max_packet_payload;
@@ -1203,6 +1282,13 @@ QuicCongestionStats QuicConnection::congestion_stats() const noexcept {
   stats.packets_lost = s.packets_lost;
   stats.in_slow_start = s.in_slow_start;
   stats.path_validated = s.path_validated;
+  if (s.options.congestion.algorithm == QuicCongestionAlgorithm::kCubic &&
+      s.cubic_w_max_mss > 0.0) {
+    stats.cubic_w_max_bytes = static_cast<std::uint64_t>(std::llround(
+        s.cubic_w_max_mss *
+        static_cast<double>(std::max<std::uint64_t>(
+            1U, s.options.max_packet_payload))));
+  }
   return stats;
 }
 

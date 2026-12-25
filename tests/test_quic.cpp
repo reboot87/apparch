@@ -4,6 +4,8 @@
 #include "support/test_helpers.hpp"
 
 #include <chrono>
+#include <cmath>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -17,6 +19,8 @@ namespace {
 
 using apparch::platform::QuicAckRange;
 using apparch::platform::QuicConnection;
+using apparch::platform::QuicCongestionAlgorithm;
+using apparch::platform::QuicCongestionOptions;
 using apparch::platform::QuicConnectionOptions;
 using apparch::platform::QuicFrame;
 using apparch::platform::QuicFrameType;
@@ -714,6 +718,46 @@ std::string make_protected_frame_packet(const QuicKeys& keys,
       .value();
 }
 
+QuicConnectionOptions make_cubic_test_options(const QuicKeys& c2s,
+                                              const QuicKeys& s2c,
+                                              std::uint64_t initial_packets,
+                                              double beta = 0.7) {
+  auto options = make_peer_options(true, c2s, s2c);
+  options.peer_max_data = 64ULL * 1024ULL * 1024ULL;
+  options.peer_max_stream_data = 64ULL * 1024ULL * 1024ULL;
+  options.max_data = 64ULL * 1024ULL * 1024ULL;
+  options.max_stream_data = 64ULL * 1024ULL * 1024ULL;
+  options.congestion.algorithm = QuicCongestionAlgorithm::kCubic;
+  options.congestion.cubic_beta = beta;
+  options.congestion.initial_cwnd_packets = initial_packets;
+  return options;
+}
+
+// Builds an ACK datagram (from the server to the client SCID) that either
+// acknowledges everything through `largest_ack` or omits `drop_pn`.
+std::string make_cubic_ack_packet(const QuicKeys& s2c, std::uint64_t packet_pn,
+                                  std::uint64_t largest_ack,
+                                  std::optional<std::uint64_t> drop_pn) {
+  QuicFrame ack;
+  ack.type = static_cast<std::uint64_t>(QuicFrameType::kAck);
+  ack.largest_ack = largest_ack;
+  ack.ack_delay = 0U;
+  if (!drop_pn.has_value()) {
+    ack.ack_ranges = {{largest_ack, 0U, largest_ack}};
+  } else if (drop_pn.value() == 0U) {
+    ack.ack_ranges = {{largest_ack, 0U,
+                      largest_ack >= 1U ? largest_ack - 1U : 0U}};
+  } else if (drop_pn.value() >= largest_ack) {
+    ack.ack_ranges = {{drop_pn.value() - 1U, 0U, drop_pn.value() - 1U}};
+  } else {
+    // Two ranges: [0, drop-1] and [drop+1, largest].
+    const std::uint64_t high_span = largest_ack - drop_pn.value() - 1U;
+    ack.ack_ranges = {{largest_ack, 0U, high_span},
+                      {drop_pn.value() - 1U, 0U, drop_pn.value() - 1U}};
+  }
+  return make_protected_frame_packet(s2c, "client-scid", packet_pn, ack);
+}
+
 }  // namespace
 
 APPARCH_TEST_CASE("QUIC RFC 9002 RTT estimation and PTO bound") {
@@ -911,4 +955,150 @@ APPARCH_TEST_CASE("QUIC RFC 9000 connection migration and path validation") {
   APPARCH_CHECK(client.value().congestion_stats().path_validated);
   APPARCH_CHECK(!client.value().migrate_to("").ok());
   APPARCH_CHECK(!client.value().migrate_to("too-long-dcid").ok());
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9438 CUBIC multiplicative decrease by beta and recovery hold") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  QuicCongestionOptions defaults;
+  APPARCH_CHECK(defaults.algorithm == QuicCongestionAlgorithm::kNewReno);
+  APPARCH_CHECK(defaults.cubic_beta > 0.69 && defaults.cubic_beta < 0.71);
+
+  auto make_client = [&](QuicConnectionOptions opts) {
+    return QuicConnection::create(std::move(opts));
+  };
+  auto cubic = make_client(make_cubic_test_options(c2s, s2c, 20U, 0.7));
+  auto half_beta = make_client(make_cubic_test_options(c2s, s2c, 20U, 0.5));
+  auto noreno_opts = make_peer_options(true, c2s, s2c);
+  noreno_opts.congestion.initial_cwnd_packets = 20U;
+  auto noreno = make_client(noreno_opts);
+  APPARCH_CHECK(cubic.ok());
+  APPARCH_CHECK(half_beta.ok());
+  APPARCH_CHECK(noreno.ok());
+
+  for (auto* conn : {&cubic.value(), &half_beta.value(), &noreno.value()}) {
+    for (int i = 0; i < 7; ++i) {
+      auto sent = conn->send_stream(0U, "x", false, 1000);
+      APPARCH_CHECK(sent.ok());
+      APPARCH_CHECK_EQ(sent.value().size(), 1U);
+    }
+    APPARCH_CHECK_EQ(conn->next_packet_number(), 7U);
+  }
+
+  // Drop pn 2 (2 + packet_threshold(3) <= largest_ack 6).
+  auto ack = make_cubic_ack_packet(s2c, 1U, 6U, 2U);
+  APPARCH_CHECK(cubic.value().receive_packet(ack, 1050).ok());
+  APPARCH_CHECK(half_beta.value().receive_packet(ack, 1050).ok());
+  APPARCH_CHECK(noreno.value().receive_packet(ack, 1050).ok());
+
+  const auto cs = cubic.value().congestion_stats();
+  const auto hs = half_beta.value().congestion_stats();
+  const auto ns = noreno.value().congestion_stats();
+  APPARCH_CHECK_EQ(cs.congestion_events, 1U);
+  APPARCH_CHECK_EQ(ns.congestion_events, 1U);
+  APPARCH_CHECK(!cs.in_slow_start);
+  APPARCH_CHECK(cs.cubic_w_max_bytes > 24000U &&
+                cs.cubic_w_max_bytes < 24400U);
+  // CUBIC window = beta * W_max; NewReno = W_max / 2.
+  APPARCH_CHECK_EQ(cs.cwnd_bytes,
+                   static_cast<std::uint64_t>(std::llround(
+                       0.7 * static_cast<double>(cs.cubic_w_max_bytes))));
+  APPARCH_CHECK_EQ(hs.cwnd_bytes,
+                   static_cast<std::uint64_t>(std::llround(
+                       0.5 * static_cast<double>(hs.cubic_w_max_bytes))));
+  APPARCH_CHECK(ns.cwnd_bytes < cs.cwnd_bytes);
+  APPARCH_CHECK(cs.cwnd_bytes > ns.cwnd_bytes + 3000U);
+
+  // During congestion recovery cwnd must stay constant on subsequent ACKs.
+  auto held = cubic.value().send_stream(0U, "three-byte", false, 1100);
+  APPARCH_CHECK(held.ok());
+  const std::uint64_t largest =
+      cubic.value().next_packet_number() - 1U;
+  auto ack2 = make_cubic_ack_packet(s2c, 2U, largest, std::nullopt);
+  APPARCH_CHECK(cubic.value().receive_packet(ack2, 1120).ok());
+  const auto after_hold = cubic.value().congestion_stats();
+  APPARCH_CHECK_EQ(after_hold.cwnd_bytes, cs.cwnd_bytes);
+  APPARCH_CHECK_EQ(after_hold.congestion_events, 1U);
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9438 CUBIC concave recovery and convex post-peak growth") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_cubic_test_options(c2s, s2c, 100U));
+  APPARCH_CHECK(client.ok());
+  for (int i = 0; i < 7; ++i) {
+    APPARCH_CHECK(client.value().send_stream(0U, "x", false, 1000).ok());
+  }
+  APPARCH_CHECK(client.value().receive_packet(
+                    make_cubic_ack_packet(s2c, 1U, 6U, 2U), 1050)
+                    .ok());
+  const auto reduced = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(reduced.congestion_events, 1U);
+  APPARCH_CHECK(reduced.cubic_w_max_bytes > 120000U);
+  const double mss = 1200.0;
+  const double w_max_bytes = static_cast<double>(reduced.cubic_w_max_bytes);
+  const double w_max_mss = w_max_bytes / mss;
+  const double k_seconds = std::cbrt(w_max_mss * 0.3 / 0.4);
+  const double k_ms = k_seconds * 1000.0;
+
+  std::uint64_t ack_pn = 2U;
+  auto send_and_ack_all = [&](std::int64_t send_at, std::int64_t ack_at,
+                              std::size_t bytes) {
+    auto sent = client.value().send_stream(0U, std::string(bytes, 'q'), false,
+                                           send_at);
+    APPARCH_CHECK(sent.ok());
+    const std::uint64_t largest = client.value().next_packet_number() - 1U;
+    auto pkt = make_cubic_ack_packet(s2c, ack_pn++, largest, std::nullopt);
+    APPARCH_CHECK(client.value().receive_packet(pkt, ack_at).ok());
+    return client.value().congestion_stats().cwnd_bytes;
+  };
+
+  // Exit the RFC 9002 recovery window; cwnd still held during recovery.
+  const std::int64_t t_out_send = 1050 + reduced.pto_ms + 50;
+  const std::uint64_t held_out =
+      send_and_ack_all(t_out_send, t_out_send + 100, 20000U);
+  APPARCH_CHECK_EQ(held_out, reduced.cwnd_bytes);
+
+  // First post-recovery ACK opens the CUBIC epoch at its timestamp.
+  const std::int64_t epoch_send = t_out_send + 200;
+  const std::int64_t epoch_start = epoch_send + 100;
+  send_and_ack_all(epoch_send, epoch_start, 20000U);
+
+  std::uint64_t cwnd_quarter = 0U;
+  std::uint64_t cwnd_half = 0U;
+  std::uint64_t cwnd_at_k = 0U;
+  std::int64_t next_send = epoch_start + 50;
+  while (true) {
+    const std::int64_t ack_at = next_send + 100;
+    const std::uint64_t cwnd =
+        send_and_ack_all(next_send, ack_at, 30000U);
+    const double elapsed = static_cast<double>(ack_at - epoch_start);
+    if (cwnd_quarter == 0U && elapsed >= 0.25 * k_ms) cwnd_quarter = cwnd;
+    if (cwnd_half == 0U && elapsed >= 0.5 * k_ms) cwnd_half = cwnd;
+    next_send = ack_at + 50;
+    if (elapsed >= k_ms) {
+      cwnd_at_k = cwnd;
+      break;
+    }
+  }
+  APPARCH_CHECK(cwnd_quarter > reduced.cwnd_bytes);
+  APPARCH_CHECK(static_cast<double>(cwnd_quarter) > 0.75 * w_max_bytes);
+  // Concave branch: most of W_max - beta*W_max is recovered in the first half.
+  APPARCH_CHECK(cwnd_at_k > cwnd_half);
+  APPARCH_CHECK((cwnd_half - reduced.cwnd_bytes) >
+                2U * (cwnd_at_k - cwnd_half));
+  // At t = K the target window is W_max (allow slight smoothing lag).
+  APPARCH_CHECK(static_cast<double>(cwnd_at_k) >= 0.90 * w_max_bytes);
+  APPARCH_CHECK(static_cast<double>(cwnd_at_k) <= 1.05 * w_max_bytes);
+
+  // Beyond K the curve becomes convex and probes above W_max.
+  std::uint64_t cwnd_at_2k = cwnd_at_k;
+  while (static_cast<double>(next_send + 100 - epoch_start) <= 2.0 * k_ms) {
+    const std::int64_t ack_at = next_send + 100;
+    cwnd_at_2k = send_and_ack_all(next_send, ack_at, 30000U);
+    next_send = ack_at + 50;
+  }
+  APPARCH_CHECK(cwnd_at_2k > cwnd_at_k);
+  APPARCH_CHECK(static_cast<double>(cwnd_at_2k) > 1.08 * w_max_bytes);
+  APPARCH_CHECK(static_cast<double>(cwnd_at_2k) < 1.40 * w_max_bytes);
 }

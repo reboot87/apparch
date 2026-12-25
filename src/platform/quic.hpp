@@ -7,12 +7,14 @@
 // from a test fixture); no TLS handshake is performed here. The connection is
 // driven by feeding protected datagrams into receive_packet() and pulling
 // protected datagrams out of send_stream()/take_ack()/retransmit(). Includes
-// RFC 9002 RTT estimation, PTO, NewReno congestion control and packet/time
-// threshold loss detection, plus RFC 9000 PATH_CHALLENGE/RESPONSE path
-// validation for connection migration.
+// RFC 9002 RTT estimation, PTO, congestion control (NewReno by default, or
+// RFC 9438 CUBIC with TCP-friendly window estimation) and packet/time threshold
+// loss detection, plus RFC 9000 PATH_CHALLENGE/RESPONSE path validation for
+// connection migration.
 //
 // Boundaries: no TLS 1.3 / QUIC handshake integration, no packet coalescing,
-// no Retry/Version Negotiation, no ECN/BBR/CUBIC congestion control, no
+// no Retry/Version Negotiation, no ECN or BBR congestion control (BBR requires
+// a pacing/delivery-rate model), no
 // DATAGRAM frames, no multi-path scheduling and no NAT rebinding detection.
 
 #include <cstddef>
@@ -137,12 +139,20 @@ foundation::Result<QuicDecodedPacket> quic_unprotect(
     const QuicKeys& keys, std::string_view protected_packet,
     std::size_t dcid_length, std::uint64_t largest_acknowledged);
 
+// Congestion controller selection (RFC 9002 NewReno or RFC 9438 CUBIC).
+enum class QuicCongestionAlgorithm : std::uint8_t {
+  kNewReno = 0,
+  kCubic = 1,
+};
+
 // RFC 9002 loss detection and congestion control tunables.
 struct QuicCongestionOptions {
   std::uint64_t initial_cwnd_packets = 10U;  // RFC 9002 section 7.2.1
   std::uint64_t max_ack_delay_ms = 25U;      // RFC 9002 section 6.2.2
   std::int64_t clock_granularity_ms = 1U;    // RFC 9002 section 5.3
   std::uint64_t packet_threshold = 3U;       // RFC 9002 section 6.1.1
+  QuicCongestionAlgorithm algorithm = QuicCongestionAlgorithm::kNewReno;
+  double cubic_beta = 0.7;  // RFC 9438 multiplicative decrease factor
 };
 
 // Read-only snapshot of RFC 9002 loss-recovery and congestion state.
@@ -158,6 +168,7 @@ struct QuicCongestionStats {
   std::uint64_t packets_lost = 0;
   bool in_slow_start = true;
   bool path_validated = false;
+  std::uint64_t cubic_w_max_bytes = 0;  // non-zero after a CUBIC reduction
 };
 
 struct QuicConnectionOptions {
