@@ -20,6 +20,18 @@ namespace {
 // RFC 9438 section 4: CUBIC scaling constant C.
 constexpr double kCubicC = 0.4;
 
+std::string random_cid_bytes(std::size_t count) {
+  std::random_device rd;
+  std::mt19937 gen(rd());
+  std::uniform_int_distribution<int> dist(0, 255);
+  std::string out;
+  out.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    out.push_back(static_cast<char>(dist(gen)));
+  }
+  return out;
+}
+
 std::int64_t steady_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -206,6 +218,26 @@ Result<std::string> quic_encode_frame(const QuicFrame& frame) {
     out.append(frame.data);
     return out;
   }
+  if (type == static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId)) {
+    if (frame.data.empty() || frame.data.size() > 20U ||
+        frame.reset_token.size() != 16U ||
+        frame.retire_prior_to > frame.sequence_number) {
+      return Error(ErrorCode::kInvalidArgument,
+                   "QUIC: invalid NEW_CONNECTION_ID fields");
+    }
+    append_varint(out, type);
+    append_varint(out, frame.sequence_number);
+    append_varint(out, frame.retire_prior_to);
+    out.push_back(static_cast<char>(frame.data.size()));
+    out.append(frame.data);
+    out.append(frame.reset_token);
+    return out;
+  }
+  if (type == static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId)) {
+    append_varint(out, type);
+    append_varint(out, frame.sequence_number);
+    return out;
+  }
   return Error(ErrorCode::kUnsupported, "QUIC: unsupported frame type");
 }
 
@@ -384,6 +416,37 @@ Result<std::vector<QuicFrame>> quic_decode_frames(std::string_view payload) {
       }
       frame.data.assign(payload.substr(pos, 8U));
       pos += 8U;
+    } else if (frame.type ==
+               static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId)) {
+      auto seq = read_varint(payload, pos);
+      if (!seq) return seq.error();
+      frame.sequence_number = seq.value().first;
+      pos += seq.value().second;
+      auto rpt = read_varint(payload, pos);
+      if (!rpt) return rpt.error();
+      frame.retire_prior_to = rpt.value().first;
+      pos += rpt.value().second;
+      if (pos >= payload.size()) {
+        return Error(ErrorCode::kFormat, "QUIC: NEW_CONNECTION_ID truncated");
+      }
+      const std::size_t len =
+          static_cast<unsigned char>(payload[pos++]);
+      // RFC 9000 19.15: Length 1..20 and 16-byte token required (FRAME_ENCODING_ERROR).
+      if (len < 1U || len > 20U || payload.size() - pos < len + 16U ||
+          frame.retire_prior_to > frame.sequence_number) {
+        return Error(ErrorCode::kFormat,
+                     "QUIC: invalid NEW_CONNECTION_ID encoding");
+      }
+      frame.data.assign(payload.substr(pos, len));
+      pos += len;
+      frame.reset_token.assign(payload.substr(pos, 16U));
+      pos += 16U;
+    } else if (frame.type ==
+               static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId)) {
+      auto seq = read_varint(payload, pos);
+      if (!seq) return seq.error();
+      frame.sequence_number = seq.value().first;
+      pos += seq.value().second;
     } else {
       return Error(ErrorCode::kFormat, "QUIC: unknown frame type");
     }
@@ -613,8 +676,31 @@ struct QuicConnection::Impl {
   std::string path_challenge;
   bool path_validated = false;
 
+  // RFC 9000 section 5.1 connection ID pool state.
+  struct PeerCid {
+    std::uint64_t sequence_number = 0U;
+    std::string cid;
+    std::string reset_token;
+  };
+  struct IssuedCid {
+    std::string cid;
+    bool retired = false;
+  };
+  std::vector<PeerCid> peer_cids;                  // active, sorted by seq
+  std::map<std::uint64_t, IssuedCid> issued_cids;  // our CIDs; seq 0 = SCID
+  std::uint64_t next_issue_seq = 1U;
+  std::uint64_t peer_dcid_seq = 0U;  // sequence of current outgoing DCID
+  std::uint64_t retire_prior_to_received = 0U;
+  std::uint64_t retire_prior_to_sent = 0U;
+  std::vector<std::uint64_t> queued_retire_seqs;
+  std::size_t last_rx_dcid_len = 0U;
+  std::string last_rx_dcid;
+
   explicit Impl(QuicConnectionOptions o) : options(std::move(o)) {
     init_congestion();
+    issued_cids.emplace(0U, IssuedCid{options.scid, false});
+    peer_cids.push_back(PeerCid{0U, options.dcid, {}});
+    last_rx_dcid_len = options.scid.size();
   }
 
   std::int64_t effective_now(std::int64_t now_ms) const {
@@ -756,18 +842,24 @@ struct QuicConnection::Impl {
   Result<std::vector<std::string>> emit_frame(const QuicFrame& frame) {
     auto encoded = quic_encode_frame(frame);
     if (!encoded) return encoded.error();
+    std::string payload = std::move(encoded.value());
     QuicHeader header;
     header.long_header = false;
     header.dcid = options.dcid;
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
     const std::size_t pn_len = quic_packet_number_length(pn, 0U);
+    // RFC 9001 section 5.4: header protection samples 16 bytes starting at
+    // pn_offset + 4, so pn_len + payload must be at least 4 bytes (PADDING).
+    if (pn_len + payload.size() < 4U) {
+      payload.append(4U - pn_len - payload.size(), '\0');
+    }
     auto encoded_header =
-        quic_encode_header(header, pn_len, encoded.value().size());
+        quic_encode_header(header, pn_len, payload.size());
     if (!encoded_header) return encoded_header.error();
     auto packet = quic_protect_packet(
         options.write_keys, false, encoded_header.value().bytes,
-        encoded_header.value().pn_offset, pn_len, pn, encoded.value());
+        encoded_header.value().pn_offset, pn_len, pn, payload);
     if (!packet) return packet.error();
     std::vector<std::string> out;
     out.push_back(std::move(packet.value()));
@@ -990,6 +1082,14 @@ struct QuicConnection::Impl {
       }
       return {};
     }
+    if (frame.type ==
+        static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId)) {
+      return handle_new_connection_id(frame);
+    }
+    if (frame.type ==
+        static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId)) {
+      return handle_retire_connection_id(frame);
+    }
     if ((frame.type & ~0x07ULL) == kStream) {
       StreamRx& state = rx[frame.stream_id];
       for (std::size_t i = 0U; i < frame.data.size(); ++i) {
@@ -1037,6 +1137,119 @@ struct QuicConnection::Impl {
   std::uint64_t max_data_credit() const {
     return bytes_received >= ack_credit_sent ? bytes_received - ack_credit_sent
                                              : 0U;
+  }
+
+  void queue_retire_frame(std::uint64_t seq) {
+    if (std::find(queued_retire_seqs.begin(), queued_retire_seqs.end(), seq) !=
+        queued_retire_seqs.end()) {
+      return;
+    }
+    queued_retire_seqs.push_back(seq);
+    QuicFrame frame;
+    frame.type = static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId);
+    frame.sequence_number = seq;
+    pending_control.push_back(std::move(frame));
+  }
+
+  void queue_issue_new_cid(std::size_t length) {
+    if (length == 0U || length > 20U) return;
+    const std::uint64_t seq = next_issue_seq++;
+    IssuedCid issued{random_cid_bytes(length), false};
+    const std::string cid = issued.cid;
+    issued_cids.emplace(seq, std::move(issued));
+    QuicFrame frame;
+    frame.type = static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId);
+    frame.sequence_number = seq;
+    frame.retire_prior_to = retire_prior_to_sent;
+    frame.data = cid;
+    frame.reset_token = random_cid_bytes(16U);
+    pending_control.push_back(std::move(frame));
+  }
+
+  void use_peer_cid_entry(const PeerCid& entry) {
+    options.dcid = entry.cid;
+    peer_dcid_seq = entry.sequence_number;
+  }
+
+  Result<void> handle_new_connection_id(const QuicFrame& frame) {
+    if (options.dcid.empty()) {
+      return Error(ErrorCode::kFormat,
+                   "QUIC: NEW_CONNECTION_ID with zero-length DCID");
+    }
+    for (const auto& existing : peer_cids) {
+      if (existing.sequence_number == frame.sequence_number) {
+        if (existing.cid == frame.data &&
+            existing.reset_token == frame.reset_token) {
+          return {};  // idempotent retransmission
+        }
+        return Error(ErrorCode::kFormat,
+                     "QUIC: conflicting NEW_CONNECTION_ID sequence");
+      }
+      if (existing.cid == frame.data ||
+          existing.reset_token == frame.reset_token) {
+        return Error(ErrorCode::kFormat,
+                     "QUIC: duplicate CID/reset token in NEW_CONNECTION_ID");
+      }
+    }
+    if (frame.retire_prior_to > retire_prior_to_received) {
+      retire_prior_to_received = frame.retire_prior_to;
+    }
+    const std::uint64_t rpt = retire_prior_to_received;
+    // RFC 9000 section 5.1.2: retire seq < Retire Prior To BEFORE adding the
+    // newly provided connection ID.
+    std::vector<PeerCid> kept;
+    kept.reserve(peer_cids.size());
+    bool current_removed = false;
+    for (const auto& entry : peer_cids) {
+      if (entry.sequence_number < rpt) {
+        queue_retire_frame(entry.sequence_number);
+        if (entry.sequence_number == peer_dcid_seq) current_removed = true;
+      } else {
+        kept.push_back(entry);
+      }
+    }
+    peer_cids = std::move(kept);
+    if (current_removed && !peer_cids.empty()) {
+      use_peer_cid_entry(peer_cids.front());
+      current_removed = false;
+    }
+    if (frame.sequence_number < rpt) {
+      // New CID itself precedes Retire Prior To: retire it without using it.
+      queue_retire_frame(frame.sequence_number);
+      return {};
+    }
+    if (peer_cids.size() + 1U > options.active_connection_id_limit) {
+      return Error(ErrorCode::kInvalidState,
+                   "QUIC: active_connection_id_limit exceeded");
+    }
+    peer_cids.push_back(
+        PeerCid{frame.sequence_number, frame.data, frame.reset_token});
+    std::sort(peer_cids.begin(), peer_cids.end(),
+              [](const PeerCid& a, const PeerCid& b) {
+                return a.sequence_number < b.sequence_number;
+              });
+    if (current_removed) {
+      use_peer_cid_entry(peer_cids.back());
+    }
+    return {};
+  }
+
+  Result<void> handle_retire_connection_id(const QuicFrame& frame) {
+    auto it = issued_cids.find(frame.sequence_number);
+    if (it == issued_cids.end()) {
+      return Error(ErrorCode::kFormat,
+                   "QUIC: RETIRE_CONNECTION_ID for unknown sequence");
+    }
+    if (it->second.retired) return {};  // duplicate retire: idempotent
+    if (it->second.cid == last_rx_dcid) {
+      return Error(ErrorCode::kFormat,
+                   "QUIC: RETIRE_CONNECTION_ID refers to packet DCID");
+    }
+    it->second.retired = true;
+    // RFC 9000 section 5.1.1 SHOULD: supply a fresh replacement CID. Use the
+    // initial SCID length so receive-side CID-length matching stays bounded.
+    queue_issue_new_cid(options.scid.size());
+    return {};
   }
 };
 
@@ -1094,9 +1307,39 @@ Result<std::size_t> QuicConnection::receive_packet(std::string_view packet,
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
   auto& s = *impl_;
-  auto decoded = quic_unprotect(s.options.read_keys, packet,
-                                s.options.scid.size(), s.largest_received_pn);
-  if (!decoded) return decoded.error();
+  const bool short_header =
+      !packet.empty() &&
+      (static_cast<unsigned char>(packet[0]) & 0x80U) == 0U;
+  foundation::Result<QuicDecodedPacket> decoded =
+      quic_unprotect(s.options.read_keys, packet, s.options.scid.size(),
+                     s.largest_received_pn);
+  std::size_t matched_dcid_len = s.options.scid.size();
+  if (short_header && !decoded) {
+    // Short headers do not carry DCID length on the wire: try all active
+    // issued local CID lengths (AEAD verification rejects wrong lengths).
+    std::vector<std::size_t> candidates{s.last_rx_dcid_len,
+                                        s.options.scid.size()};
+    for (const auto& entry : s.issued_cids) {
+      if (!entry.second.retired) candidates.push_back(entry.second.cid.size());
+    }
+    for (const std::size_t len : candidates) {
+      if (len == 0U || len > 20U || packet.size() <= 1U + len) continue;
+      auto attempt = quic_unprotect(s.options.read_keys, packet, len,
+                                    s.largest_received_pn);
+      if (attempt) {
+        decoded = std::move(attempt);
+        matched_dcid_len = len;
+        break;
+      }
+    }
+    if (!decoded) return decoded.error();
+  }
+  if (short_header && packet.size() >= 1U + matched_dcid_len) {
+    s.last_rx_dcid_len = matched_dcid_len;
+    s.last_rx_dcid.assign(packet.substr(1U, matched_dcid_len));
+  } else {
+    s.last_rx_dcid.clear();
+  }
   if (decoded.value().packet_number > s.largest_received_pn) {
     s.largest_received_pn = decoded.value().packet_number;
   }
@@ -1184,6 +1427,10 @@ Result<std::optional<std::string>> QuicConnection::take_control() {
   const std::uint64_t pn = s.next_pn++;
   header.packet_number = pn;
   const std::size_t pn_len = quic_packet_number_length(pn, 0U);
+  // RFC 9001 section 5.4 header protection sample needs pn_len+payload >= 4.
+  if (pn_len + payload.size() < 4U) {
+    payload.append(4U - pn_len - payload.size(), '\0');
+  }
   auto encoded_header = quic_encode_header(header, pn_len, payload.size());
   if (!encoded_header) return encoded_header.error();
   auto packet = quic_protect_packet(
@@ -1239,13 +1486,13 @@ Result<std::string> QuicConnection::migrate_to(std::string new_dcid) {
   if (!impl_ || impl_->is_closed) {
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
-  // The short-header DCID length is not carried on the wire; the receiver
-  // locates the packet number using its own SCID length. Keep the DCID length
-  // stable so existing single-CID unprotection continues to work.
+  // Short-header DCID length is not carried on the wire, but the receiver
+  // locates the packet number using the length of the local CID it issued;
+  // variable-length DCIDs (1..20 bytes) are supported via candidate matching.
   auto& s = *impl_;
-  if (new_dcid.empty() || new_dcid.size() != s.options.dcid.size()) {
+  if (new_dcid.empty() || new_dcid.size() > 20U) {
     return Error(ErrorCode::kInvalidArgument,
-                 "QUIC: migrated DCID must keep the peer SCID length");
+                 "QUIC: migrated DCID length must be 1..20 bytes");
   }
   std::random_device rd;
   std::mt19937 gen(rd());
@@ -1256,6 +1503,12 @@ Result<std::string> QuicConnection::migrate_to(std::string new_dcid) {
     challenge.push_back(static_cast<char>(dist(gen)));
   }
   s.options.dcid = std::move(new_dcid);
+  for (const auto& entry : s.peer_cids) {
+    if (entry.cid == s.options.dcid) {
+      s.peer_dcid_seq = entry.sequence_number;
+      break;
+    }
+  }
   s.path_challenge = challenge;
   s.path_validated = false;
   QuicFrame frame;
@@ -1264,6 +1517,110 @@ Result<std::string> QuicConnection::migrate_to(std::string new_dcid) {
   auto emitted = s.emit_frame(frame);
   if (!emitted) return emitted.error();
   return std::move(emitted.value().front());
+}
+
+Result<std::string> QuicConnection::issue_connection_id(
+    std::string connection_id, std::string reset_token,
+    std::uint64_t retire_prior_to) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (connection_id.empty() || connection_id.size() > 20U ||
+      reset_token.size() != 16U || retire_prior_to > s.next_issue_seq) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: invalid NEW_CONNECTION_ID parameters");
+  }
+  for (const auto& entry : s.issued_cids) {
+    if (entry.second.cid == connection_id) {
+      return Error(ErrorCode::kInvalidArgument, "QUIC: duplicate issued CID");
+    }
+  }
+  const std::uint64_t seq = s.next_issue_seq++;
+  if (retire_prior_to > seq) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: retire_prior_to exceeds sequence number");
+  }
+  s.issued_cids[seq] = Impl::IssuedCid{connection_id, false};
+  if (retire_prior_to > s.retire_prior_to_sent) {
+    s.retire_prior_to_sent = retire_prior_to;
+  }
+  for (auto& entry : s.issued_cids) {
+    if (entry.first < s.retire_prior_to_sent) entry.second.retired = true;
+  }
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId);
+  frame.sequence_number = seq;
+  frame.retire_prior_to = s.retire_prior_to_sent;
+  frame.data = std::move(connection_id);
+  frame.reset_token = std::move(reset_token);
+  auto emitted = s.emit_frame(frame);
+  if (!emitted) return emitted.error();
+  return std::move(emitted.value().front());
+}
+
+Result<std::string> QuicConnection::retire_connection_id(
+    std::uint64_t sequence_number) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  auto it = std::find_if(
+      s.peer_cids.begin(), s.peer_cids.end(),
+      [&](const Impl::PeerCid& c) { return c.sequence_number == sequence_number; });
+  if (it == s.peer_cids.end()) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: unknown or already retired peer CID");
+  }
+  std::string new_dcid = s.options.dcid;
+  std::uint64_t new_seq = s.peer_dcid_seq;
+  if (it->cid == s.options.dcid) {
+    auto alt = std::find_if(
+        s.peer_cids.begin(), s.peer_cids.end(),
+        [&](const Impl::PeerCid& c) { return c.sequence_number != sequence_number; });
+    if (alt == s.peer_cids.end()) {
+      return Error(ErrorCode::kInvalidState,
+                   "QUIC: no alternative peer CID available");
+    }
+    new_dcid = alt->cid;
+    new_seq = alt->sequence_number;
+  }
+  s.peer_cids.erase(it);
+  s.options.dcid = std::move(new_dcid);
+  s.peer_dcid_seq = new_seq;
+  s.queue_retire_frame(sequence_number);
+  return s.options.dcid;
+}
+
+Result<std::string> QuicConnection::rotate_peer_dcid() {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  auto alt = std::find_if(s.peer_cids.begin(), s.peer_cids.end(),
+                          [&](const Impl::PeerCid& c) {
+                            return c.cid != s.options.dcid;
+                          });
+  if (alt == s.peer_cids.end()) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: no alternative peer CID available");
+  }
+  const std::uint64_t old_seq = s.peer_dcid_seq;
+  const std::string new_dcid = alt->cid;
+  const std::uint64_t new_seq = alt->sequence_number;
+  s.peer_cids.erase(std::remove_if(s.peer_cids.begin(), s.peer_cids.end(),
+                                   [&](const Impl::PeerCid& c) {
+                                     return c.sequence_number == old_seq;
+                                   }),
+                    s.peer_cids.end());
+  s.options.dcid = new_dcid;
+  s.peer_dcid_seq = new_seq;
+  s.queue_retire_frame(old_seq);
+  return s.options.dcid;
+}
+
+std::uint64_t QuicConnection::current_peer_dcid_sequence() const noexcept {
+  return impl_ ? impl_->peer_dcid_seq : 0U;
 }
 
 QuicCongestionStats QuicConnection::congestion_stats() const noexcept {

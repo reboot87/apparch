@@ -954,7 +954,7 @@ APPARCH_TEST_CASE("QUIC RFC 9000 connection migration and path validation") {
   APPARCH_CHECK(client.value().receive_packet(response.value().value()).ok());
   APPARCH_CHECK(client.value().congestion_stats().path_validated);
   APPARCH_CHECK(!client.value().migrate_to("").ok());
-  APPARCH_CHECK(!client.value().migrate_to("too-long-dcid").ok());
+  APPARCH_CHECK(!client.value().migrate_to(std::string(21, 'x')).ok());
 }
 
 APPARCH_TEST_CASE("QUIC RFC 9438 CUBIC multiplicative decrease by beta and recovery hold") {
@@ -1101,4 +1101,218 @@ APPARCH_TEST_CASE("QUIC RFC 9438 CUBIC concave recovery and convex post-peak gro
   APPARCH_CHECK(cwnd_at_2k > cwnd_at_k);
   APPARCH_CHECK(static_cast<double>(cwnd_at_2k) > 1.08 * w_max_bytes);
   APPARCH_CHECK(static_cast<double>(cwnd_at_2k) < 1.40 * w_max_bytes);
+}
+
+APPARCH_TEST_CASE("QUIC NEW_CONNECTION_ID and RETIRE_CONNECTION_ID frame codecs") {
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId);
+  frame.sequence_number = 5U;
+  frame.retire_prior_to = 2U;
+  frame.data = "peer-cid-alpha";  // 14-byte CID
+  frame.reset_token = std::string(16U, '\x2a');
+  auto encoded = quic_encode_frame(frame);
+  APPARCH_CHECK(encoded.ok());
+  // Append PING after NEW_CONNECTION_ID to verify exact length slicing.
+  const std::string payload = encoded.value() + std::string("\x01", 1);
+  auto decoded = quic_decode_frames(payload);
+  APPARCH_CHECK(decoded.ok());
+  APPARCH_CHECK_EQ(decoded.value().size(), 2U);
+  APPARCH_CHECK_EQ(decoded.value()[0].type, frame.type);
+  APPARCH_CHECK_EQ(decoded.value()[0].sequence_number, 5U);
+  APPARCH_CHECK_EQ(decoded.value()[0].retire_prior_to, 2U);
+  APPARCH_CHECK_EQ(decoded.value()[0].data, std::string("peer-cid-alpha"));
+  APPARCH_CHECK_EQ(decoded.value()[0].reset_token, frame.reset_token);
+  APPARCH_CHECK_EQ(decoded.value()[1].type,
+                   static_cast<std::uint64_t>(QuicFrameType::kPing));
+
+  QuicFrame retire;
+  retire.type = static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId);
+  retire.sequence_number = 7U;
+  auto r_enc = quic_encode_frame(retire);
+  APPARCH_CHECK(r_enc.ok());
+  auto r_dec = quic_decode_frames(r_enc.value());
+  APPARCH_CHECK(r_dec.ok());
+  APPARCH_CHECK_EQ(r_dec.value().size(), 1U);
+  APPARCH_CHECK_EQ(r_dec.value()[0].sequence_number, 7U);
+
+  // Encoder rejects invalid length/token/Retire Prior To combinations.
+  auto bad = frame;
+  bad.data.clear();
+  APPARCH_CHECK(!quic_encode_frame(bad).ok());
+  bad = frame;
+  bad.data = std::string(21U, 'c');
+  APPARCH_CHECK(!quic_encode_frame(bad).ok());
+  bad = frame;
+  bad.reset_token = std::string(15U, 't');
+  APPARCH_CHECK(!quic_encode_frame(bad).ok());
+  bad = frame;
+  bad.retire_prior_to = 9U;
+  APPARCH_CHECK(!quic_encode_frame(bad).ok());
+
+  // Decoder rejects Length=0, Length>20, RPT>Seq and truncation.
+  std::string zero_len{"\x18\x01\x00\x00", 4};
+  APPARCH_CHECK(!quic_decode_frames(zero_len).ok());
+  std::string long_len{"\x18\x01\x00\x15", 4};
+  long_len.append(40U, 'c');
+  APPARCH_CHECK(!quic_decode_frames(long_len).ok());
+  const std::string rpt_gt_seq = unhex("180205");
+  APPARCH_CHECK(!quic_decode_frames(rpt_gt_seq).ok());
+  APPARCH_CHECK(!quic_decode_frames(encoded.value().substr(0, 20)).ok());
+}
+
+APPARCH_TEST_CASE("QUIC peer CID rotation, RETIRE handling and replacement CIDs") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(server.ok());
+
+  // Server issues an alternative 14-byte CID (seq 1) to the client.
+  auto issued = server.value().issue_connection_id(
+      "peer-cid-alpha", std::string(16U, 't'));
+  APPARCH_CHECK(issued.ok());
+  APPARCH_CHECK(client.value().receive_packet(issued.value(), 1000).ok());
+  APPARCH_CHECK_EQ(client.value().current_peer_dcid_sequence(), 0U);
+
+  // Client rotates to the new 14-byte DCID and queues RETIRE for seq 0.
+  auto rotated = client.value().rotate_peer_dcid();
+  APPARCH_CHECK(rotated.ok());
+  APPARCH_CHECK_EQ(rotated.value(), std::string("peer-cid-alpha"));
+  APPARCH_CHECK_EQ(client.value().current_peer_dcid_sequence(), 1U);
+  auto retire_pkt = client.value().take_control();
+  APPARCH_CHECK(retire_pkt.ok());
+  APPARCH_CHECK(retire_pkt.value().has_value());
+
+  // This control packet carries a 14-byte short-header DCID (the newly issued
+  // CID); server resolves it via its local CID length candidates and retires
+  // seq 0, queuing a replacement CID (seq 2) via take_control().
+  APPARCH_CHECK(server.value().receive_packet(retire_pkt.value().value(), 1010)
+                    .ok());
+  auto replacement_pkt = server.value().take_control();
+  APPARCH_CHECK(replacement_pkt.ok());
+  APPARCH_CHECK(replacement_pkt.value().has_value());
+  APPARCH_CHECK(server.value().take_control().value() == std::nullopt);
+
+  // Duplicate RETIRE for seq 0 is idempotent and does not queue another CID.
+  APPARCH_CHECK(server.value().receive_packet(retire_pkt.value().value(), 1011)
+                    .ok());
+  APPARCH_CHECK(server.value().take_control().value() == std::nullopt);
+
+  // Client consumes the replacement NEW_CONNECTION_ID.
+  APPARCH_CHECK(client.value()
+                    .receive_packet(replacement_pkt.value().value(), 1020)
+                    .ok());
+  APPARCH_CHECK_EQ(client.value().current_dcid(), std::string("peer-cid-alpha"));
+  APPARCH_CHECK_EQ(client.value().current_peer_dcid_sequence(), 1U);
+
+  // Peer traffic over the rotated variable-length DCID reaches the client.
+  auto stream_pkts =
+      client.value().send_stream(0U, "after-rotate", true, 1030);
+  APPARCH_CHECK(stream_pkts.ok());
+  APPARCH_CHECK(server.value().receive_packet(stream_pkts.value().front(), 1035)
+                    .ok());
+  auto data = server.value().read_stream(0U);
+  APPARCH_CHECK(data.ok());
+  APPARCH_CHECK_EQ(data.value().data, std::string("after-rotate"));
+
+  // RETIRE for a sequence number never issued by us -> connection error.
+  QuicFrame bad_retire;
+  bad_retire.type =
+      static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId);
+  bad_retire.sequence_number = 99U;
+  auto bad_pkt = make_protected_frame_packet(s2c, "client-scid",
+                                             server.value().next_packet_number() + 50U,
+                                             bad_retire);
+  APPARCH_CHECK(!server.value().receive_packet(bad_pkt, 1040).ok());
+
+  // Retire seq 2 while client still uses seq 1 as DCID: retire_connection_id
+  // removes seq 2 from client pool and queues RETIRE to server.
+  auto retired_local = client.value().retire_connection_id(2U);
+  APPARCH_CHECK(retired_local.ok());
+  APPARCH_CHECK_EQ(retired_local.value(), std::string("peer-cid-alpha"));
+  APPARCH_CHECK(!client.value().retire_connection_id(2U).ok());
+}
+
+APPARCH_TEST_CASE("QUIC variable-length DCID migration and Retire Prior To") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(server.ok());
+
+  // Server supplies a CID whose length differs from the initial SCID.
+  auto iss1 = server.value().issue_connection_id(
+      "srv-rotated-cid-1", std::string(16U, '1'));  // 16-byte CID
+  APPARCH_CHECK(iss1.ok());
+  APPARCH_CHECK(client.value().receive_packet(iss1.value(), 1000).ok());
+
+  // Client migrates outgoing DCID to this 16-byte CID (previously rejected
+  // due to length mismatch) and validates the path.
+  auto mig = client.value().migrate_to("srv-rotated-cid-1");
+  APPARCH_CHECK(mig.ok());
+  APPARCH_CHECK_EQ(client.value().current_dcid(),
+                   std::string("srv-rotated-cid-1"));
+  APPARCH_CHECK(server.value().receive_packet(mig.value(), 1010).ok());
+  auto response = server.value().take_control();
+  APPARCH_CHECK(response.ok());
+  APPARCH_CHECK(response.value().has_value());
+  APPARCH_CHECK(client.value().receive_packet(response.value().value(), 1020)
+                    .ok());
+  APPARCH_CHECK(client.value().congestion_stats().path_validated);
+
+  // Sending application STREAM data over the 16-byte DCID works.
+  auto packets = client.value().send_stream(0U, "variable-dcid", true, 1030);
+  APPARCH_CHECK(packets.ok());
+  APPARCH_CHECK(server.value().receive_packet(packets.value().front(), 1035)
+                    .ok());
+  auto body = server.value().read_stream(0U);
+  APPARCH_CHECK(body.ok());
+  APPARCH_CHECK_EQ(body.value().data, std::string("variable-dcid"));
+
+  // Default active_connection_id_limit is 2: client currently holds seq 0 and
+  // seq 1. Adding seq 2 without Retire Prior To exceeds the limit -> error and
+  // pool remains unchanged.
+  auto iss2 = server.value().issue_connection_id(
+      "srv-cid-two-2", std::string(16U, '2'));
+  APPARCH_CHECK(iss2.ok());
+  APPARCH_CHECK(!client.value().receive_packet(iss2.value(), 1040).ok());
+
+  // Supply seq 3 with Retire Prior To = 1: retires only seq (< 1) = seq 0 (not
+  // the active DCID seq 1), adds seq 3 -> pool holds {1, 3} within limit.
+  auto iss3_rpt = server.value().issue_connection_id(
+      "srv-cid-three-3", std::string(16U, '3'), 1U);
+  APPARCH_CHECK(iss3_rpt.ok());
+  APPARCH_CHECK(client.value().receive_packet(iss3_rpt.value(), 1050).ok());
+  APPARCH_CHECK_EQ(client.value().current_peer_dcid_sequence(), 1U);
+  APPARCH_CHECK(!client.value().retire_connection_id(0U).ok());  // already gone
+  APPARCH_CHECK(client.value().retire_connection_id(3U).ok());  // seq 3 present
+
+  // Retire Prior To = 4 retires the currently used DCID (seq 1); once seq 4 is
+  // admitted the client automatically switches its DCID to seq 4.
+  auto iss4_rpt = server.value().issue_connection_id(
+      "srv-cid-four-44", std::string(16U, '4'), 4U);
+  APPARCH_CHECK(iss4_rpt.ok());
+  APPARCH_CHECK(client.value().receive_packet(iss4_rpt.value(), 1060).ok());
+  APPARCH_CHECK_EQ(client.value().current_peer_dcid_sequence(), 4U);
+  APPARCH_CHECK_EQ(client.value().current_dcid(),
+                   std::string("srv-cid-four-44"));
+
+  // Idempotent duplicate delivery of the same NEW_CONNECTION_ID succeeds.
+  APPARCH_CHECK(client.value().receive_packet(iss4_rpt.value(), 1070).ok());
+
+  // Conflicting reuse of sequence 3 with different CID is a connection error.
+  auto conflict = make_protected_frame_packet(
+      s2c, "client-scid", 9000U,
+      []() {
+        QuicFrame f;
+        f.type = static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId);
+        f.sequence_number = 4U;
+        f.retire_prior_to = 4U;
+        f.data = "different-cid-4";
+        f.reset_token = std::string(16U, '9');
+        return f;
+      }());
+  APPARCH_CHECK(!client.value().receive_packet(conflict, 1080).ok());
 }

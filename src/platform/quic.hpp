@@ -9,13 +9,15 @@
 // protected datagrams out of send_stream()/take_ack()/retransmit(). Includes
 // RFC 9002 RTT estimation, PTO, congestion control (NewReno by default, or
 // RFC 9438 CUBIC with TCP-friendly window estimation) and packet/time threshold
-// loss detection, plus RFC 9000 PATH_CHALLENGE/RESPONSE path validation for
-// connection migration.
+// loss detection, plus RFC 9000 PATH_CHALLENGE/RESPONSE path validation,
+// NEW_CONNECTION_ID/RETIRE_CONNECTION_ID CID provisioning and variable-length
+// short-header DCID receive matching for connection migration.
 //
 // Boundaries: no TLS 1.3 / QUIC handshake integration, no packet coalescing,
 // no Retry/Version Negotiation, no ECN or BBR congestion control (BBR requires
-// a pacing/delivery-rate model), no
-// DATAGRAM frames, no multi-path scheduling and no NAT rebinding detection.
+// a pacing/delivery-rate model), no DATAGRAM frames, no multi-path scheduling
+// and no NAT rebinding detection; NEW_/RETIRE_CONNECTION_ID control frames are
+// emitted via take_control() without dedicated retransmission tracking.
 
 #include <cstddef>
 #include <cstdint>
@@ -84,6 +86,10 @@ struct QuicFrame {
   std::uint64_t value = 0;       // MAX_DATA / MAX_STREAM_DATA / MAX_STREAMS
   std::uint64_t error_code = 0;  // CONNECTION_CLOSE / RESET_STREAM
   std::uint64_t frame_type_violated = 0;
+  // NEW_CONNECTION_ID (data = Connection ID) / RETIRE_CONNECTION_ID.
+  std::uint64_t sequence_number = 0;
+  std::uint64_t retire_prior_to = 0;
+  std::string reset_token;  // 16-byte Stateless Reset Token
 };
 
 foundation::Result<std::string> quic_encode_frame(const QuicFrame& frame);
@@ -186,6 +192,7 @@ struct QuicConnectionOptions {
   std::uint64_t max_stream_data = 65535U;
   std::size_t max_packet_payload = 1200U;
   std::int64_t rto_ms = 200;
+  std::uint64_t active_connection_id_limit = 2U;  // RFC 9000 section 18.2
   QuicCongestionOptions congestion;
 };
 
@@ -244,7 +251,28 @@ class QuicConnection final {
   // emits a PATH_CHALLENGE to validate the new path. The peer answers with a
   // PATH_RESPONSE (read via take_control()), which this connection matches to
   // mark the path validated.
+  // Short-header DCID length must be 1..20 bytes; receive side matches any
+  // issued local CID length using AEAD authentication.
   foundation::Result<std::string> migrate_to(std::string new_dcid);
+
+  // RFC 9000 section 5.1.1: issues a new local connection ID to the peer via
+  // NEW_CONNECTION_ID (sequence numbers start at 1; seq 0 is the initial
+  // SCID). Returns one protected short-header datagram carrying the frame.
+  foundation::Result<std::string> issue_connection_id(
+      std::string connection_id, std::string reset_token,
+      std::uint64_t retire_prior_to = 0U);
+
+  // RFC 9000 section 19.16: retires a peer-issued connection ID, switches the
+  // outgoing DCID to another active CID from the peer pool if necessary, and
+  // queues RETIRE_CONNECTION_ID for take_control(). Returns the new DCID.
+  foundation::Result<std::string> retire_connection_id(
+      std::uint64_t sequence_number);
+
+  // Switches outgoing DCID to the next available peer CID and queues
+  // RETIRE_CONNECTION_ID for the previously used DCID. Returns the new DCID.
+  foundation::Result<std::string> rotate_peer_dcid();
+
+  std::uint64_t current_peer_dcid_sequence() const noexcept;
 
   QuicCongestionStats congestion_stats() const noexcept;
   std::string current_dcid() const noexcept;
