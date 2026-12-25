@@ -1,6 +1,6 @@
 #pragma once
 
-// Minimal RFC 9114 HTTP/3 framing and caller-driven request/response session.
+// RFC 9114 HTTP/3 framing and caller-driven client/server sessions.
 //
 // Built on the RFC 9000 QUIC framing (quic.hpp) and the RFC 9204 QPACK codec
 // (qpack.hpp). Frames are encoded with QUIC variable-length integers; field
@@ -13,7 +13,7 @@
 // stream.
 //
 // Boundaries: no server push, no CONNECT / extended CONNECT, no Alt-Svc, no
-// automatic GOAWAY or idle timeout, no congestion control or loss recovery
+// automatic GOAWAY on shutdown, no congestion control or loss recovery
 // beyond QuicConnection.
 
 #include <cstddef>
@@ -59,10 +59,15 @@ constexpr std::uint64_t kHttp3SettingMaxFieldSectionSize = 0x06;
 constexpr std::uint64_t kHttp3NoError = 0x0100;
 constexpr std::uint64_t kHttp3GeneralProtocolError = 0x0101;
 constexpr std::uint64_t kHttp3InternalError = 0x0102;
+constexpr std::uint64_t kHttp3ClosedCriticalStream = 0x0104;
 constexpr std::uint64_t kHttp3FrameUnexpected = 0x0105;
 constexpr std::uint64_t kHttp3FrameError = 0x0106;
-constexpr std::uint64_t kHttp3SettingsError = 0x0107;
-constexpr std::uint64_t kHttp3IdError = 0x010A;
+constexpr std::uint64_t kHttp3ExcessiveLoad = 0x0107;
+constexpr std::uint64_t kHttp3IdError = 0x0108;
+constexpr std::uint64_t kHttp3SettingsError = 0x0109;
+constexpr std::uint64_t kHttp3MissingSettings = 0x010A;
+constexpr std::uint64_t kHttp3RequestRejected = 0x010B;
+constexpr std::uint64_t kHttp3RequestCancelled = 0x010C;
 
 struct Http3Frame {
   std::uint64_t type = 0;  // Http3FrameType value
@@ -87,6 +92,11 @@ http3_decode_settings(std::string_view payload);
 // Control stream helpers (stream-type varint prefix + frames).
 foundation::Result<std::string> http3_encode_control_stream(
     const std::vector<Http3Frame>& frames);
+
+// GOAWAY frame helpers (section 7.2.6: single varint identifier, stream ID for
+// servers or push ID for clients).
+foundation::Result<Http3Frame> http3_encode_goaway(std::uint64_t id);
+foundation::Result<std::uint64_t> http3_decode_goaway(std::string_view payload);
 
 // Pseudo-header helpers (RFC 9114 section 4.3).
 foundation::Result<std::vector<HpackHeader>> http3_encode_request_headers(
@@ -117,6 +127,12 @@ struct Http3SessionOptions {
   // value enables the dynamic table, advertises SETTINGS_QPACK_MAX_TABLE_
   // CAPACITY, and opens client QPACK encoder (stream 6) and decoder (10).
   std::uint64_t qpack_max_table_capacity = 0U;
+  // Advertised SETTINGS_QPACK_BLOCKED_STREAMS and the maximum number of
+  // inbound field sections this session allows to block at once (default 16;
+  // 0 forbids blocking altogether).
+  std::uint64_t qpack_blocked_streams = 16U;
+  // Server-side request body cap (bytes).
+  std::uint64_t max_request_body = 1U << 20;
 };
 
 // Caller-driven HTTP/3 client session over one QuicConnection. Sends a
@@ -147,7 +163,8 @@ class Http3Session final {
 
   // Feeds one protected QUIC datagram; parses any HTTP/3 frames on inbound
   // unidirectional and bidirectional streams. Returns frames processed.
-  foundation::Result<std::size_t> receive_packet(std::string_view packet);
+  foundation::Result<std::size_t> receive_packet(std::string_view packet,
+                                                std::int64_t now_ms = -1);
 
   // Takes a completed response (HEADERS + DATA) for `stream_id`, if any.
   foundation::Result<std::optional<Http3Response>> take_response(
@@ -170,6 +187,78 @@ class Http3Session final {
 
   // QPACK encoder Known Received Count (0 when dynamic QPACK is disabled).
   std::uint64_t qpack_known_received_count() const noexcept;
+
+  // Initiates application CONNECTION_CLOSE carrying the HTTP/3 error code and
+  // returns the protected datagram(s) to write.
+  foundation::Result<std::vector<std::string>> close(
+      std::uint64_t error_code = kHttp3NoError, std::string_view reason = {});
+  std::optional<std::uint64_t> peer_goaway() const noexcept;
+  bool connection_closed() const noexcept;
+  bool idle_timed_out() const noexcept;  // triggered during drain(now_ms)
+  std::uint64_t close_error_code() const noexcept;
+  std::string close_reason() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Caller-driven HTTP/3 server session over one server-side QuicConnection.
+// Opens server control stream (id 3, type 0x00, SETTINGS, never FINned on open)
+// and, when dynamic QPACK is enabled, server QPACK encoder stream (id 7, type
+// 0x02) and decoder stream (id 11, type 0x03). Parses client-initiated
+// bidirectional request streams (0, 4, 8, ...) and client unidirectional
+// control (2) and QPACK (6 / 10) streams. Completed requests (HEADERS decoded
+// and FIN received) are read with take_request(); responses are sent with
+// submit_response(). Dynamic QPACK uses the same blocked-section limit,
+// retry-on-insert, Insert Count Increment and Section Acknowledgment logic as
+// Http3Session.
+class Http3ServerSession final {
+ public:
+  Http3ServerSession();
+  ~Http3ServerSession();
+
+  Http3ServerSession(const Http3ServerSession&) = delete;
+  Http3ServerSession& operator=(const Http3ServerSession&) = delete;
+  Http3ServerSession(Http3ServerSession&&) noexcept;
+  Http3ServerSession& operator=(Http3ServerSession&&) noexcept;
+
+  static foundation::Result<Http3ServerSession> create(
+      QuicConnection connection, Http3SessionOptions options = {});
+
+  // Sends response HEADERS (+ DATA if body non-empty) with FIN on `stream_id`.
+  foundation::Result<std::vector<std::string>> submit_response(
+      std::uint64_t stream_id, int status, std::string_view body = {},
+      const std::vector<HpackHeader>& fields = {},
+      std::int64_t now_ms = -1);
+
+  foundation::Result<std::size_t> receive_packet(std::string_view packet,
+                                                std::int64_t now_ms = -1);
+
+  foundation::Result<std::optional<Http3Request>> take_request(
+      std::uint64_t stream_id);
+  std::vector<std::uint64_t> pending_request_streams() const noexcept;
+
+  foundation::Result<std::optional<
+      std::vector<std::pair<std::uint64_t, std::uint64_t>>>>
+  take_peer_settings();
+
+  // Sends GOAWAY on server control stream 3. Repeated GOAWAY cannot increase
+  // the maximum stream ID. New request HEADERS on streams >= max_stream_id
+  // after GOAWAY are ignored rather than surfaced via take_request().
+  foundation::Result<std::vector<std::string>> goaway(
+      std::uint64_t max_stream_id, std::int64_t now_ms = -1);
+
+  foundation::Result<std::vector<std::string>> drain(std::int64_t now_ms);
+  foundation::Result<std::vector<std::string>> close(
+      std::uint64_t error_code = kHttp3NoError, std::string_view reason = {});
+
+  std::optional<std::uint64_t> peer_goaway() const noexcept;
+  std::uint64_t qpack_known_received_count() const noexcept;
+  bool connection_closed() const noexcept;
+  bool idle_timed_out() const noexcept;
+  std::uint64_t close_error_code() const noexcept;
+  std::string close_reason() const noexcept;
 
  private:
   struct Impl;

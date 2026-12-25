@@ -204,6 +204,8 @@ struct QuicConnectionOptions {
   std::int64_t rto_ms = 200;
   std::uint64_t active_connection_id_limit = 2U;  // RFC 9000 section 18.2
   QuicCongestionOptions congestion;
+  // Idle timeout in ms on the caller's clock (0 disables; RFC 9000 section 10.1).
+  std::int64_t idle_timeout_ms = 0;
 };
 
 struct QuicStreamData {
@@ -293,6 +295,19 @@ class QuicConnection final {
   std::string current_dcid() const noexcept;
   std::uint64_t next_packet_number() const noexcept;
   bool closed() const noexcept;
+  // Initiates close (RFC 9000 section 10): emits a protected CONNECTION_CLOSE
+  // datagram (transport type 0x1C, or application type 0x1D when application_close
+  // is true), records close info and marks the connection closed (idempotent).
+  foundation::Result<std::vector<std::string>> close(
+      std::uint64_t error_code = 0, std::string_view reason = {},
+      bool application_close = false);
+  bool peer_closed() const noexcept;  // received CONNECTION_CLOSE from peer
+  std::uint64_t close_error_code() const noexcept;
+  std::string close_reason() const noexcept;
+  // True when idle_timeout_ms > 0, connection is open and at least one packet
+  // has been sent/received with an explicit now_ms, and now_ms - last_activity
+  // >= idle_timeout_ms. `now_ms < 0` uses the steady clock.
+  bool idle_timed_out(std::int64_t now_ms) const noexcept;
   std::uint64_t peer_max_data() const noexcept;
   std::uint64_t peer_max_stream_data() const noexcept;
 

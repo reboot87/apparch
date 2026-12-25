@@ -19,6 +19,7 @@ using apparch::platform::Http3Frame;
 using apparch::platform::Http3FrameType;
 using apparch::platform::Http3Request;
 using apparch::platform::Http3Response;
+using apparch::platform::Http3ServerSession;
 using apparch::platform::Http3Session;
 using apparch::platform::Http3SessionOptions;
 using apparch::platform::QuicConnection;
@@ -28,7 +29,10 @@ using apparch::platform::QuicFrameType;
 using apparch::platform::QuicHeader;
 using apparch::platform::QuicKeys;
 using apparch::platform::kHttp3ControlStreamType;
+using apparch::platform::kHttp3NoError;
+using apparch::platform::kHttp3RequestCancelled;
 using apparch::platform::kHttp3SettingMaxFieldSectionSize;
+using apparch::platform::kHttp3SettingQpackBlockedStreams;
 using apparch::platform::kHttp3SettingQpackMaxTableCapacity;
 using apparch::platform::kQpackDecoderStreamType;
 using apparch::platform::kQpackEncoderStreamType;
@@ -1174,4 +1178,513 @@ APPARCH_TEST_CASE("HTTP/3 session QPACK Section Acknowledgment stream flow") {
                      .receive_packet(make_server_packet(
                          s2c, 6U, 11U, 0U, duplicate_ack, true))
                      .ok());
+}
+
+QuicConnection create_quic_or_throw(const QuicConnectionOptions& opts) {
+  auto r = QuicConnection::create(opts);
+  if (!r.ok()) throw std::runtime_error("QuicConnection::create failed");
+  return std::move(r.value());
+}
+
+APPARCH_TEST_CASE("HTTP/3 server session full exchange with dynamic QPACK and Section Ack") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+
+  auto server_qopts = make_peer_options(false, c2s, s2c);
+  auto client_qopts = make_peer_options(true, c2s, s2c);
+  server_qopts.max_data = server_qopts.max_stream_data =
+      server_qopts.peer_max_data = server_qopts.peer_max_stream_data = 4194304U;
+  client_qopts.max_data = client_qopts.max_stream_data =
+      client_qopts.peer_max_data = client_qopts.peer_max_stream_data = 4194304U;
+
+  // Client control stream opens without FIN (RFC 9114 section 6.2.1).
+  {
+    auto raw_quic = create_quic_or_throw(client_qopts);
+    auto raw_h3 = Http3Session::create(std::move(raw_quic));
+    APPARCH_CHECK(raw_h3.ok());
+    auto first_out = raw_h3.value().drain(0);
+    APPARCH_CHECK(first_out.ok());
+    if (!first_out.ok() || first_out.value().empty()) return;
+    auto unwrapped = quic_unprotect(c2s, first_out.value().front(), 11U, 0U);
+    APPARCH_CHECK(unwrapped.ok());
+    if (!unwrapped.ok()) return;
+    auto qframes = quic_decode_frames(unwrapped.value().payload);
+    APPARCH_CHECK(qframes.ok());
+    if (!qframes.ok() || qframes.value().empty()) return;
+    APPARCH_CHECK_EQ(qframes.value().front().stream_id, 2U);
+    APPARCH_CHECK(!qframes.value().front().fin);
+  }
+
+  Http3SessionOptions sopts;
+  sopts.qpack_max_table_capacity = 1024U;
+  sopts.qpack_blocked_streams = 16U;
+  Http3SessionOptions copts = sopts;
+
+  auto server = Http3ServerSession::create(create_quic_or_throw(server_qopts), sopts);
+  auto client = Http3Session::create(create_quic_or_throw(client_qopts), copts);
+  APPARCH_CHECK(server.ok());
+  APPARCH_CHECK(client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto pump = [&](int rounds, std::int64_t start_ms) {
+    std::int64_t now = start_ms;
+    for (int i = 0; i < rounds; ++i) {
+      auto c_out = client.value().drain(now);
+      if (!c_out.ok()) return false;
+      for (const auto& p : c_out.value()) {
+        if (!server.value().receive_packet(p, now).ok()) return false;
+      }
+      auto s_out = server.value().drain(now);
+      if (!s_out.ok()) return false;
+      for (const auto& p : s_out.value()) {
+        if (!client.value().receive_packet(p, now).ok()) return false;
+      }
+      now += 5;
+    }
+    return true;
+  };
+
+  APPARCH_CHECK(pump(3, 1000));
+  auto c_peer_s = client.value().take_peer_settings();
+  APPARCH_CHECK(c_peer_s.ok() && c_peer_s.value().has_value());
+  bool c_saw_cap = false;
+  bool c_saw_blocked = false;
+  if (c_peer_s.ok() && c_peer_s.value().has_value()) {
+    for (const auto& kv : c_peer_s.value().value()) {
+      if (kv.first == kHttp3SettingQpackMaxTableCapacity) c_saw_cap = kv.second == 1024U;
+      if (kv.first == kHttp3SettingQpackBlockedStreams) c_saw_blocked = kv.second == 16U;
+    }
+  }
+  APPARCH_CHECK(c_saw_cap && c_saw_blocked);
+  auto s_peer_s = server.value().take_peer_settings();
+  APPARCH_CHECK(s_peer_s.ok() && s_peer_s.value().has_value());
+
+  Http3Request req;
+  req.method = "POST";
+  req.scheme = "https";
+  req.authority = "example.com";
+  req.path = "/api/items";
+  req.fields = {{"x-trace-token", "abcdef0123456789"}};
+  req.body.assign(3000U, 'B');
+  auto req_pkts = client.value().submit(req);
+  APPARCH_CHECK(req_pkts.ok());
+  if (!req_pkts.ok()) return;
+  for (const auto& p : req_pkts.value()) {
+    APPARCH_CHECK(server.value().receive_packet(p, 1100).ok());
+  }
+  APPARCH_CHECK(pump(4, 1110));
+
+  APPARCH_CHECK_EQ(server.value().pending_request_streams().size(), 1U);
+  auto got_req = server.value().take_request(0U);
+  APPARCH_CHECK(got_req.ok() && got_req.value().has_value());
+  if (!got_req.ok() || !got_req.value().has_value()) return;
+  APPARCH_CHECK_EQ(got_req.value().value().method, std::string("POST"));
+  APPARCH_CHECK_EQ(got_req.value().value().path, std::string("/api/items"));
+  APPARCH_CHECK_EQ(got_req.value().value().body.size(), 3000U);
+  bool found_tag = false;
+  for (const auto& f : got_req.value().value().fields) {
+    if (f.name == "x-trace-token" && f.value == "abcdef0123456789") found_tag = true;
+  }
+  APPARCH_CHECK(found_tag);
+  APPARCH_CHECK(!server.value().take_request(0U).value().has_value());
+
+  auto resp_pkts = server.value().submit_response(
+      0U, 201, std::string(2000U, 'R'), {{"x-server-meta", "meta-value-987654"}}, 1200);
+  APPARCH_CHECK(resp_pkts.ok());
+  if (!resp_pkts.ok()) return;
+  for (const auto& p : resp_pkts.value()) {
+    APPARCH_CHECK(client.value().receive_packet(p, 1200).ok());
+  }
+  APPARCH_CHECK(pump(6, 1210));
+
+  auto got_resp = client.value().take_response(0U);
+  APPARCH_CHECK(got_resp.ok() && got_resp.value().has_value());
+  if (!got_resp.ok() || !got_resp.value().has_value()) return;
+  APPARCH_CHECK_EQ(got_resp.value().value().status, 201);
+  APPARCH_CHECK_EQ(got_resp.value().value().body.size(), 2000U);
+  bool found_meta = false;
+  for (const auto& f : got_resp.value().value().fields) {
+    if (f.name == "x-server-meta" && f.value == "meta-value-987654") found_meta = true;
+  }
+  APPARCH_CHECK(found_meta);
+  APPARCH_CHECK(server.value().qpack_known_received_count() > 0U);
+
+  APPARCH_CHECK(!server.value().submit_response(0U, 200).ok());
+  APPARCH_CHECK(!server.value().submit_response(4U, 200).ok());
+  APPARCH_CHECK(!server.value().submit_response(1U, 200).ok());
+}
+
+APPARCH_TEST_CASE("HTTP/3 server QPACK blocked-stream limit and request validation") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+
+  QpackEncoder enc(1024U);
+  auto cap_res = enc.set_capacity(1024U);
+  APPARCH_CHECK(cap_res.ok());
+  if (!cap_res.ok()) return;
+  const std::string cap_instr = cap_res.value();
+
+  auto build_section = [](const std::string& path, const std::string& k,
+                          const std::string& v, std::uint64_t sid,
+                          QpackEncoder* encoder,
+                          std::string* enc_stream) -> std::string {
+    std::vector<HpackHeader> hdrs{{":method", "POST"},
+                                  {":scheme", "https"},
+                                  {":path", path},
+                                  {k, v}};
+    auto enc_sec = encoder->encode_field_section(hdrs, sid);
+    if (!enc_sec) return std::string{};
+    if (enc_stream != nullptr) enc_stream->append(enc_sec.value().encoder_stream);
+    return http3_encode_frame(
+               {static_cast<std::uint64_t>(Http3FrameType::kHeaders),
+                enc_sec.value().field_section})
+        .value();
+  };
+
+  // Limit = 1: stream 0 blocks; stream 4 exceeds the advertised limit.
+  {
+    Http3SessionOptions sopts;
+    sopts.qpack_max_table_capacity = 1024U;
+    sopts.qpack_blocked_streams = 1U;
+    auto server = Http3ServerSession::create(
+        create_quic_or_throw(make_peer_options(false, c2s, s2c)), sopts);
+    APPARCH_CHECK(server.ok());
+    if (!server.ok()) return;
+    server.value().drain(0);
+    auto sender = create_quic_or_throw(make_peer_options(true, c2s, s2c));
+
+    std::string cap_stream = quic_encode_varint(kQpackEncoderStreamType).value() + cap_instr;
+    auto p0 = sender.send_stream(6U, cap_stream, false, 1000);
+    APPARCH_CHECK(p0.ok());
+    if (p0.ok()) {
+      for (const auto& p : p0.value()) APPARCH_CHECK(server.value().receive_packet(p, 1000).ok());
+    }
+
+    auto h_a = build_section("/a", "x-item-a", "value-a-1", 0U, &enc, nullptr);
+    auto p1 = sender.send_stream(0U, h_a, true, 1010);
+    APPARCH_CHECK(p1.ok());
+    if (p1.ok()) {
+      for (const auto& p : p1.value()) APPARCH_CHECK(server.value().receive_packet(p, 1010).ok());
+    }
+    APPARCH_CHECK(!server.value().take_request(0U).value().has_value());
+
+    auto h_b = build_section("/b", "x-item-b", "value-b-1", 4U, &enc, nullptr);
+    auto p2 = sender.send_stream(4U, h_b, true, 1020);
+    APPARCH_CHECK(p2.ok());
+    if (p2.ok()) {
+      for (const auto& p : p2.value()) APPARCH_CHECK(!server.value().receive_packet(p, 1020).ok());
+    }
+  }
+
+  // Limit = 2: two blocked streams unblock on encoder instructions and trigger
+    QpackEncoder enc_local(1024U);
+    auto cap_local = enc_local.set_capacity(1024U);
+    const std::string cap_instr_local = cap_local.ok() ? cap_local.value() : std::string{};
+
+  // Increment + Section Ack on server decoder stream 11.
+  {
+    Http3SessionOptions sopts;
+    sopts.qpack_max_table_capacity = 1024U;
+    sopts.qpack_blocked_streams = 2U;
+    auto server = Http3ServerSession::create(
+        create_quic_or_throw(make_peer_options(false, c2s, s2c)), sopts);
+    APPARCH_CHECK(server.ok());
+    if (!server.ok()) return;
+    server.value().drain(0);
+    auto sender = create_quic_or_throw(make_peer_options(true, c2s, s2c));
+
+    std::string cap_stream = quic_encode_varint(kQpackEncoderStreamType).value() + cap_instr_local;
+    auto p0 = sender.send_stream(6U, cap_stream, false, 2000);
+    APPARCH_CHECK(p0.ok());
+    if (p0.ok()) {
+      for (const auto& p : p0.value()) server.value().receive_packet(p, 2000);
+    }
+
+    std::string ins_stream;
+    auto h_a = build_section("/a", "x-item-a", "value-a-2", 0U, &enc_local, &ins_stream);
+    auto h_b = build_section("/b", "x-item-b", "value-b-2", 4U, &enc_local, &ins_stream);
+    auto pa = sender.send_stream(0U, h_a, true, 2010);
+    auto pb = sender.send_stream(4U, h_b, true, 2011);
+    APPARCH_CHECK(pa.ok() && pb.ok());
+    if (pa.ok() && pb.ok()) {
+      for (const auto& p : pa.value()) APPARCH_CHECK(server.value().receive_packet(p, 2010).ok());
+      for (const auto& p : pb.value()) APPARCH_CHECK(server.value().receive_packet(p, 2011).ok());
+    }
+    APPARCH_CHECK(server.value().pending_request_streams().empty());
+
+    auto pi = sender.send_stream(6U, ins_stream, false, 2020);
+    APPARCH_CHECK(pi.ok());
+    if (pi.ok()) {
+      for (const auto& p : pi.value()) APPARCH_CHECK(server.value().receive_packet(p, 2020).ok());
+    }
+    APPARCH_CHECK_EQ(server.value().pending_request_streams().size(), 2U);
+    auto ra = server.value().take_request(0U);
+    auto rb = server.value().take_request(4U);
+    APPARCH_CHECK(ra.ok() && ra.value().has_value());
+    APPARCH_CHECK(rb.ok() && rb.value().has_value());
+    if (ra.ok() && ra.value().has_value()) APPARCH_CHECK_EQ(ra.value().value().path, std::string("/a"));
+    if (rb.ok() && rb.value().has_value()) APPARCH_CHECK_EQ(rb.value().value().path, std::string("/b"));
+
+    auto s_out = server.value().drain(2030);
+    APPARCH_CHECK(s_out.ok());
+    std::string dec_bytes;
+    if (s_out.ok()) {
+      for (const auto& p : s_out.value()) {
+        auto u = quic_unprotect(s2c, p, 11U, 0U);
+        if (!u.ok()) { fprintf(stderr, "DBG idle unprotect failed\n"); continue; }
+        auto qf = quic_decode_frames(u.value().payload);
+        if (!qf.ok()) { fprintf(stderr, "DBG idle decode frames failed payload size=%zu\n", u.value().payload.size()); continue; }
+
+        for (const auto& f : qf.value()) {
+          if (f.stream_id == 11U) dec_bytes.append(f.data);
+        }
+      }
+    }
+    APPARCH_CHECK(!dec_bytes.empty());
+    if (!dec_bytes.empty() &&
+        static_cast<unsigned char>(dec_bytes[0]) == kQpackDecoderStreamType) {
+      dec_bytes.erase(0U, 1U);
+    }
+    auto insts = qpack_decode_decoder_stream(dec_bytes);
+    APPARCH_CHECK(insts.ok());
+    bool saw_inc = false;
+    bool saw_sec_ack = false;
+    if (insts.ok()) {
+      for (const auto& in : insts.value()) {
+        if (in.opcode == QpackDecoderOpcode::kInsertCountIncrement) saw_inc = true;
+        if (in.opcode == QpackDecoderOpcode::kSectionAcknowledgment) saw_sec_ack = true;
+      }
+    }
+    APPARCH_CHECK(saw_inc && saw_sec_ack);
+  }
+
+  // Missing :path pseudo-header and DATA on control stream both fail.
+  {
+    auto server = Http3ServerSession::create(
+        create_quic_or_throw(make_peer_options(false, c2s, s2c)));
+    APPARCH_CHECK(server.ok());
+    server.value().drain(0);
+    auto sender = create_quic_or_throw(make_peer_options(true, c2s, s2c));
+    auto bad_qpack = qpack_encode_field_section({{":method", "GET"}, {":scheme", "https"}});
+    APPARCH_CHECK(bad_qpack.ok());
+    if (bad_qpack.ok()) {
+      auto h3_bad = http3_encode_frame(
+          {static_cast<std::uint64_t>(Http3FrameType::kHeaders), bad_qpack.value()});
+      auto pb = sender.send_stream(0U, h3_bad.value(), true, 100);
+      if (pb.ok()) {
+        for (const auto& p : pb.value()) APPARCH_CHECK(!server.value().receive_packet(p, 100).ok());
+      }
+    }
+  }
+  {
+    auto server = Http3ServerSession::create(
+        create_quic_or_throw(make_peer_options(false, c2s, s2c)));
+    APPARCH_CHECK(server.ok());
+    server.value().drain(0);
+    auto sender = create_quic_or_throw(make_peer_options(true, c2s, s2c));
+    std::string ctrl = std::string(1, char{0}) + http3_encode_frame(
+        {static_cast<std::uint64_t>(Http3FrameType::kData), "x"}).value();
+    auto pc = sender.send_stream(2U, ctrl, false, 100);
+    if (pc.ok()) {
+      for (const auto& p : pc.value()) APPARCH_CHECK(!server.value().receive_packet(p, 100).ok());
+    }
+  }
+
+  auto bad_goaway = apparch::platform::http3_decode_goaway(
+      quic_encode_varint(4U).value() + quic_encode_varint(5U).value());
+  APPARCH_CHECK(!bad_goaway.ok());
+}
+
+APPARCH_TEST_CASE("HTTP/3 GOAWAY enforcement and CONNECTION_CLOSE propagation") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+
+  // Client GOAWAY parsing, non-increasing ID rule and submit blocking.
+  {
+    auto client = Http3Session::create(create_quic_or_throw(make_peer_options(true, c2s, s2c)));
+    APPARCH_CHECK(client.ok());
+    client.value().drain(0);
+
+    Http3Frame s0;
+    s0.type = static_cast<std::uint64_t>(Http3FrameType::kSettings);
+    s0.payload = http3_encode_settings({{kHttp3SettingMaxFieldSectionSize, 16384U}}).value();
+    const std::string ctrl0 = std::string(1, char{0}) + http3_encode_frame(s0).value();
+    const std::size_t off0 = ctrl0.size();
+    APPARCH_CHECK(client.value().receive_packet(make_server_packet(s2c, 0U, 3U, 0U, ctrl0, false), 100).ok());
+
+    auto g8 = apparch::platform::http3_encode_goaway(8U);
+    APPARCH_CHECK(g8.ok());
+    const std::string g8_bytes = http3_encode_frame(g8.value()).value();
+    APPARCH_CHECK(client.value().receive_packet(make_server_packet(s2c, 1U, 3U, off0, g8_bytes, false), 101).ok());
+    APPARCH_CHECK(client.value().peer_goaway().value_or(0U) == 8U);
+
+    auto g4 = apparch::platform::http3_encode_goaway(4U);
+    APPARCH_CHECK(g4.ok());
+    const std::string g4_bytes = http3_encode_frame(g4.value()).value();
+    APPARCH_CHECK(client.value().receive_packet(
+                      make_server_packet(s2c, 2U, 3U, off0 + g8_bytes.size(), g4_bytes, false), 102).ok());
+    APPARCH_CHECK(client.value().peer_goaway().value_or(99U) == 4U);
+
+    const std::string g12_bytes = http3_encode_frame(apparch::platform::http3_encode_goaway(12U).value()).value();
+    APPARCH_CHECK(!client.value().receive_packet(make_server_packet(
+        s2c, 3U, 3U, off0 + g8_bytes.size() + g4_bytes.size(), g12_bytes, false), 103).ok());
+
+    Http3Request req;
+    req.path = "/before-goaway";
+    APPARCH_CHECK(client.value().submit(req).ok());   // stream 0 < 4
+    APPARCH_CHECK(!client.value().submit(req).ok());  // stream 4 >= 4
+  }
+
+  // Server goaway() monotonicity and ignoring requests beyond GOAWAY ID.
+  {
+    auto server = Http3ServerSession::create(
+        create_quic_or_throw(make_peer_options(false, c2s, s2c)));
+    auto client = Http3Session::create(
+        create_quic_or_throw(make_peer_options(true, c2s, s2c)));
+    APPARCH_CHECK(server.ok() && client.ok());
+    if (!server.ok() || !client.ok()) return;
+    auto c0 = client.value().drain(0);
+    for (const auto& p : c0.value()) server.value().receive_packet(p, 0);
+
+    auto g8 = server.value().goaway(8U, 10);
+    APPARCH_CHECK(g8.ok());
+    if (g8.ok()) {
+      for (const auto& p : g8.value()) APPARCH_CHECK(client.value().receive_packet(p, 10).ok());
+    }
+    APPARCH_CHECK(client.value().peer_goaway().value_or(0U) == 8U);
+    APPARCH_CHECK(!server.value().goaway(16U, 11).ok());
+
+    auto g4 = server.value().goaway(4U, 12);
+    APPARCH_CHECK(g4.ok());
+    if (g4.ok()) {
+      for (const auto& p : g4.value()) APPARCH_CHECK(client.value().receive_packet(p, 12).ok());
+    }
+    APPARCH_CHECK(client.value().peer_goaway().value_or(0U) == 4U);
+
+    auto server2 = Http3ServerSession::create(
+        create_quic_or_throw(make_peer_options(false, c2s, s2c)));
+    APPARCH_CHECK(server2.ok());
+    server2.value().drain(0);
+    APPARCH_CHECK(server2.value().goaway(4U, 10).ok());
+    auto raw_sender2 = create_quic_or_throw(make_peer_options(true, c2s, s2c));
+    auto req_fields = http3_encode_request_headers("GET", "https", "example.com", "/late");
+    auto sec = qpack_encode_field_section(req_fields.value());
+    APPARCH_CHECK(sec.ok());
+    auto frame_bytes = http3_encode_frame(
+        {static_cast<std::uint64_t>(Http3FrameType::kHeaders), sec.value()});
+    auto s_late = raw_sender2.send_stream(4U, frame_bytes.value(), true, 20);
+    if (s_late.ok()) {
+      for (const auto& p : s_late.value()) APPARCH_CHECK(server2.value().receive_packet(p, 20).ok());
+    }
+    APPARCH_CHECK(server2.value().pending_request_streams().empty());
+    APPARCH_CHECK(!server2.value().take_request(4U).value().has_value());
+
+    auto s_early = raw_sender2.send_stream(0U, frame_bytes.value(), true, 21);
+    APPARCH_CHECK(s_early.ok());
+    if (s_early.ok()) {
+      for (const auto& p : s_early.value()) APPARCH_CHECK(server2.value().receive_packet(p, 21).ok());
+    }
+    APPARCH_CHECK(server2.value().take_request(0U).value().has_value());
+  }
+
+  // Application close propagation client -> server and idempotency.
+  {
+    auto client = Http3Session::create(
+        create_quic_or_throw(make_peer_options(true, c2s, s2c)));
+    auto server = Http3ServerSession::create(
+        create_quic_or_throw(make_peer_options(false, c2s, s2c)));
+    APPARCH_CHECK(client.ok() && server.ok());
+    if (!client.ok() || !server.ok()) return;
+    auto cp = client.value().close(kHttp3RequestCancelled, "client cancel");
+    APPARCH_CHECK(cp.ok() && !cp.value().empty());
+    if (cp.ok()) {
+      for (const auto& p : cp.value()) APPARCH_CHECK(server.value().receive_packet(p, 200).ok());
+    }
+    APPARCH_CHECK(server.value().connection_closed());
+    APPARCH_CHECK_EQ(server.value().close_error_code(), kHttp3RequestCancelled);
+    APPARCH_CHECK_EQ(server.value().close_reason(), std::string("client cancel"));
+    APPARCH_CHECK(client.value().connection_closed());
+    APPARCH_CHECK(!client.value().submit(Http3Request{}).ok());
+    auto again = client.value().close(kHttp3NoError, "");
+    APPARCH_CHECK(again.ok() && again.value().empty());
+  }
+
+  // Transport CONNECTION_CLOSE (type 0x1C) via QuicConnection::close.
+  {
+    auto c = create_quic_or_throw(make_peer_options(true, c2s, s2c));
+    auto s = create_quic_or_throw(make_peer_options(false, c2s, s2c));
+    auto pkts = c.close(42U, "transport reason", false);
+    APPARCH_CHECK(pkts.ok() && pkts.value().size() == 1U);
+    if (pkts.ok() && !pkts.value().empty()) {
+      APPARCH_CHECK(s.receive_packet(pkts.value().front(), 50).ok());
+      APPARCH_CHECK(s.closed() && s.peer_closed());
+      APPARCH_CHECK_EQ(s.close_error_code(), 42U);
+      APPARCH_CHECK_EQ(s.close_reason(), std::string("transport reason"));
+    }
+  }
+}
+
+APPARCH_TEST_CASE("HTTP/3 idle timeout closes connection and resets on activity") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+
+  Http3Frame s0;
+  s0.type = static_cast<std::uint64_t>(Http3FrameType::kSettings);
+  s0.payload = http3_encode_settings({{kHttp3SettingMaxFieldSectionSize, 16384U}}).value();
+  const std::string ctrl0 = std::string(1, char{0}) + http3_encode_frame(s0).value();
+
+  auto make_idle_client = [&]() {
+    auto qopts = make_peer_options(true, c2s, s2c);
+    qopts.idle_timeout_ms = 1000;
+    return Http3Session::create(create_quic_or_throw(qopts));
+  };
+
+  {
+    auto client = make_idle_client();
+    APPARCH_CHECK(client.ok());
+    client.value().drain(0);
+    APPARCH_CHECK(client.value().receive_packet(make_server_packet(s2c, 0U, 3U, 0U, ctrl0, false), 1000).ok());
+    auto d1 = client.value().drain(1999);
+    APPARCH_CHECK(d1.ok());
+    APPARCH_CHECK(!client.value().idle_timed_out());
+    APPARCH_CHECK(!client.value().connection_closed());
+
+    auto d2 = client.value().drain(2000);
+    APPARCH_CHECK(d2.ok());
+    APPARCH_CHECK(client.value().idle_timed_out());
+    APPARCH_CHECK(client.value().connection_closed());
+
+    bool saw_close = false;
+    if (d2.ok()) {
+      for (const auto& p : d2.value()) {
+        auto u = quic_unprotect(c2s, p, 11U, 0U);
+        if (!u.ok()) continue;
+        auto qf = quic_decode_frames(u.value().payload);
+        if (!qf.ok()) continue;
+        for (const auto& f : qf.value()) {
+          if (f.type == static_cast<std::uint64_t>(QuicFrameType::kConnectionClose) &&
+              f.data == "idle timeout") {
+            saw_close = true;
+          }
+        }
+      }
+    }
+    APPARCH_CHECK(saw_close);
+  }
+
+  {
+    auto client = make_idle_client();
+    APPARCH_CHECK(client.ok());
+    client.value().drain(0);
+    APPARCH_CHECK(client.value().receive_packet(make_server_packet(s2c, 0U, 3U, 0U, ctrl0, false), 1000).ok());
+    client.value().drain(1800);
+    APPARCH_CHECK(!client.value().idle_timed_out());
+    APPARCH_CHECK(client.value().receive_packet(
+                      make_server_packet(s2c, 1U, 3U, ctrl0.size(), "", false), 1850).ok());
+    client.value().drain(2800);
+    APPARCH_CHECK(!client.value().idle_timed_out());
+    APPARCH_CHECK(!client.value().connection_closed());
+    client.value().drain(2850);
+    APPARCH_CHECK(client.value().idle_timed_out());
+  }
 }

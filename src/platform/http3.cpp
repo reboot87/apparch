@@ -138,6 +138,21 @@ Result<std::string> http3_encode_control_stream(
   return out;
 }
 
+Result<Http3Frame> http3_encode_goaway(std::uint64_t id) {
+  Http3Frame frame;
+  frame.type = static_cast<std::uint64_t>(Http3FrameType::kGoaway);
+  frame.payload = quic_encode_varint(id).value();
+  return frame;
+}
+
+Result<std::uint64_t> http3_decode_goaway(std::string_view payload) {
+  auto id = read_varint_at(payload, 0U);
+  if (!id || id.value().second != payload.size()) {
+    return Error(ErrorCode::kFormat, "HTTP/3: malformed GOAWAY payload");
+  }
+  return id.value().first;
+}
+
 Result<std::vector<HpackHeader>> http3_encode_request_headers(
     std::string_view method, std::string_view scheme, std::string_view authority,
     std::string_view path, const std::vector<HpackHeader>& fields) {
@@ -188,6 +203,9 @@ struct Http3Session::Impl {
   bool decoder_stream_header_sent = false;
   // HEADERS sections blocked on Required Insert Count, keyed by request stream.
   std::map<std::uint64_t, std::string> blocked_headers;
+  std::optional<std::uint64_t> peer_goaway_id;
+  bool idle_timed_out_flag = false;
+  std::int64_t current_now_ms = -1;
 
   Impl(QuicConnection c, Http3SessionOptions o)
       : connection(std::move(c)),
@@ -203,7 +221,7 @@ struct Http3Session::Impl {
                                                   std::string_view data,
                                                   bool fin = false) {
     if (data.empty() && !fin) return std::vector<std::string>{};
-    return connection.send_stream(stream_id, data, fin);
+    return connection.send_stream(stream_id, data, fin, current_now_ms);
   }
 
   Result<std::vector<std::string>> flush_qpack_streams() {
@@ -396,8 +414,20 @@ struct Http3Session::Impl {
         auto settings = http3_decode_settings(frame.payload);
         if (!settings) return settings.error();
         peer_settings = std::move(settings.value());
+      } else if (frame.type ==
+                 static_cast<std::uint64_t>(Http3FrameType::kGoaway)) {
+        auto id = http3_decode_goaway(frame.payload);
+        if (!id) return id.error();
+        if (peer_goaway_id.has_value() && id.value() > peer_goaway_id.value()) {
+          return Error(ErrorCode::kFormat, "HTTP/3: GOAWAY ID must not increase");
+        }
+        peer_goaway_id = id.value();
+      } else if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kData) ||
+                 frame.type ==
+                     static_cast<std::uint64_t>(Http3FrameType::kHeaders)) {
+        return Error(ErrorCode::kFormat, "HTTP/3: request frame on control stream");
       }
-      // CANCEL_PUSH / GOAWAY / MAX_PUSH_ID are parsed but not acted upon.
+      // CANCEL_PUSH / MAX_PUSH_ID are parsed but not acted upon.
       return {};
     }
     if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kHeaders)) {
@@ -409,6 +439,11 @@ struct Http3Session::Impl {
             qpack_decoder.decode_field_section(frame.payload, stream_id);
         if (!decoded) return decoded.error();
         if (!decoded.value().has_value()) {
+          if (blocked_headers.count(stream_id) == 0U &&
+              blocked_headers.size() >= options.qpack_blocked_streams) {
+            return Error(ErrorCode::kFormat,
+                         "HTTP/3: QPACK blocked streams limit exceeded");
+          }
           blocked_headers[stream_id] = frame.payload;
           return {};
         }
@@ -444,8 +479,9 @@ Result<Http3Session> Http3Session::create(QuicConnection connection,
   session.impl_ = std::make_unique<Impl>(std::move(connection), std::move(options));
   auto control = client_control_stream(session.impl_->options);
   if (!control) return control.error();
+  // RFC 9114 section 6.2.1: the control stream stays open (no FIN).
   auto sent = session.impl_->connection.send_stream(
-      Impl::kClientControlStreamId, control.value(), true);
+      Impl::kClientControlStreamId, control.value(), false);
   if (!sent) return sent.error();
   session.impl_->pending_out = std::move(sent.value());
   if (session.impl_->dynamic_qpack()) {
@@ -471,7 +507,8 @@ Result<std::string> Http3Session::client_control_stream(
   if (options.qpack_max_table_capacity > 0U) {
     settings_values.emplace_back(kHttp3SettingQpackMaxTableCapacity,
                                  options.qpack_max_table_capacity);
-    settings_values.emplace_back(kHttp3SettingQpackBlockedStreams, 0U);
+    settings_values.emplace_back(kHttp3SettingQpackBlockedStreams,
+                                 options.qpack_blocked_streams);
   }
   Http3Frame settings;
   settings.type = static_cast<std::uint64_t>(Http3FrameType::kSettings);
@@ -485,6 +522,13 @@ Result<std::string> Http3Session::client_control_stream(
 Result<std::vector<std::string>> Http3Session::submit(
     const Http3Request& request) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (impl_->peer_goaway_id.has_value() &&
+      impl_->next_bidi >= impl_->peer_goaway_id.value()) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: peer GOAWAY blocks new streams");
+  }
+  if (impl_->connection.closed()) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: connection is closed");
+  }
   auto headers = http3_encode_request_headers(
       request.method, request.scheme, request.authority, request.path,
       request.fields);
@@ -524,9 +568,11 @@ Result<std::vector<std::string>> Http3Session::submit(
   return out;
 }
 
-Result<std::size_t> Http3Session::receive_packet(std::string_view packet) {
+Result<std::size_t> Http3Session::receive_packet(std::string_view packet,
+                                                  std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
-  auto frames = impl_->connection.receive_packet(packet);
+  impl_->current_now_ms = now_ms;
+  auto frames = impl_->connection.receive_packet(packet, now_ms);
   if (!frames) return frames.error();
   auto ids = impl_->connection.inbound_streams();
   for (std::uint64_t stream_id : ids) {
@@ -568,6 +614,12 @@ Result<std::vector<std::string>> Http3Session::drain(std::int64_t now_ms) {
   std::vector<std::string> out;
   out.insert(out.end(), impl_->pending_out.begin(), impl_->pending_out.end());
   impl_->pending_out.clear();
+  if (!impl_->idle_timed_out_flag && impl_->connection.idle_timed_out(now_ms)) {
+    impl_->idle_timed_out_flag = true;
+    auto closed = impl_->connection.close(0U, "idle timeout", false);
+    if (!closed) return closed.error();
+    out.insert(out.end(), closed.value().begin(), closed.value().end());
+  }
   auto ack = impl_->connection.take_ack();
   if (!ack) return ack.error();
   if (ack.value().has_value()) out.push_back(std::move(ack.value().value()));
@@ -589,6 +641,639 @@ std::uint64_t Http3Session::next_stream_id() const noexcept {
 std::uint64_t Http3Session::qpack_known_received_count() const noexcept {
   if (!impl_ || !impl_->dynamic_qpack()) return 0U;
   return impl_->qpack_encoder.known_received_count();
+}
+
+Result<std::vector<std::string>> Http3Session::close(std::uint64_t error_code,
+                                                      std::string_view reason) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  return impl_->connection.close(error_code, reason, true);
+}
+
+std::optional<std::uint64_t> Http3Session::peer_goaway() const noexcept {
+  return impl_ ? impl_->peer_goaway_id : std::optional<std::uint64_t>{};
+}
+
+bool Http3Session::connection_closed() const noexcept {
+  return !impl_ || impl_->connection.closed();
+}
+
+bool Http3Session::idle_timed_out() const noexcept {
+  return impl_ && impl_->idle_timed_out_flag;
+}
+
+std::uint64_t Http3Session::close_error_code() const noexcept {
+  return impl_ ? impl_->connection.close_error_code() : 0U;
+}
+
+std::string Http3Session::close_reason() const noexcept {
+  return impl_ ? impl_->connection.close_reason() : std::string{};
+}
+
+// --------------------------- HTTP/3 Server Session -----------------------
+
+namespace {
+
+bool is_client_request_stream(std::uint64_t stream_id) {
+  return (stream_id & 0x03U) == 0U;
+}
+
+Result<void> apply_request_fields(const std::vector<HpackHeader>& fields,
+                                  Http3Request* request) {
+  Http3Request tmp;
+  tmp.body.clear();
+  bool pseudo_phase = true;
+  bool has_method = false;
+  bool has_scheme = false;
+  bool has_path = false;
+  bool has_authority = false;
+  for (const auto& field : fields) {
+    if (field.name.empty()) {
+      return Error(ErrorCode::kFormat, "HTTP/3: empty header name");
+    }
+    if (field.name[0] == ':') {
+      if (!pseudo_phase) {
+        return Error(ErrorCode::kFormat,
+                     "HTTP/3: pseudo-header after regular header");
+      }
+      if (field.name == ":method") {
+        if (has_method) return Error(ErrorCode::kFormat, "HTTP/3: duplicate :method");
+        has_method = true;
+        tmp.method = field.value;
+      } else if (field.name == ":scheme") {
+        if (has_scheme) return Error(ErrorCode::kFormat, "HTTP/3: duplicate :scheme");
+        has_scheme = true;
+        tmp.scheme = field.value;
+      } else if (field.name == ":path") {
+        if (has_path || field.value.empty()) {
+          return Error(ErrorCode::kFormat, "HTTP/3: invalid :path");
+        }
+        has_path = true;
+        tmp.path = field.value;
+      } else if (field.name == ":authority") {
+        if (has_authority) {
+          return Error(ErrorCode::kFormat, "HTTP/3: duplicate :authority");
+        }
+        has_authority = true;
+        tmp.authority = field.value;
+      } else {
+        return Error(ErrorCode::kFormat, "HTTP/3: unsupported request pseudo-header");
+      }
+    } else {
+      pseudo_phase = false;
+      tmp.fields.push_back(field);
+    }
+  }
+  if (!has_method || !has_scheme || !has_path) {
+    return Error(ErrorCode::kFormat, "HTTP/3: missing request pseudo-header");
+  }
+  *request = std::move(tmp);
+  return {};
+}
+
+}  // namespace
+
+struct Http3ServerSession::Impl {
+  static constexpr std::uint64_t kServerControlStreamId = 3U;
+  static constexpr std::uint64_t kServerQpackEncoderStreamId = 7U;
+  static constexpr std::uint64_t kServerQpackDecoderStreamId = 11U;
+
+  QuicConnection connection;
+  Http3SessionOptions options;
+  std::map<std::uint64_t, std::string> stream_buffers;
+  std::map<std::uint64_t, bool> stream_fin;
+  std::map<std::uint64_t, bool> stream_type_seen;
+  std::map<std::uint64_t, std::uint64_t> stream_types;
+  std::set<std::uint64_t> discarded_streams;
+
+  std::map<std::uint64_t, Http3Request> requests;
+  std::map<std::uint64_t, bool> request_headers_ready;
+  std::map<std::uint64_t, std::string> blocked_headers;
+  std::set<std::uint64_t> received_requests;
+  std::set<std::uint64_t> responded_streams;
+  std::set<std::uint64_t> ignored_streams;
+
+  std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> peer_settings;
+  std::optional<std::uint64_t> client_goaway_id;
+  std::optional<std::uint64_t> sent_goaway_id;
+  std::vector<std::string> pending_out;
+  bool idle_timed_out_flag = false;
+  std::int64_t current_now_ms = -1;
+
+  QpackEncoder qpack_encoder;
+  QpackDecoder qpack_decoder;
+  std::string qpack_encoder_stream_out;
+  std::string qpack_decoder_stream_out;
+  bool encoder_stream_header_sent = false;
+  bool decoder_stream_header_sent = false;
+
+  Impl(QuicConnection c, Http3SessionOptions o)
+      : connection(std::move(c)),
+        options(std::move(o)),
+        qpack_encoder(o.qpack_max_table_capacity),
+        qpack_decoder(o.qpack_max_table_capacity) {}
+
+  bool dynamic_qpack() const noexcept {
+    return options.qpack_max_table_capacity > 0U;
+  }
+
+  Result<std::vector<std::string>> send_on_stream(std::uint64_t stream_id,
+                                                  std::string_view data,
+                                                  bool fin = false) {
+    if (data.empty() && !fin) return std::vector<std::string>{};
+    return connection.send_stream(stream_id, data, fin, current_now_ms);
+  }
+
+  Result<std::vector<std::string>> flush_qpack_streams() {
+    std::vector<std::string> out;
+    if (!dynamic_qpack()) return out;
+    if (!qpack_encoder_stream_out.empty()) {
+      std::string chunk;
+      chunk.swap(qpack_encoder_stream_out);
+      if (!encoder_stream_header_sent) {
+        chunk.insert(0U, quic_encode_varint(kQpackEncoderStreamType).value());
+        encoder_stream_header_sent = true;
+      }
+      auto sent = send_on_stream(kServerQpackEncoderStreamId, chunk, false);
+      if (!sent) return sent.error();
+      out.insert(out.end(), sent.value().begin(), sent.value().end());
+    }
+    if (!qpack_decoder_stream_out.empty()) {
+      std::string chunk;
+      chunk.swap(qpack_decoder_stream_out);
+      if (!decoder_stream_header_sent) {
+        chunk.insert(0U, quic_encode_varint(kQpackDecoderStreamType).value());
+        decoder_stream_header_sent = true;
+      }
+      auto sent = send_on_stream(kServerQpackDecoderStreamId, chunk, false);
+      if (!sent) return sent.error();
+      out.insert(out.end(), sent.value().begin(), sent.value().end());
+    }
+    return out;
+  }
+
+  Result<void> drain_decoder_instructions() {
+    if (!dynamic_qpack()) return {};
+    std::string queued = qpack_decoder.take_decoder_stream();
+    if (queued.empty()) return {};
+    qpack_decoder_stream_out.append(queued);
+    auto flushed = flush_qpack_streams();
+    if (!flushed) return flushed.error();
+    pending_out.insert(pending_out.end(), flushed.value().begin(),
+                       flushed.value().end());
+    return {};
+  }
+
+  Result<void> apply_request_headers(std::uint64_t stream_id,
+                                     const std::vector<HpackHeader>& fields) {
+    Http3Request parsed;
+    auto ok = apply_request_fields(fields, &parsed);
+    if (!ok) return ok;
+    if (requests.count(stream_id) != 0U) {
+      parsed.body = std::move(requests[stream_id].body);
+    }
+    requests[stream_id] = std::move(parsed);
+    request_headers_ready[stream_id] = true;
+    received_requests.insert(stream_id);
+    return {};
+  }
+
+  Result<void> retry_blocked_headers() {
+    if (!dynamic_qpack() || blocked_headers.empty()) return {};
+    std::map<std::uint64_t, std::string> remaining;
+    for (auto& entry : blocked_headers) {
+      auto decoded =
+          qpack_decoder.decode_field_section(entry.second, entry.first);
+      if (!decoded) return decoded.error();
+      if (!decoded.value().has_value()) {
+        remaining.emplace(entry.first, std::move(entry.second));
+        continue;
+      }
+      auto applied = apply_request_headers(entry.first, decoded.value().value());
+      if (!applied) return applied.error();
+      auto flushed = drain_decoder_instructions();
+      if (!flushed) return flushed.error();
+    }
+    blocked_headers = std::move(remaining);
+    return {};
+  }
+
+  Result<void> consume_qpack_encoder_stream(std::uint64_t stream_id) {
+    auto& buf = stream_buffers[stream_id];
+    std::size_t consumed = 0U;
+    auto instructions = qpack_decode_encoder_stream_prefix(buf, &consumed);
+    if (!instructions) return instructions.error();
+    if (consumed == 0U) return {};
+    const std::string segment = buf.substr(0U, consumed);
+    buf.erase(0U, consumed);
+    auto insertions = qpack_decoder.receive_encoder_stream(segment);
+    if (!insertions) return insertions.error();
+    if (insertions.value() > 0U) {
+      auto ack = qpack_encode_decoder_instruction(
+          {QpackDecoderOpcode::kInsertCountIncrement, insertions.value()});
+      if (!ack) return ack.error();
+      qpack_decoder_stream_out.append(ack.value());
+      auto flushed = flush_qpack_streams();
+      if (!flushed) return flushed.error();
+      pending_out.insert(pending_out.end(), flushed.value().begin(),
+                         flushed.value().end());
+      auto retried = retry_blocked_headers();
+      if (!retried) return retried.error();
+    }
+    return {};
+  }
+
+  Result<void> consume_qpack_decoder_stream(std::uint64_t stream_id) {
+    auto& buf = stream_buffers[stream_id];
+    std::size_t consumed = 0U;
+    auto instructions = qpack_decode_decoder_stream_prefix(buf, &consumed);
+    if (!instructions) return instructions.error();
+    if (consumed == 0U) return {};
+    const std::string segment = buf.substr(0U, consumed);
+    buf.erase(0U, consumed);
+    return qpack_encoder.receive_decoder_stream(segment);
+  }
+
+  Result<void> handle_control_frame(const Http3Frame& frame) {
+    if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kSettings)) {
+      if (peer_settings.has_value()) {
+        return Error(ErrorCode::kFormat, "HTTP/3: duplicate SETTINGS");
+      }
+      auto settings = http3_decode_settings(frame.payload);
+      if (!settings) return settings.error();
+      peer_settings = std::move(settings.value());
+      return {};
+    }
+    if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kGoaway)) {
+      auto id = http3_decode_goaway(frame.payload);
+      if (!id) return id.error();
+      if (client_goaway_id.has_value() && id.value() > client_goaway_id.value()) {
+        return Error(ErrorCode::kFormat, "HTTP/3: GOAWAY ID must not increase");
+      }
+      client_goaway_id = id.value();
+      return {};
+    }
+    if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kData) ||
+        frame.type == static_cast<std::uint64_t>(Http3FrameType::kHeaders)) {
+      return Error(ErrorCode::kFormat, "HTTP/3: request frame on control stream");
+    }
+    return {};
+  }
+
+  Result<void> handle_request_frame(std::uint64_t stream_id,
+                                    const Http3Frame& frame) {
+    if (ignored_streams.count(stream_id) != 0U) return {};
+    if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kHeaders)) {
+      if (request_headers_ready[stream_id] ||
+          blocked_headers.count(stream_id) != 0U) {
+        return Error(ErrorCode::kFormat, "HTTP/3: duplicate request HEADERS");
+      }
+      if (sent_goaway_id.has_value() && stream_id >= sent_goaway_id.value()) {
+        ignored_streams.insert(stream_id);
+        requests.erase(stream_id);
+        return {};
+      }
+      if (frame.payload.size() > options.max_field_section_size) {
+        return Error(ErrorCode::kFormat, "HTTP/3: field section too large");
+      }
+      if (dynamic_qpack()) {
+        auto decoded =
+            qpack_decoder.decode_field_section(frame.payload, stream_id);
+        if (!decoded) return decoded.error();
+        if (!decoded.value().has_value()) {
+          if (blocked_headers.size() >= options.qpack_blocked_streams) {
+            return Error(ErrorCode::kFormat,
+                         "HTTP/3: QPACK blocked streams limit exceeded");
+          }
+          blocked_headers[stream_id] = frame.payload;
+          return {};
+        }
+        auto applied =
+            apply_request_headers(stream_id, decoded.value().value());
+        if (!applied) return applied;
+        return drain_decoder_instructions();
+      }
+      auto fields = qpack_decode_field_section(frame.payload);
+      if (!fields) return fields.error();
+      return apply_request_headers(stream_id, fields.value());
+    }
+    if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kData)) {
+      auto& body = requests[stream_id].body;
+      if (body.size() + frame.payload.size() > options.max_request_body) {
+        return Error(ErrorCode::kFormat, "HTTP/3: request body too large");
+      }
+      body.append(frame.payload);
+      return {};
+    }
+    return Error(ErrorCode::kFormat, "HTTP/3: unexpected frame on request stream");
+  }
+
+  Result<void> consume_stream(std::uint64_t stream_id) {
+    if (discarded_streams.count(stream_id) != 0U) return {};
+    auto data = connection.read_stream(stream_id);
+    if (!data) {
+      return data.error().is(ErrorCode::kNotFound) ? Result<void>{}
+                                                   : data.error();
+    }
+    auto& buf = stream_buffers[stream_id];
+    buf.append(data.value().data);
+    if (data.value().fin) stream_fin[stream_id] = true;
+
+    if (is_control_stream(stream_id) && !stream_type_seen[stream_id]) {
+      if (buf.empty()) return {};
+      auto type = quic_decode_varint(buf);
+      if (!type) return type.error();
+      stream_type_seen[stream_id] = true;
+      stream_types[stream_id] = type.value().first;
+      buf.erase(0U, type.value().second);
+      const std::uint64_t st = type.value().first;
+      const bool known =
+          st == kHttp3ControlStreamType ||
+          (dynamic_qpack() &&
+           (st == kQpackEncoderStreamType || st == kQpackDecoderStreamType));
+      if (!known) {
+        discarded_streams.insert(stream_id);
+        stream_buffers.erase(stream_id);
+        return {};
+      }
+    }
+
+    if (is_control_stream(stream_id)) {
+      const std::uint64_t type = stream_types[stream_id];
+      if (type == kQpackEncoderStreamType) {
+        return consume_qpack_encoder_stream(stream_id);
+      }
+      if (type == kQpackDecoderStreamType) {
+        return consume_qpack_decoder_stream(stream_id);
+      }
+    }
+
+    while (!buf.empty()) {
+      Http3Frame frame;
+      std::size_t used = 0U;
+      const FrameParse status = try_decode_frame(buf, &frame, &used);
+      if (status == FrameParse::kIncomplete) break;
+      if (status == FrameParse::kError) {
+        return Error(ErrorCode::kFormat, "HTTP/3: malformed frame");
+      }
+      buf.erase(0U, used);
+      Result<void> handled = is_control_stream(stream_id)
+                                 ? handle_control_frame(frame)
+                                 : (is_client_request_stream(stream_id)
+                                        ? handle_request_frame(stream_id, frame)
+                                        : Result<void>(Error(
+                                              ErrorCode::kFormat,
+                                              "HTTP/3: invalid request stream id")));
+      if (!handled) return handled.error();
+    }
+    if (buf.empty() && stream_fin[stream_id]) {
+      stream_buffers.erase(stream_id);
+    }
+    return {};
+  }
+};
+
+Http3ServerSession::Http3ServerSession() = default;
+Http3ServerSession::~Http3ServerSession() = default;
+Http3ServerSession::Http3ServerSession(Http3ServerSession&&) noexcept = default;
+Http3ServerSession& Http3ServerSession::operator=(Http3ServerSession&&) noexcept =
+    default;
+
+Result<Http3ServerSession> Http3ServerSession::create(
+    QuicConnection connection, Http3SessionOptions options) {
+  Http3ServerSession session;
+  session.impl_ =
+      std::make_unique<Impl>(std::move(connection), std::move(options));
+  auto& impl = *session.impl_;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> settings_values{
+      {kHttp3SettingMaxFieldSectionSize, impl.options.max_field_section_size}};
+  if (impl.dynamic_qpack()) {
+    settings_values.emplace_back(kHttp3SettingQpackMaxTableCapacity,
+                                 impl.options.qpack_max_table_capacity);
+    settings_values.emplace_back(kHttp3SettingQpackBlockedStreams,
+                                 impl.options.qpack_blocked_streams);
+  }
+  Http3Frame settings;
+  settings.type = static_cast<std::uint64_t>(Http3FrameType::kSettings);
+  auto payload = http3_encode_settings(settings_values);
+  if (!payload) return payload.error();
+  settings.payload = std::move(payload.value());
+  auto control = http3_encode_control_stream({std::move(settings)});
+  if (!control) return control.error();
+  auto sent =
+      impl.connection.send_stream(Impl::kServerControlStreamId, control.value(),
+                                  false);
+  if (!sent) return sent.error();
+  impl.pending_out = std::move(sent.value());
+  if (impl.dynamic_qpack()) {
+    auto encoded =
+        impl.qpack_encoder.set_capacity(impl.options.qpack_max_table_capacity);
+    if (!encoded) return encoded.error();
+    impl.qpack_encoder_stream_out.append(encoded.value());
+    auto flushed = impl.flush_qpack_streams();
+    if (!flushed) return flushed.error();
+    impl.pending_out.insert(impl.pending_out.end(), flushed.value().begin(),
+                            flushed.value().end());
+  }
+  return session;
+}
+
+Result<std::vector<std::string>> Http3ServerSession::submit_response(
+    std::uint64_t stream_id, int status, std::string_view body,
+    const std::vector<HpackHeader>& fields, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (impl_->connection.closed()) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: connection is closed");
+  }
+  if (status < 100 || status > 599) {
+    return Error(ErrorCode::kInvalidArgument, "HTTP/3: invalid status");
+  }
+  if (!is_client_request_stream(stream_id) ||
+      impl_->received_requests.count(stream_id) == 0U) {
+    return Error(ErrorCode::kInvalidArgument, "HTTP/3: unknown request stream");
+  }
+  if (impl_->responded_streams.count(stream_id) != 0U) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: response already sent");
+  }
+  if (impl_->sent_goaway_id.has_value() &&
+      stream_id >= impl_->sent_goaway_id.value()) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: stream beyond GOAWAY ID");
+  }
+  if (body.size() > impl_->options.max_response_body) {
+    return Error(ErrorCode::kInvalidArgument, "HTTP/3: response body too large");
+  }
+  impl_->current_now_ms = now_ms;
+  auto headers = http3_encode_response_headers(status, fields);
+  if (!headers) return headers.error();
+
+  std::string qpack_section;
+  std::vector<std::string> out;
+  out.insert(out.end(), impl_->pending_out.begin(), impl_->pending_out.end());
+  impl_->pending_out.clear();
+  if (impl_->dynamic_qpack()) {
+    auto encoded =
+        impl_->qpack_encoder.encode_field_section(headers.value(), stream_id);
+    if (!encoded) return encoded.error();
+    impl_->qpack_encoder_stream_out.append(encoded.value().encoder_stream);
+    qpack_section = std::move(encoded.value().field_section);
+    auto flushed = impl_->flush_qpack_streams();
+    if (!flushed) return flushed.error();
+    out.insert(out.end(), flushed.value().begin(), flushed.value().end());
+  } else {
+    auto encoded = qpack_encode_field_section(headers.value());
+    if (!encoded) return encoded.error();
+    qpack_section = std::move(encoded.value());
+  }
+  std::string payload =
+      http3_encode_frame({static_cast<std::uint64_t>(Http3FrameType::kHeaders),
+                          std::move(qpack_section)})
+          .value();
+  if (!body.empty()) {
+    payload.append(http3_encode_frame(
+                       {static_cast<std::uint64_t>(Http3FrameType::kData),
+                        std::string(body)})
+                       .value());
+  }
+  auto sent = impl_->send_on_stream(stream_id, payload, true);
+  if (!sent) return sent.error();
+  impl_->responded_streams.insert(stream_id);
+  out.insert(out.end(), sent.value().begin(), sent.value().end());
+  return out;
+}
+
+Result<std::size_t> Http3ServerSession::receive_packet(std::string_view packet,
+                                                       std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  impl_->current_now_ms = now_ms;
+  auto frames = impl_->connection.receive_packet(packet, now_ms);
+  if (!frames) return frames.error();
+  auto ids = impl_->connection.inbound_streams();
+  for (std::uint64_t stream_id : ids) {
+    auto consumed = impl_->consume_stream(stream_id);
+    if (!consumed) return consumed.error();
+  }
+  return frames.value();
+}
+
+Result<std::optional<Http3Request>> Http3ServerSession::take_request(
+    std::uint64_t stream_id) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  auto it = impl_->requests.find(stream_id);
+  if (it == impl_->requests.end() || !impl_->request_headers_ready[stream_id] ||
+      !impl_->stream_fin[stream_id] ||
+      impl_->ignored_streams.count(stream_id) != 0U) {
+    return std::optional<Http3Request>{};
+  }
+  Http3Request result = std::move(it->second);
+  impl_->requests.erase(it);
+  impl_->request_headers_ready.erase(stream_id);
+  return std::optional<Http3Request>(std::move(result));
+}
+
+std::vector<std::uint64_t> Http3ServerSession::pending_request_streams()
+    const noexcept {
+  std::vector<std::uint64_t> out;
+  if (!impl_) return out;
+  for (const auto& entry : impl_->request_headers_ready) {
+    if (entry.second && impl_->stream_fin[entry.first] &&
+        impl_->requests.count(entry.first) != 0U &&
+        impl_->ignored_streams.count(entry.first) == 0U) {
+      out.push_back(entry.first);
+    }
+  }
+  return out;
+}
+
+Result<std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>>
+Http3ServerSession::take_peer_settings() {
+  if (!impl_ || !impl_->peer_settings.has_value()) {
+    return std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>{};
+  }
+  auto result = std::move(impl_->peer_settings.value());
+  impl_->peer_settings.reset();
+  return std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>(
+      std::move(result));
+}
+
+Result<std::vector<std::string>> Http3ServerSession::goaway(
+    std::uint64_t max_stream_id, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (impl_->connection.closed()) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: connection is closed");
+  }
+  if (impl_->sent_goaway_id.has_value() &&
+      max_stream_id > impl_->sent_goaway_id.value()) {
+    return Error(ErrorCode::kInvalidArgument, "HTTP/3: GOAWAY ID cannot increase");
+  }
+  auto frame = http3_encode_goaway(max_stream_id);
+  if (!frame) return frame.error();
+  auto encoded = http3_encode_frame(frame.value());
+  if (!encoded) return encoded.error();
+  impl_->current_now_ms = now_ms;
+  std::vector<std::string> out;
+  out.insert(out.end(), impl_->pending_out.begin(), impl_->pending_out.end());
+  impl_->pending_out.clear();
+  auto sent = impl_->send_on_stream(Impl::kServerControlStreamId, encoded.value(),
+                                    false);
+  if (!sent) return sent.error();
+  impl_->sent_goaway_id = max_stream_id;
+  out.insert(out.end(), sent.value().begin(), sent.value().end());
+  return out;
+}
+
+Result<std::vector<std::string>> Http3ServerSession::drain(std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  std::vector<std::string> out;
+  out.insert(out.end(), impl_->pending_out.begin(), impl_->pending_out.end());
+  impl_->pending_out.clear();
+  if (!impl_->idle_timed_out_flag && impl_->connection.idle_timed_out(now_ms)) {
+    impl_->idle_timed_out_flag = true;
+    auto closed = impl_->connection.close(0U, "idle timeout", false);
+    if (!closed) return closed.error();
+    out.insert(out.end(), closed.value().begin(), closed.value().end());
+  }
+  auto ack = impl_->connection.take_ack();
+  if (!ack) return ack.error();
+  if (ack.value().has_value()) out.push_back(std::move(ack.value().value()));
+  auto control = impl_->connection.take_control();
+  if (!control) return control.error();
+  if (control.value().has_value()) {
+    out.push_back(std::move(control.value().value()));
+  }
+  auto retransmit = impl_->connection.retransmit(now_ms);
+  if (!retransmit) return retransmit.error();
+  out.insert(out.end(), retransmit.value().begin(), retransmit.value().end());
+  return out;
+}
+
+Result<std::vector<std::string>> Http3ServerSession::close(
+    std::uint64_t error_code, std::string_view reason) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  return impl_->connection.close(error_code, reason, true);
+}
+
+std::optional<std::uint64_t> Http3ServerSession::peer_goaway() const noexcept {
+  return impl_ ? impl_->client_goaway_id : std::optional<std::uint64_t>{};
+}
+
+std::uint64_t Http3ServerSession::qpack_known_received_count() const noexcept {
+  if (!impl_ || !impl_->dynamic_qpack()) return 0U;
+  return impl_->qpack_encoder.known_received_count();
+}
+
+bool Http3ServerSession::connection_closed() const noexcept {
+  return !impl_ || impl_->connection.closed();
+}
+
+bool Http3ServerSession::idle_timed_out() const noexcept {
+  return impl_ && impl_->idle_timed_out_flag;
+}
+
+std::uint64_t Http3ServerSession::close_error_code() const noexcept {
+  return impl_ ? impl_->connection.close_error_code() : 0U;
+}
+
+std::string Http3ServerSession::close_reason() const noexcept {
+  return impl_ ? impl_->connection.close_reason() : std::string{};
 }
 
 }  // namespace apparch::platform

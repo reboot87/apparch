@@ -720,6 +720,19 @@ struct QuicConnection::Impl {
   std::size_t last_rx_dcid_len = 0U;
   std::string last_rx_dcid;
 
+  // RFC 9000 section 10 close / idle-timeout state.
+  std::int64_t last_activity_ms = 0;
+  bool activity_seen = false;
+  bool peer_closed_flag = false;
+  std::uint64_t close_error_code_val = 0U;
+  std::string close_reason_val;
+
+  void note_activity(std::int64_t explicit_now_ms) {
+    if (explicit_now_ms < 0) return;
+    last_activity_ms = explicit_now_ms;
+    activity_seen = true;
+  }
+
   explicit Impl(QuicConnectionOptions o) : options(std::move(o)) {
     init_congestion();
     issued_cids.emplace(0U, IssuedCid{options.scid, false});
@@ -1432,6 +1445,9 @@ struct QuicConnection::Impl {
       return {};
     }
     if (frame.type == kClose || frame.type == kClose + 1U) {
+      peer_closed_flag = true;
+      close_error_code_val = frame.error_code;
+      close_reason_val = frame.data;
       is_closed = true;
       return {};
     }
@@ -1591,6 +1607,7 @@ Result<std::vector<std::string>> QuicConnection::send_stream(
     return Error(ErrorCode::kInvalidState, "QUIC: flow control blocked");
   }
   const std::int64_t ts = s.effective_now(now_ms);
+  s.note_activity(now_ms);
   std::vector<std::string> out;
   auto consumed = s.emit_stream_data(stream_id, data, fin, ts, out);
   if (!consumed) return consumed.error();
@@ -1651,6 +1668,7 @@ Result<std::size_t> QuicConnection::receive_packet(std::string_view packet,
   auto frames = quic_decode_frames(decoded.value().payload);
   if (!frames) return frames.error();
   const std::int64_t ts = s.effective_now(now_ms);
+  s.note_activity(now_ms);
   for (const auto& frame : frames.value()) {
     auto handled = s.handle_frame(frame, ts);
     if (!handled) return handled.error();
@@ -1994,6 +2012,47 @@ std::uint64_t QuicConnection::next_packet_number() const noexcept {
 }
 bool QuicConnection::closed() const noexcept {
   return !impl_ || impl_->is_closed;
+}
+
+Result<std::vector<std::string>> QuicConnection::close(
+    std::uint64_t error_code, std::string_view reason, bool application_close) {
+  if (!impl_) {
+    return Error(ErrorCode::kInvalidState, "QUIC: no connection");
+  }
+  auto& s = *impl_;
+  if (s.is_closed) return std::vector<std::string>{};
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kConnectionClose) +
+               (application_close ? 1U : 0U);
+  frame.error_code = error_code;
+  frame.data.assign(reason);
+  auto emitted = s.emit_frame(frame);
+  if (!emitted) return emitted.error();
+  s.is_closed = true;
+  s.close_error_code_val = error_code;
+  s.close_reason_val.assign(reason);
+  return emitted.value();
+}
+
+bool QuicConnection::peer_closed() const noexcept {
+  return impl_ && impl_->peer_closed_flag;
+}
+
+std::uint64_t QuicConnection::close_error_code() const noexcept {
+  return impl_ ? impl_->close_error_code_val : 0U;
+}
+
+std::string QuicConnection::close_reason() const noexcept {
+  return impl_ ? impl_->close_reason_val : std::string{};
+}
+
+bool QuicConnection::idle_timed_out(std::int64_t now_ms) const noexcept {
+  if (!impl_ || impl_->is_closed || impl_->options.idle_timeout_ms <= 0 ||
+      !impl_->activity_seen) {
+    return false;
+  }
+  const std::int64_t ts = impl_->effective_now(now_ms);
+  return ts - impl_->last_activity_ms >= impl_->options.idle_timeout_ms;
 }
 std::uint64_t QuicConnection::peer_max_data() const noexcept {
   return impl_ ? impl_->options.peer_max_data : 0U;
