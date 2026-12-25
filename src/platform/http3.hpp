@@ -8,7 +8,9 @@
 // QuicConnectionOptions (no TLS 1.3 / QUIC handshake integration here).
 // When Http3SessionOptions::qpack_max_table_capacity is non-zero, dedicated
 // QPACK encoder/decoder unidirectional streams carry dynamic-table instructions
-// and field sections use dynamic references with blocked decoding.
+// and field sections use dynamic references with blocked decoding, Section
+// Acknowledgment emission and Known Received Count tracking on the decoder
+// stream.
 //
 // Boundaries: no server push, no CONNECT / extended CONNECT, no Alt-Svc, no
 // automatic GOAWAY or idle timeout, no congestion control or loss recovery
@@ -165,6 +167,9 @@ class Http3Session final {
   foundation::Result<std::vector<std::string>> drain(std::int64_t now_ms);
 
   std::uint64_t next_stream_id() const noexcept;
+
+  // QPACK encoder Known Received Count (0 when dynamic QPACK is disabled).
+  std::uint64_t qpack_known_received_count() const noexcept;
 
  private:
   struct Impl;

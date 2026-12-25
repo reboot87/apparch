@@ -912,3 +912,266 @@ APPARCH_TEST_CASE("HTTP/3 session uses QPACK dynamic table and QPACK streams") {
   }
   APPARCH_CHECK(saw_decoder_ack);
 }
+
+APPARCH_TEST_CASE("QPACK Section Acknowledgment drives known received count") {
+  QpackEncoder encoder(256U);
+  QpackDecoder decoder(256U);
+  auto cap = encoder.set_capacity(256U);
+  APPARCH_CHECK(cap.ok());
+  APPARCH_CHECK(decoder.receive_encoder_stream(cap.value()).ok());
+
+  auto a = encoder.encode_field_section(
+      {{"x-alpha", "one"}, {"x-beta", "two"}}, 4U);
+  APPARCH_CHECK(a.ok());
+  APPARCH_CHECK_EQ(encoder.insert_count(), 2U);
+  APPARCH_CHECK_EQ(encoder.outstanding_section_count(), 1U);
+  APPARCH_CHECK_EQ(encoder.known_received_count(), 0U);
+
+  APPARCH_CHECK(decoder.receive_encoder_stream(a.value().encoder_stream).ok());
+  auto dec_a = decoder.decode_field_section(a.value().field_section, 4U);
+  APPARCH_CHECK(dec_a.ok());
+  APPARCH_CHECK(dec_a.value().has_value());
+  const std::string sec_ack_bytes = decoder.take_decoder_stream();
+  APPARCH_CHECK(!sec_ack_bytes.empty());
+  auto dec_insts = qpack_decode_decoder_stream(sec_ack_bytes);
+  APPARCH_CHECK(dec_insts.ok());
+  APPARCH_CHECK_EQ(dec_insts.value().size(), 1U);
+  APPARCH_CHECK(dec_insts.value()[0].opcode ==
+                QpackDecoderOpcode::kSectionAcknowledgment);
+  APPARCH_CHECK_EQ(dec_insts.value()[0].value, 4U);
+  APPARCH_CHECK(decoder.take_decoder_stream().empty());
+
+  // Pure static section has RIC = 0, adds no outstanding entry and emits no
+  // Section Acknowledgment.
+  auto st = encoder.encode_field_section({{":method", "GET"}}, 4U);
+  APPARCH_CHECK(st.ok());
+  APPARCH_CHECK_EQ(encoder.outstanding_section_count(), 1U);
+  APPARCH_CHECK(decoder.decode_field_section(st.value().field_section, 4U).ok());
+  APPARCH_CHECK(decoder.take_decoder_stream().empty());
+
+  // While KRC is 0, table fills and cannot evict unacknowledged entries.
+  std::size_t extra_after_full = 0U;
+  std::string fill_stream;
+  for (int i = 0; i < 20; ++i) {
+    auto sec = encoder.encode_field_section(
+        {{"x-fill-header", "value-" + std::to_string(i)}});
+    APPARCH_CHECK(sec.ok());
+    fill_stream.append(sec.value().encoder_stream);
+    if (sec.value().encoder_stream.empty()) {
+      ++extra_after_full;
+      if (extra_after_full >= 2U) break;
+    }
+  }
+  APPARCH_CHECK_EQ(extra_after_full, 2U);
+
+  // Feeding Section Ack raises KRC to RIC (2) and unlocks eviction of acked
+  // entries; new insertions flow again.
+  APPARCH_CHECK(encoder.receive_decoder_stream(sec_ack_bytes).ok());
+  APPARCH_CHECK_EQ(encoder.known_received_count(), 2U);
+  APPARCH_CHECK_EQ(encoder.outstanding_section_count(), 0U);
+  const std::uint64_t insert_before = encoder.insert_count();
+  auto unlocked = encoder.encode_field_section(
+      {{"x-unlocked-key", "fresh-value"}});
+  APPARCH_CHECK(unlocked.ok());
+  APPARCH_CHECK(!unlocked.value().encoder_stream.empty());
+  APPARCH_CHECK(encoder.insert_count() > insert_before);
+  fill_stream.append(unlocked.value().encoder_stream);
+  APPARCH_CHECK(decoder.receive_encoder_stream(fill_stream).ok());
+  auto dec_u = decoder.decode_field_section(unlocked.value().field_section);
+  APPARCH_CHECK(dec_u.ok());
+  APPARCH_CHECK(dec_u.value().has_value());
+  if (dec_u.value().has_value()) {
+    APPARCH_CHECK_EQ(dec_u.value().value().front().name,
+                     std::string("x-unlocked-key"));
+  }
+
+  // Earliest-unacknowledged order on stream 16 (fresh roomy table):
+  // base inserts abs 0 -> RIC 1; s1 reuses abs 0 -> RIC 1; s2 inserts abs 1
+  // and references it -> RIC 2. Stream 16 queue is [1, 1, 2] with KRC = 0.
+  QpackEncoder e2(1024U);
+  APPARCH_CHECK(e2.set_capacity(1024U).ok());
+  auto base = e2.encode_field_section({{"x-s16-base", "b"}}, 16U);
+  APPARCH_CHECK(base.ok());
+  APPARCH_CHECK_EQ(e2.insert_count(), 1U);
+  auto s1 = e2.encode_field_section({{"x-s16-base", "b"}}, 16U);
+  APPARCH_CHECK(s1.ok());
+  APPARCH_CHECK_EQ(e2.insert_count(), 1U);  // reused, no new insert
+  auto s2 = e2.encode_field_section({{"x-s16-newer", "n"}}, 16U);
+  APPARCH_CHECK(s2.ok());
+  APPARCH_CHECK_EQ(e2.insert_count(), 2U);
+  APPARCH_CHECK_EQ(e2.outstanding_section_count(), 3U);
+  APPARCH_CHECK_EQ(e2.known_received_count(), 0U);
+
+  QpackDecoderInstruction ack;
+  ack.opcode = QpackDecoderOpcode::kSectionAcknowledgment;
+  ack.value = 16U;
+  auto ack16 = qpack_encode_decoder_instruction(ack);
+  APPARCH_CHECK(ack16.ok());
+  APPARCH_CHECK(e2.receive_decoder_stream(ack16.value()).ok());
+  APPARCH_CHECK_EQ(e2.outstanding_section_count(), 2U);
+  APPARCH_CHECK_EQ(e2.known_received_count(), 1U);
+  APPARCH_CHECK(e2.receive_decoder_stream(ack16.value()).ok());
+  APPARCH_CHECK_EQ(e2.outstanding_section_count(), 1U);
+  APPARCH_CHECK_EQ(e2.known_received_count(), 1U);
+  APPARCH_CHECK(e2.receive_decoder_stream(ack16.value()).ok());
+  APPARCH_CHECK_EQ(e2.outstanding_section_count(), 0U);
+  APPARCH_CHECK_EQ(e2.known_received_count(), 2U);
+
+  // Excess Section Ack for stream 16 or unknown stream 999 is a stream error.
+  APPARCH_CHECK(!e2.receive_decoder_stream(ack16.value()).ok());
+  QpackDecoderInstruction ack999;
+  ack999.opcode = QpackDecoderOpcode::kSectionAcknowledgment;
+  ack999.value = 999U;
+  auto ack999_bytes = qpack_encode_decoder_instruction(ack999);
+  APPARCH_CHECK(!e2.receive_decoder_stream(ack999_bytes.value()).ok());
+
+  // Stream Cancellation drops outstanding references without changing KRC.
+  auto c1 = e2.encode_field_section({{"x-cancel-me", "data"}}, 20U);
+  APPARCH_CHECK(c1.ok());
+  APPARCH_CHECK_EQ(e2.outstanding_section_count(), 1U);
+  const std::uint64_t krc_before_cancel = e2.known_received_count();
+  QpackDecoderInstruction cancel;
+  cancel.opcode = QpackDecoderOpcode::kStreamCancellation;
+  cancel.value = 20U;
+  auto cancel_bytes = qpack_encode_decoder_instruction(cancel);
+  APPARCH_CHECK(e2.receive_decoder_stream(cancel_bytes.value()).ok());
+  APPARCH_CHECK_EQ(e2.outstanding_section_count(), 0U);
+  APPARCH_CHECK_EQ(e2.known_received_count(), krc_before_cancel);
+  // After cancellation the stream has no outstanding sections to ack.
+  QpackDecoderInstruction ack20;
+  ack20.opcode = QpackDecoderOpcode::kSectionAcknowledgment;
+  ack20.value = 20U;
+  auto ack20_bytes = qpack_encode_decoder_instruction(ack20);
+  APPARCH_CHECK(!e2.receive_decoder_stream(ack20_bytes.value()).ok());
+}
+
+APPARCH_TEST_CASE("HTTP/3 session QPACK Section Acknowledgment stream flow") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client_quic = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  APPARCH_CHECK(client_quic.ok());
+  Http3SessionOptions options;
+  options.qpack_max_table_capacity = 1024U;
+  auto session = Http3Session::create(std::move(client_quic.value()), options);
+  APPARCH_CHECK(session.ok());
+  APPARCH_CHECK(session.value().drain(0).ok());
+  APPARCH_CHECK_EQ(session.value().qpack_known_received_count(), 0U);
+
+  QpackEncoder server_enc(1024U);
+  auto cap = server_enc.set_capacity(1024U);
+  APPARCH_CHECK(cap.ok());
+  auto headers = http3_encode_response_headers(
+      200, {{"x-srv-dyn", "value-1"}});
+  APPARCH_CHECK(headers.ok());
+  auto server_resp = server_enc.encode_field_section(headers.value());
+  APPARCH_CHECK(server_resp.ok());
+  auto section_frame = http3_encode_frame(
+      {static_cast<std::uint64_t>(Http3FrameType::kHeaders),
+       server_resp.value().field_section});
+  APPARCH_CHECK(section_frame.ok());
+
+  // HEADERS before server encoder stream: blocked, no Section Ack emitted.
+  APPARCH_CHECK(session.value()
+                    .receive_packet(make_server_packet(
+                        s2c, 0U, 0U, 0U, section_frame.value(), true))
+                    .ok());
+  APPARCH_CHECK(!session.value().take_response(0U).value().has_value());
+  auto drain_blocked = session.value().drain(10);
+  APPARCH_CHECK(drain_blocked.ok());
+  bool ack_while_blocked = false;
+  for (const auto& datagram : drain_blocked.value()) {
+    auto u = quic_unprotect(c2s, datagram, 11U, 0U);
+    if (!u.ok()) continue;
+    auto fs = quic_decode_frames(u.value().payload);
+    if (!fs.ok()) continue;
+    for (const auto& f : fs.value()) {
+      if (f.stream_id == 10U && f.data.size() >= 2U &&
+          static_cast<unsigned char>(f.data[0]) == kQpackDecoderStreamType &&
+          (static_cast<unsigned char>(f.data[1]) & 0x80U) != 0U) {
+        ack_while_blocked = true;
+      }
+    }
+  }
+  APPARCH_CHECK(!ack_while_blocked);
+
+  // Server QPACK encoder stream (id 7, type 0x02) unblocks HEADERS: client
+  // emits both Insert Count Increment and Section Ack on stream 10.
+  const std::string server_qpack =
+      std::string(1, char{kQpackEncoderStreamType}) + cap.value() +
+      server_resp.value().encoder_stream;
+  APPARCH_CHECK(session.value()
+                    .receive_packet(make_server_packet(
+                        s2c, 1U, 7U, 0U, server_qpack, true))
+                    .ok());
+  auto response = session.value().take_response(0U);
+  APPARCH_CHECK(response.ok());
+  APPARCH_CHECK(response.value().has_value());
+  APPARCH_CHECK_EQ(response.value().value().status, 200);
+
+  bool saw_increment = false;
+  bool saw_section_ack0 = false;
+  auto out = session.value().drain(50);
+  APPARCH_CHECK(out.ok());
+  bool first_dec_stream_frame = true;
+  for (const auto& datagram : out.value()) {
+    auto u = quic_unprotect(c2s, datagram, 11U, 0U);
+    if (!u.ok()) continue;
+    auto fs = quic_decode_frames(u.value().payload);
+    if (!fs.ok()) continue;
+    for (const auto& f : fs.value()) {
+      if (f.stream_id != 10U) continue;
+      std::string_view bytes = f.data;
+      if (first_dec_stream_frame) {
+        auto type = apparch::platform::quic_decode_varint(bytes);
+        APPARCH_CHECK(type.ok());
+        APPARCH_CHECK_EQ(type.value().first, kQpackDecoderStreamType);
+        bytes.remove_prefix(type.value().second);
+        first_dec_stream_frame = false;
+      }
+      auto insts = qpack_decode_decoder_stream(bytes);
+      APPARCH_CHECK(insts.ok());
+      if (!insts.ok()) continue;
+      for (const auto& ins : insts.value()) {
+        if (ins.opcode == QpackDecoderOpcode::kInsertCountIncrement) {
+          saw_increment = true;
+        } else if (ins.opcode == QpackDecoderOpcode::kSectionAcknowledgment &&
+                   ins.value == 0U) {
+          saw_section_ack0 = true;
+        }
+      }
+    }
+  }
+  APPARCH_CHECK(saw_increment);
+  APPARCH_CHECK(saw_section_ack0);
+
+  // Client encodes a dynamic request on stream 0: encoder KRC stays 0 until a
+  // Section Ack arrives from the peer on an inbound QPACK decoder stream
+  // (stream id 11, type 0x03).
+  Http3Request req;
+  req.path = "/ack-target";
+  req.fields = {{"x-client-dyn", "client-value"}};
+  auto sent_req = session.value().submit(req);
+  APPARCH_CHECK(sent_req.ok());
+  APPARCH_CHECK_EQ(session.value().qpack_known_received_count(), 0U);
+
+  QpackDecoderInstruction peer_ack;
+  peer_ack.opcode = QpackDecoderOpcode::kSectionAcknowledgment;
+  peer_ack.value = 0U;
+  auto peer_ack_bytes = qpack_encode_decoder_instruction(peer_ack);
+  APPARCH_CHECK(peer_ack_bytes.ok());
+  const std::string inbound_decoder_stream =
+      std::string(1, char{kQpackDecoderStreamType}) + peer_ack_bytes.value();
+  APPARCH_CHECK(session.value()
+                    .receive_packet(make_server_packet(
+                        s2c, 5U, 11U, 0U, inbound_decoder_stream, true))
+                    .ok());
+  APPARCH_CHECK_EQ(session.value().qpack_known_received_count(), 1U);
+
+  // Duplicate Section Ack on stream 0 (nothing outstanding left) is rejected.
+  const std::string duplicate_ack =
+      std::string(1, char{kQpackDecoderStreamType}) + peer_ack_bytes.value();
+  APPARCH_CHECK(!session.value()
+                     .receive_packet(make_server_packet(
+                         s2c, 6U, 11U, 0U, duplicate_ack, true))
+                     .ok());
+}

@@ -8,6 +8,8 @@
 // The stateless qpack_encode_field_section()/qpack_decode_field_section()
 // helpers stay static-table-only (Required Insert Count = 0, Base = 0) for
 // backward compatibility; use QpackEncoder/QpackDecoder for dynamic tables.
+// Section Acknowledgment / Stream Cancellation update the encoder's Known
+// Received Count and outstanding reference tracking (RFC 9204 section 4.4).
 // All wire primitives (prefixed integers and Huffman-coded string literals)
 // are shared with HPACK (RFC 7541 sections 5.1/5.2), which RFC 9204 section
 // 4.1 adopts verbatim.
@@ -186,14 +188,26 @@ class QpackEncoder final {
   };
 
   foundation::Result<std::string> set_capacity(std::uint64_t capacity);
+  // Encodes with exact Required Insert Count (max referenced absolute index
+  // + 1, or 0 for static-only sections) and Base = Required Insert Count.
+  // When `stream_id` is provided and RIC != 0, records the section as
+  // outstanding for RFC 9204 Section Acknowledgment tracking.
   foundation::Result<EncodedSection> encode_field_section(
-      const std::vector<HpackHeader>& headers);
+      const std::vector<HpackHeader>& headers,
+      std::optional<std::uint64_t> stream_id = std::nullopt);
+  // Processes Insert Count Increment (increases known_received_count),
+  // Section Acknowledgment (acknowledges the earliest outstanding non-zero
+  // RIC section on that stream and raises known_received_count to its RIC;
+  // errors when none is outstanding) and Stream Cancellation (drops all
+  // outstanding references for that stream without changing
+  // known_received_count).
   foundation::Result<void> receive_decoder_stream(std::string_view data);
 
   std::uint64_t capacity() const noexcept;
   std::uint64_t insert_count() const noexcept;
   std::uint64_t known_received_count() const noexcept;
   std::size_t entry_count() const noexcept;
+  std::size_t outstanding_section_count() const noexcept;
 
  private:
   struct Impl;
@@ -218,8 +232,13 @@ class QpackDecoder final {
   foundation::Result<std::uint64_t> receive_encoder_stream(
       std::string_view data);
   // Returns nullopt when blocked on Required Insert Count (never an error).
+  // On success with declared RIC != 0 and `stream_id` provided, queues a
+  // Section Acknowledgment instruction for take_decoder_stream().
   foundation::Result<std::optional<std::vector<HpackHeader>>>
-  decode_field_section(std::string_view data);
+  decode_field_section(std::string_view data,
+                       std::optional<std::uint64_t> stream_id = std::nullopt);
+  // Drains and returns queued decoder-stream instructions (Section Ack).
+  std::string take_decoder_stream();
 
   std::uint64_t capacity() const noexcept;
   std::uint64_t insert_count() const noexcept;

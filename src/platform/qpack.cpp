@@ -829,6 +829,9 @@ struct QpackEncoder::Impl {
   std::uint64_t max_table_capacity = 0U;
   QpackDynamicTable table;
   std::uint64_t known_received_count = 0U;
+  // Unacknowledged field sections with non-zero RIC per stream (oldest first).
+  std::map<std::uint64_t, std::deque<std::uint64_t>> outstanding_by_stream;
+  std::size_t outstanding_total = 0U;
 
   explicit Impl(std::uint64_t max_capacity)
       : max_table_capacity(max_capacity), table(0U) {}
@@ -917,7 +920,8 @@ Result<std::string> QpackEncoder::set_capacity(std::uint64_t capacity) {
 }
 
 Result<QpackEncoder::EncodedSection> QpackEncoder::encode_field_section(
-    const std::vector<HpackHeader>& headers) {
+    const std::vector<HpackHeader>& headers,
+    std::optional<std::uint64_t> stream_id) {
   // Phase 1: emit encoder-stream insertions and plan each field line. Dynamic
   // references are recorded by absolute index; relative indices are computed
   // in phase 2 once the final Base (Required Insert Count) is known.
@@ -993,11 +997,26 @@ Result<QpackEncoder::EncodedSection> QpackEncoder::encode_field_section(
     }
   }
 
-  // Phase 2: encode field lines with Base = Required Insert Count = final
-  // insert count, so every dynamic reference uses a pre-base relative index.
-  const std::uint64_t ric = impl_->table.insert_count();
+  // Phase 2: exact Required Insert Count = highest referenced absolute index
+  // + 1 (0 when no dynamic entry is referenced), Base = RIC (Delta Base = 0),
+  // so every dynamic reference uses a pre-base relative index relative to Base.
+  bool has_dynamic_ref = false;
+  std::uint64_t max_abs = 0U;
+  for (const auto& plan : plans) {
+    if (plan.kind == LinePlan::Kind::kIndexedDynamic ||
+        plan.kind == LinePlan::Kind::kLiteralDynamicName) {
+      has_dynamic_ref = true;
+      max_abs = std::max(max_abs, plan.index);
+    }
+  }
+  const std::uint64_t ric = has_dynamic_ref ? max_abs + 1U : 0U;
+  const std::uint64_t base = ric;
   result.field_section = encode_ric(ric, impl_->max_entries());
   result.field_section.push_back('\0');  // Sign=0, Delta Base=0
+  if (ric != 0U && stream_id.has_value()) {
+    impl_->outstanding_by_stream[stream_id.value()].push_back(ric);
+    ++impl_->outstanding_total;
+  }
   for (const auto& plan : plans) {
     switch (plan.kind) {
       case LinePlan::Kind::kIndexedStatic:
@@ -1006,7 +1025,7 @@ Result<QpackEncoder::EncodedSection> QpackEncoder::encode_field_section(
         break;
       case LinePlan::Kind::kIndexedDynamic:
         result.field_section.append(hpack_encode_integer(
-            impl_->relative_of(plan.index), 6U, 0x80U));
+            base - 1U - plan.index, 6U, 0x80U));
         break;
       case LinePlan::Kind::kLiteralStaticName:
         result.field_section.append(
@@ -1015,7 +1034,7 @@ Result<QpackEncoder::EncodedSection> QpackEncoder::encode_field_section(
         break;
       case LinePlan::Kind::kLiteralDynamicName:
         result.field_section.append(hpack_encode_integer(
-            impl_->relative_of(plan.index), 4U, 0x40U));
+            base - 1U - plan.index, 4U, 0x40U));
         result.field_section.append(encode_qpack_string(plan.value, true));
         break;
       case LinePlan::Kind::kLiteralName: {
@@ -1046,6 +1065,33 @@ Result<void> QpackEncoder::receive_decoder_stream(std::string_view data) {
                      "QPACK: invalid Insert Count Increment");
       }
       impl_->known_received_count += instruction.value;
+    } else if (instruction.opcode ==
+               QpackDecoderOpcode::kSectionAcknowledgment) {
+      // RFC 9204 2.2.2.1/4.4.1: acknowledges the earliest unacknowledged
+      // field section with non-zero RIC on the stream and raises KRC to its
+      // RIC. Unknown stream / all already acknowledged -> stream error.
+      auto it = impl_->outstanding_by_stream.find(instruction.value);
+      if (it == impl_->outstanding_by_stream.end() || it->second.empty()) {
+        return Error(ErrorCode::kFormat,
+                     "QPACK: Section Acknowledgment without outstanding "
+                     "field section (QPACK_DECODER_STREAM_ERROR)");
+      }
+      const std::uint64_t ric = it->second.front();
+      it->second.pop_front();
+      --impl_->outstanding_total;
+      if (it->second.empty()) impl_->outstanding_by_stream.erase(it);
+      if (ric > impl_->known_received_count) {
+        impl_->known_received_count = ric;
+      }
+    } else if (instruction.opcode ==
+               QpackDecoderOpcode::kStreamCancellation) {
+      // RFC 9204 4.4.2: removes outstanding references on the stream without
+      // acknowledging table updates (Known Received Count unchanged).
+      auto it = impl_->outstanding_by_stream.find(instruction.value);
+      if (it != impl_->outstanding_by_stream.end()) {
+        impl_->outstanding_total -= it->second.size();
+        impl_->outstanding_by_stream.erase(it);
+      }
     }
   }
   return {};
@@ -1063,12 +1109,16 @@ std::uint64_t QpackEncoder::known_received_count() const noexcept {
 std::size_t QpackEncoder::entry_count() const noexcept {
   return impl_->table.entry_count();
 }
+std::size_t QpackEncoder::outstanding_section_count() const noexcept {
+  return impl_->outstanding_total;
+}
 
 // --------------------------- Stateful decoder ----------------------------
 
 struct QpackDecoder::Impl {
   std::uint64_t max_table_capacity = 0U;
   QpackDynamicTable table;
+  std::string pending_decoder_stream;
 
   explicit Impl(std::uint64_t max_capacity)
       : max_table_capacity(max_capacity), table(0U) {}
@@ -1147,7 +1197,8 @@ Result<std::uint64_t> QpackDecoder::receive_encoder_stream(
 }
 
 Result<std::optional<std::vector<HpackHeader>>>
-QpackDecoder::decode_field_section(std::string_view data) {
+QpackDecoder::decode_field_section(std::string_view data,
+                                   std::optional<std::uint64_t> stream_id) {
   auto prefix = qpack_decode_field_section_prefix(
       data, impl_->max_entries(), impl_->table.insert_count());
   if (!prefix) return prefix.error();
@@ -1155,9 +1206,25 @@ QpackDecoder::decode_field_section(std::string_view data) {
   if (ric > impl_->table.insert_count()) {
     return std::optional<std::vector<HpackHeader>>{};
   }
-  return decode_field_lines(data, prefix.value().encoded_size, impl_->table,
-                            prefix.value().base, impl_->table.insert_count(),
-                            ric);
+  auto lines = decode_field_lines(data, prefix.value().encoded_size,
+                                  impl_->table, prefix.value().base,
+                                  impl_->table.insert_count(), ric);
+  if (!lines) return lines.error();
+  if (lines.value().has_value() && ric != 0U && stream_id.has_value()) {
+    // RFC 9204 section 4.4.1: emit Section Ack after processing a field
+    // section whose declared Required Insert Count is non-zero.
+    auto ack = qpack_encode_decoder_instruction(
+        {QpackDecoderOpcode::kSectionAcknowledgment, stream_id.value()});
+    if (!ack) return ack.error();
+    impl_->pending_decoder_stream.append(ack.value());
+  }
+  return lines;
+}
+
+std::string QpackDecoder::take_decoder_stream() {
+  std::string out;
+  out.swap(impl_->pending_decoder_stream);
+  return out;
 }
 
 std::uint64_t QpackDecoder::capacity() const noexcept {

@@ -262,7 +262,8 @@ struct Http3Session::Impl {
     if (!dynamic_qpack() || blocked_headers.empty()) return {};
     std::map<std::uint64_t, std::string> remaining;
     for (auto& entry : blocked_headers) {
-      auto decoded = qpack_decoder.decode_field_section(entry.second);
+      auto decoded =
+          qpack_decoder.decode_field_section(entry.second, entry.first);
       if (!decoded) return decoded.error();
       if (!decoded.value().has_value()) {
         remaining.emplace(entry.first, std::move(entry.second));
@@ -270,8 +271,24 @@ struct Http3Session::Impl {
       }
       auto applied = apply_response_headers(entry.first, decoded.value().value());
       if (!applied) return applied.error();
+      auto flushed = drain_decoder_instructions();
+      if (!flushed) return flushed.error();
     }
     blocked_headers = std::move(remaining);
+    return {};
+  }
+
+  // Flushes Section Acknowledgment instructions queued by QpackDecoder onto
+  // the QPACK decoder stream (stream 10) ahead of subsequent frames.
+  Result<void> drain_decoder_instructions() {
+    if (!dynamic_qpack()) return {};
+    std::string queued = qpack_decoder.take_decoder_stream();
+    if (queued.empty()) return {};
+    qpack_decoder_stream_out.append(queued);
+    auto flushed = flush_qpack_streams();
+    if (!flushed) return flushed.error();
+    pending_out.insert(pending_out.end(), flushed.value().begin(),
+                       flushed.value().end());
     return {};
   }
 
@@ -388,13 +405,17 @@ struct Http3Session::Impl {
         return Error(ErrorCode::kFormat, "HTTP/3: field section too large");
       }
       if (dynamic_qpack()) {
-        auto decoded = qpack_decoder.decode_field_section(frame.payload);
+        auto decoded =
+            qpack_decoder.decode_field_section(frame.payload, stream_id);
         if (!decoded) return decoded.error();
         if (!decoded.value().has_value()) {
           blocked_headers[stream_id] = frame.payload;
           return {};
         }
-        return apply_response_headers(stream_id, decoded.value().value());
+        auto applied =
+            apply_response_headers(stream_id, decoded.value().value());
+        if (!applied) return applied;
+        return drain_decoder_instructions();
       }
       auto fields = parse_header_fields(frame.payload);
       return apply_response_headers(stream_id, fields);
@@ -470,8 +491,10 @@ Result<std::vector<std::string>> Http3Session::submit(
   if (!headers) return headers.error();
   std::string qpack_section;
   std::vector<std::string> out;
+  const std::uint64_t stream_id = impl_->next_bidi;
   if (impl_->dynamic_qpack()) {
-    auto encoded = impl_->qpack_encoder.encode_field_section(headers.value());
+    auto encoded =
+        impl_->qpack_encoder.encode_field_section(headers.value(), stream_id);
     if (!encoded) return encoded.error();
     impl_->qpack_encoder_stream_out.append(encoded.value().encoder_stream);
     qpack_section = std::move(encoded.value().field_section);
@@ -494,7 +517,6 @@ Result<std::vector<std::string>> Http3Session::submit(
                         request.body})
                        .value());
   }
-  const std::uint64_t stream_id = impl_->next_bidi;
   auto sent = impl_->connection.send_stream(stream_id, payload, true);
   if (!sent) return sent.error();
   impl_->next_bidi += 4U;
@@ -562,6 +584,11 @@ Result<std::vector<std::string>> Http3Session::drain(std::int64_t now_ms) {
 
 std::uint64_t Http3Session::next_stream_id() const noexcept {
   return impl_ ? impl_->next_bidi : 0U;
+}
+
+std::uint64_t Http3Session::qpack_known_received_count() const noexcept {
+  if (!impl_ || !impl_->dynamic_qpack()) return 0U;
+  return impl_->qpack_encoder.known_received_count();
 }
 
 }  // namespace apparch::platform
