@@ -6,13 +6,14 @@
 // Traffic keys are supplied explicitly by the caller (from any TLS 1.3 stack or
 // from a test fixture); no TLS handshake is performed here. The connection is
 // driven by feeding protected datagrams into receive_packet() and pulling
-// protected datagrams out of send_stream()/take_ack()/retransmit(). There is no
-// background thread, socket, congestion controller or loss detector beyond a
-// simple RTO retransmission of unacknowledged STREAM frames.
+// protected datagrams out of send_stream()/take_ack()/retransmit(). Includes
+// RFC 9002 RTT estimation, PTO, NewReno congestion control and packet/time
+// threshold loss detection, plus RFC 9000 PATH_CHALLENGE/RESPONSE path
+// validation for connection migration.
 //
 // Boundaries: no TLS 1.3 / QUIC handshake integration, no packet coalescing,
-// no Retry/Version Negotiation, no connection migration, no ECN, no BBR/CUBIC
-// congestion control, no DATAGRAM frames and no multi-path scheduling.
+// no Retry/Version Negotiation, no ECN/BBR/CUBIC congestion control, no
+// DATAGRAM frames, no multi-path scheduling and no NAT rebinding detection.
 
 #include <cstddef>
 #include <cstdint>
@@ -136,6 +137,29 @@ foundation::Result<QuicDecodedPacket> quic_unprotect(
     const QuicKeys& keys, std::string_view protected_packet,
     std::size_t dcid_length, std::uint64_t largest_acknowledged);
 
+// RFC 9002 loss detection and congestion control tunables.
+struct QuicCongestionOptions {
+  std::uint64_t initial_cwnd_packets = 10U;  // RFC 9002 section 7.2.1
+  std::uint64_t max_ack_delay_ms = 25U;      // RFC 9002 section 6.2.2
+  std::int64_t clock_granularity_ms = 1U;    // RFC 9002 section 5.3
+  std::uint64_t packet_threshold = 3U;       // RFC 9002 section 6.1.1
+};
+
+// Read-only snapshot of RFC 9002 loss-recovery and congestion state.
+struct QuicCongestionStats {
+  std::int64_t latest_rtt_ms = 0;
+  std::int64_t min_rtt_ms = 0;
+  std::int64_t smoothed_rtt_ms = 0;
+  std::int64_t rttvar_ms = 0;
+  std::int64_t pto_ms = 0;
+  std::uint64_t cwnd_bytes = 0;
+  std::uint64_t bytes_in_flight = 0;
+  std::uint64_t congestion_events = 0;
+  std::uint64_t packets_lost = 0;
+  bool in_slow_start = true;
+  bool path_validated = false;
+};
+
 struct QuicConnectionOptions {
   bool is_server = false;
   // `dcid` is written into outgoing short headers (the peer's SCID).
@@ -151,6 +175,7 @@ struct QuicConnectionOptions {
   std::uint64_t max_stream_data = 65535U;
   std::size_t max_packet_payload = 1200U;
   std::int64_t rto_ms = 200;
+  QuicCongestionOptions congestion;
 };
 
 struct QuicStreamData {
@@ -177,12 +202,16 @@ class QuicConnection final {
 
   // Sends `data` on `stream_id` as one or more STREAM frames, each wrapped in
   // a protected QUIC packet. Returns the datagrams to write to the UDP socket.
+  // Data exceeding the congestion window is deferred and flushed by
+  // retransmit(). `now_ms < 0` uses the steady clock.
   foundation::Result<std::vector<std::string>> send_stream(
-      std::uint64_t stream_id, std::string_view data, bool fin = false);
+      std::uint64_t stream_id, std::string_view data, bool fin = false,
+      std::int64_t now_ms = -1);
 
   // Feeds one protected datagram, decrypting it and processing its frames.
-  // Returns the number of frames processed.
-  foundation::Result<std::size_t> receive_packet(std::string_view packet);
+  // Returns the number of frames processed. `now_ms < 0` uses the steady clock.
+  foundation::Result<std::size_t> receive_packet(std::string_view packet,
+                                                  std::int64_t now_ms = -1);
 
   // Returns reassembled bytes for `stream_id` (removing them from the buffer).
   foundation::Result<QuicStreamData> read_stream(std::uint64_t stream_id);
@@ -196,9 +225,18 @@ class QuicConnection final {
   // Takes a pending flow-control / control datagram (MAX_DATA etc.).
   foundation::Result<std::optional<std::string>> take_control();
 
-  // Retransmits unacknowledged STREAM frames whose RTO has expired at `now_ms`.
+  // Retransmits unacknowledged STREAM frames whose PTO has expired at `now_ms`
+  // and flushes any congestion-window-deferred STREAM data.
   foundation::Result<std::vector<std::string>> retransmit(std::int64_t now_ms);
 
+  // RFC 9000 section 9: switches the outgoing Destination Connection ID and
+  // emits a PATH_CHALLENGE to validate the new path. The peer answers with a
+  // PATH_RESPONSE (read via take_control()), which this connection matches to
+  // mark the path validated.
+  foundation::Result<std::string> migrate_to(std::string new_dcid);
+
+  QuicCongestionStats congestion_stats() const noexcept;
+  std::string current_dcid() const noexcept;
   std::uint64_t next_packet_number() const noexcept;
   bool closed() const noexcept;
   std::uint64_t peer_max_data() const noexcept;

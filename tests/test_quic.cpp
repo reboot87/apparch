@@ -695,3 +695,220 @@ APPARCH_TEST_CASE("QUIC connection close rejects further sends") {
   APPARCH_CHECK(client.value().closed());
   APPARCH_CHECK(!client.value().send_stream(0U, "no").ok());
 }
+
+namespace {
+
+std::string make_protected_frame_packet(const QuicKeys& keys,
+                                        std::string_view dcid,
+                                        std::uint64_t pn,
+                                        const QuicFrame& frame) {
+  std::string payload = quic_encode_frame(frame).value();
+  QuicHeader hdr;
+  hdr.long_header = false;
+  hdr.dcid.assign(dcid);
+  hdr.packet_number = pn;
+  const std::size_t pn_len = quic_packet_number_length(pn, 0U);
+  auto enc = quic_encode_header(hdr, pn_len, payload.size());
+  return quic_protect_packet(keys, false, enc.value().bytes,
+                             enc.value().pn_offset, pn_len, pn, payload)
+      .value();
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("QUIC RFC 9002 RTT estimation and PTO bound") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(server.ok());
+
+  const auto initial = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(initial.cwnd_bytes, 12000U);
+  APPARCH_CHECK(initial.in_slow_start);
+  APPARCH_CHECK_EQ(initial.pto_ms, 625);
+
+  // First ACK sample: 100ms RTT (sent at 1000, ACK received at 1100).
+  auto d1 = client.value().send_stream(0U, "a", false, 1000);
+  APPARCH_CHECK(d1.ok());
+  APPARCH_CHECK(server.value().receive_packet(d1.value().front(), 1050).ok());
+  auto ack1 = server.value().take_ack();
+  APPARCH_CHECK(ack1.ok());
+  APPARCH_CHECK(ack1.value().has_value());
+  APPARCH_CHECK(client.value().receive_packet(ack1.value().value(), 1100).ok());
+  const auto s1 = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(s1.latest_rtt_ms, 100);
+  APPARCH_CHECK_EQ(s1.min_rtt_ms, 100);
+  APPARCH_CHECK_EQ(s1.smoothed_rtt_ms, 100);
+  APPARCH_CHECK_EQ(s1.rttvar_ms, 50);
+  APPARCH_CHECK_EQ(s1.pto_ms, 325);
+  APPARCH_CHECK_EQ(s1.bytes_in_flight, 0U);
+  APPARCH_CHECK_EQ(s1.cwnd_bytes, 12000U + d1.value().front().size());
+
+  // Second sample: 80ms RTT updates smoothed RTT and rttvar per RFC 9002 5.3.
+  auto d2 = client.value().send_stream(0U, "b", false, 2000);
+  APPARCH_CHECK(d2.ok());
+  APPARCH_CHECK(server.value().receive_packet(d2.value().front(), 2040).ok());
+  auto ack2 = server.value().take_ack();
+  APPARCH_CHECK(ack2.ok());
+  APPARCH_CHECK(client.value().receive_packet(ack2.value().value(), 2080).ok());
+  const auto s2 = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(s2.latest_rtt_ms, 80);
+  APPARCH_CHECK_EQ(s2.min_rtt_ms, 80);
+  APPARCH_CHECK_EQ(s2.smoothed_rtt_ms, 98);
+  APPARCH_CHECK_EQ(s2.rttvar_ms, 43);
+  APPARCH_CHECK_EQ(s2.pto_ms, 293);
+}
+
+APPARCH_TEST_CASE(
+    "QUIC RFC 9002 congestion window gates sends and slow-start grows") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto opts = make_peer_options(true, c2s, s2c);
+  opts.congestion.initial_cwnd_packets = 2U;
+  auto client = QuicConnection::create(opts);
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(server.ok());
+  APPARCH_CHECK_EQ(client.value().congestion_stats().cwnd_bytes, 2400U);
+
+  const std::string payload(5000U, 'x');
+  auto first = client.value().send_stream(0U, payload, true, 1000);
+  APPARCH_CHECK(first.ok());
+  APPARCH_CHECK_EQ(first.value().size(), 2U);
+  for (const auto& pkt : first.value()) {
+    APPARCH_CHECK(server.value().receive_packet(pkt, 1010).ok());
+  }
+  auto ack = server.value().take_ack();
+  APPARCH_CHECK(ack.ok());
+  APPARCH_CHECK(ack.value().has_value());
+  APPARCH_CHECK(client.value().receive_packet(ack.value().value(), 1020).ok());
+  const auto stats = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(stats.bytes_in_flight, 0U);
+  APPARCH_CHECK(stats.cwnd_bytes >= 2400U + 2U * first.value().front().size());
+  APPARCH_CHECK(stats.in_slow_start);
+
+  auto rest = client.value().retransmit(1030);
+  APPARCH_CHECK(rest.ok());
+  APPARCH_CHECK(!rest.value().empty());
+  for (const auto& pkt : rest.value()) {
+    APPARCH_CHECK(server.value().receive_packet(pkt, 1040).ok());
+  }
+  auto data = server.value().read_stream(0U);
+  APPARCH_CHECK(data.ok());
+  APPARCH_CHECK_EQ(data.value().data, payload);
+  APPARCH_CHECK(data.value().fin);
+}
+
+APPARCH_TEST_CASE(
+    "QUIC RFC 9002 packet threshold loss detection and fast retransmit") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(server.ok());
+
+  std::vector<std::string> packets;
+  for (int i = 0; i < 7; ++i) {
+    auto emitted = client.value().send_stream(
+        0U, std::string(1U, static_cast<char>('a' + i)), i == 6, 1000 + i);
+    APPARCH_CHECK(emitted.ok());
+    APPARCH_CHECK_EQ(emitted.value().size(), 1U);
+    packets.push_back(emitted.value().front());
+  }
+  for (std::size_t idx :
+       {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{4},
+        std::size_t{5}, std::size_t{6}}) {
+    APPARCH_CHECK(server.value().receive_packet(packets[idx], 1100).ok());
+  }
+  // Acknowledge pn 0,1,2 and 4,5,6 but not pn 3 (packet threshold = 3).
+  QuicFrame ack;
+  ack.type = static_cast<std::uint64_t>(QuicFrameType::kAck);
+  ack.largest_ack = 6U;
+  ack.ack_delay = 0U;
+  ack.ack_ranges = {{6U, 0U, 2U}, {2U, 0U, 2U}};
+  auto ack_packet = make_protected_frame_packet(s2c, "client-scid", 0U, ack);
+  APPARCH_CHECK(client.value().receive_packet(ack_packet, 1200).ok());
+  const auto stats = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(stats.packets_lost, 1U);
+  APPARCH_CHECK_EQ(stats.congestion_events, 1U);
+  APPARCH_CHECK(!stats.in_slow_start);
+  APPARCH_CHECK(stats.cwnd_bytes >= 6000U && stats.cwnd_bytes < 7000U);
+  APPARCH_CHECK_EQ(stats.bytes_in_flight, 0U);
+
+  auto fast = client.value().retransmit(1200);
+  APPARCH_CHECK(fast.ok());
+  APPARCH_CHECK_EQ(fast.value().size(), 1U);
+  APPARCH_CHECK(server.value().receive_packet(fast.value().front(), 1210).ok());
+  auto data = server.value().read_stream(0U);
+  APPARCH_CHECK(data.ok());
+  APPARCH_CHECK_EQ(data.value().data, std::string("abcdefg"));
+  APPARCH_CHECK(data.value().fin);
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9002 PTO retransmission backoff") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(client.value().send_stream(0U, "pto", false, 1000).ok());
+  const std::int64_t pto = client.value().congestion_stats().pto_ms;
+  APPARCH_CHECK(pto > 0);
+
+  auto early = client.value().retransmit(1000 + pto - 1);
+  APPARCH_CHECK(early.ok());
+  APPARCH_CHECK_EQ(early.value().size(), 0U);
+  auto due = client.value().retransmit(1000 + pto);
+  APPARCH_CHECK(due.ok());
+  APPARCH_CHECK_EQ(due.value().size(), 1U);
+  auto doubled = client.value().retransmit(1000 + pto + 2 * pto - 1);
+  APPARCH_CHECK(doubled.ok());
+  APPARCH_CHECK_EQ(doubled.value().size(), 0U);
+  auto due2 = client.value().retransmit(1000 + pto + 2 * pto);
+  APPARCH_CHECK(due2.ok());
+  APPARCH_CHECK_EQ(due2.value().size(), 1U);
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9000 connection migration and path validation") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(server.ok());
+  APPARCH_CHECK(!client.value().congestion_stats().path_validated);
+
+  auto migrated = client.value().migrate_to("srv-scid-02");
+  APPARCH_CHECK(migrated.ok());
+  APPARCH_CHECK_EQ(client.value().current_dcid(), std::string("srv-scid-02"));
+  auto unwrapped = quic_unprotect(c2s, migrated.value(), 11U, 0U);
+  APPARCH_CHECK(unwrapped.ok());
+  auto challenge_frames = quic_decode_frames(unwrapped.value().payload);
+  APPARCH_CHECK(challenge_frames.ok());
+  APPARCH_CHECK_EQ(challenge_frames.value().size(), 1U);
+  APPARCH_CHECK_EQ(challenge_frames.value().front().type,
+                   static_cast<std::uint64_t>(QuicFrameType::kPathChallenge));
+  APPARCH_CHECK_EQ(challenge_frames.value().front().data.size(), 8U);
+
+  APPARCH_CHECK(server.value().receive_packet(migrated.value()).ok());
+  auto response = server.value().take_control();
+  APPARCH_CHECK(response.ok());
+  APPARCH_CHECK(response.value().has_value());
+  auto response_frames =
+      quic_unprotect(s2c, response.value().value(), 11U, 0U);
+  APPARCH_CHECK(response_frames.ok());
+  auto decoded_response = quic_decode_frames(response_frames.value().payload);
+  APPARCH_CHECK(decoded_response.ok());
+  APPARCH_CHECK(!decoded_response.value().empty());
+  APPARCH_CHECK_EQ(decoded_response.value().front().type,
+                   static_cast<std::uint64_t>(QuicFrameType::kPathResponse));
+  APPARCH_CHECK_EQ(decoded_response.value().front().data,
+                   challenge_frames.value().front().data);
+
+  APPARCH_CHECK(client.value().receive_packet(response.value().value()).ok());
+  APPARCH_CHECK(client.value().congestion_stats().path_validated);
+  APPARCH_CHECK(!client.value().migrate_to("").ok());
+  APPARCH_CHECK(!client.value().migrate_to("too-long-dcid").ok());
+}

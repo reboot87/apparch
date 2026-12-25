@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <random>
 #include <utility>
 
 namespace apparch::platform {
@@ -546,6 +549,8 @@ struct QuicConnection::Impl {
     bool fin = false;
     std::int64_t sent_at_ms = 0;
     int retries = 0;
+    std::size_t packet_size = 0;
+    bool is_retransmission = false;
   };
   struct StreamTx {
     std::uint64_t offset = 0;
@@ -556,10 +561,16 @@ struct QuicConnection::Impl {
     std::uint64_t received = 0;
     bool fin = false;
   };
+  struct PendingStream {
+    std::uint64_t stream_id = 0;
+    std::string data;
+    bool fin = false;
+  };
 
   QuicConnectionOptions options;
   bool is_closed = false;
   std::uint64_t next_pn = 0U;
+  std::uint64_t largest_sent_pn = 0U;
   std::uint64_t largest_received_pn = 0U;
   std::uint64_t bytes_sent = 0U;
   std::uint64_t bytes_received = 0U;
@@ -567,10 +578,103 @@ struct QuicConnection::Impl {
   std::map<std::uint64_t, StreamTx> tx;
   std::map<std::uint64_t, StreamRx> rx;
   std::vector<SentFrame> unacked;
+  std::vector<SentFrame> pending_loss_retransmit;
   std::map<std::uint64_t, std::uint64_t> pending_ack_pns;
   std::vector<QuicFrame> pending_control;
+  std::deque<PendingStream> pending_stream;
 
-  explicit Impl(QuicConnectionOptions o) : options(std::move(o)) {}
+  // RFC 9002 loss recovery and congestion control.
+  std::int64_t latest_rtt_ms = 0;
+  std::int64_t min_rtt_ms = 0;
+  double smoothed_rtt_ms = 0.0;
+  double rttvar_ms = 0.0;
+  std::int64_t pto_ms = 0;
+  std::uint64_t cwnd_bytes = 0;
+  std::uint64_t bytes_in_flight = 0;
+  std::uint64_t congestion_events = 0;
+  std::uint64_t packets_lost = 0;
+  bool has_rtt_sample = false;
+  bool in_slow_start = true;
+  bool in_recovery = false;
+  std::int64_t recovery_start_ms = 0;
+  std::uint64_t largest_sent_before_loss = 0;
+
+  // RFC 9000 path validation.
+  std::string path_challenge;
+  bool path_validated = false;
+
+  explicit Impl(QuicConnectionOptions o) : options(std::move(o)) {
+    init_congestion();
+  }
+
+  std::int64_t effective_now(std::int64_t now_ms) const {
+    return now_ms < 0 ? steady_ms() : now_ms;
+  }
+
+  std::int64_t compute_pto_ms() const {
+    const double granularity =
+        static_cast<double>(options.congestion.clock_granularity_ms);
+    const double rttvar_term = std::max(4.0 * rttvar_ms, granularity);
+    const double pto = smoothed_rtt_ms + rttvar_term +
+                       static_cast<double>(options.congestion.max_ack_delay_ms);
+    return pto > 0.0 ? static_cast<std::int64_t>(std::llround(pto)) : 1;
+  }
+
+  void init_congestion() {
+    const double initial_rtt =
+        static_cast<double>(std::max(options.rto_ms, std::int64_t{1}));
+    latest_rtt_ms = options.rto_ms;
+    min_rtt_ms = options.rto_ms;
+    smoothed_rtt_ms = initial_rtt;
+    rttvar_ms = initial_rtt / 2.0;
+    pto_ms = compute_pto_ms();
+    cwnd_bytes = std::max<std::uint64_t>(
+        2U * options.max_packet_payload,
+        options.congestion.initial_cwnd_packets * options.max_packet_payload);
+  }
+
+  // RFC 9002 section 5.3 RTT estimation. `ack_delay_raw` is in microseconds
+  // shifted by the default ack_delay_exponent of 3.
+  void on_rtt_sample(std::int64_t latest_rtt, std::uint64_t ack_delay_raw) {
+    const std::uint64_t capped =
+        std::min(ack_delay_raw, std::uint64_t{1} << 50);
+    const std::int64_t ack_delay_ms =
+        static_cast<std::int64_t>((capped * 8ULL) / 1000ULL);
+    latest_rtt_ms = latest_rtt;
+    min_rtt_ms = std::min(min_rtt_ms, latest_rtt);
+    std::int64_t adjusted_rtt = latest_rtt;
+    if (min_rtt_ms + ack_delay_ms <= latest_rtt) {
+      adjusted_rtt = latest_rtt - ack_delay_ms;
+    }
+    const double adjusted = static_cast<double>(adjusted_rtt);
+    if (!has_rtt_sample) {
+      smoothed_rtt_ms = adjusted;
+      rttvar_ms = adjusted / 2.0;
+      has_rtt_sample = true;
+    } else {
+      rttvar_ms =
+          0.75 * rttvar_ms + 0.25 * std::fabs(smoothed_rtt_ms - adjusted);
+      smoothed_rtt_ms = 0.875 * smoothed_rtt_ms + 0.125 * adjusted;
+    }
+    pto_ms = compute_pto_ms();
+  }
+
+  // RFC 9002 section 7.3.3 congestion event (NewReno).
+  void on_congestion_event(std::int64_t now_ms) {
+    if (in_recovery) return;
+    cwnd_bytes = std::max<std::uint64_t>(
+        2U * options.max_packet_payload, cwnd_bytes / 2U);
+    in_slow_start = false;
+    in_recovery = true;
+    recovery_start_ms = now_ms;
+    largest_sent_before_loss = largest_sent_pn;
+    ++congestion_events;
+  }
+
+  std::size_t estimate_packet_size(std::size_t frame_bytes) const {
+    const std::size_t pn_len = quic_packet_number_length(next_pn, 0U);
+    return 1U + options.dcid.size() + pn_len + frame_bytes + kQuicAeadTagSize;
+  }
 
   Result<std::vector<std::string>> emit_frame(const QuicFrame& frame) {
     auto encoded = quic_encode_frame(frame);
@@ -593,7 +697,182 @@ struct QuicConnection::Impl {
     return out;
   }
 
-  Result<void> handle_frame(const QuicFrame& frame) {
+  void record_sent(const std::string& packet, const QuicFrame& frame,
+                   std::int64_t now_ms, bool is_retransmission) {
+    SentFrame record;
+    record.packet_number = next_pn - 1U;
+    record.stream_id = frame.stream_id;
+    record.offset = frame.offset;
+    record.data = frame.data;
+    record.fin = frame.fin;
+    record.sent_at_ms = now_ms;
+    record.packet_size = packet.size();
+    record.is_retransmission = is_retransmission;
+    largest_sent_pn = std::max(largest_sent_pn, record.packet_number);
+    unacked.push_back(std::move(record));
+    bytes_in_flight += packet.size();
+    tx[frame.stream_id].offset += static_cast<std::uint64_t>(frame.data.size());
+    bytes_sent += static_cast<std::uint64_t>(frame.data.size());
+  }
+
+  // Emits STREAM frames up to the congestion window. Returns bytes consumed
+  // from `data`; when `data` is empty and `fin` is true it emits an empty FIN.
+  Result<std::size_t> emit_stream_data(std::uint64_t stream_id,
+                                       std::string_view data, bool fin,
+                                       std::int64_t now_ms,
+                                       std::vector<std::string>& out) {
+    const std::size_t max_chunk = options.max_packet_payload - 64U;
+    std::size_t pos = 0U;
+    if (data.empty()) {
+      if (!fin) return 0U;
+      QuicFrame frame;
+      frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
+                   kQuicStreamBitOff | kQuicStreamBitLen | kQuicStreamBitFin;
+      frame.stream_id = stream_id;
+      frame.offset = tx[stream_id].offset;
+      frame.fin = true;
+      auto encoded = quic_encode_frame(frame);
+      if (!encoded) return encoded.error();
+      if (bytes_in_flight + estimate_packet_size(encoded.value().size()) >
+          cwnd_bytes) {
+        return 0U;
+      }
+      auto emitted = emit_frame(frame);
+      if (!emitted) return emitted.error();
+      record_sent(emitted.value().front(), frame, now_ms, false);
+      out.insert(out.end(), emitted.value().begin(), emitted.value().end());
+      return 0U;
+    }
+    do {
+      const std::size_t chunk = std::min(max_chunk, data.size() - pos);
+      const bool last = pos + chunk == data.size();
+      QuicFrame frame;
+      frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
+                   kQuicStreamBitOff | kQuicStreamBitLen |
+                   (fin && last ? kQuicStreamBitFin : 0U);
+      frame.stream_id = stream_id;
+      frame.offset = tx[stream_id].offset;
+      frame.fin = fin && last;
+      frame.data.assign(data.substr(pos, chunk));
+      auto encoded = quic_encode_frame(frame);
+      if (!encoded) return encoded.error();
+      if (bytes_in_flight + estimate_packet_size(encoded.value().size()) >
+          cwnd_bytes) {
+        break;
+      }
+      auto emitted = emit_frame(frame);
+      if (!emitted) return emitted.error();
+      record_sent(emitted.value().front(), frame, now_ms, false);
+      out.insert(out.end(), emitted.value().begin(), emitted.value().end());
+      pos += chunk;
+    } while (pos < data.size());
+    return pos;
+  }
+
+  // RFC 9002 sections 5.3, 6.1 and 7.3.2: ACK processing, RTT sampling,
+  // packet/time threshold loss detection and congestion window growth.
+  void on_ack_received(const QuicFrame& frame, std::int64_t now_ms) {
+    std::vector<SentFrame> remaining;
+    std::vector<SentFrame> lost;
+    bool rtt_sampled = false;
+    const std::int64_t loss_time = static_cast<std::int64_t>(
+        (9.0 / 8.0) *
+        std::max(static_cast<double>(latest_rtt_ms), smoothed_rtt_ms));
+    for (const auto& sent : unacked) {
+      bool acked = false;
+      for (const auto& range : frame.ack_ranges) {
+        const std::uint64_t low =
+            range.largest >= range.ack_range_length
+                ? range.largest - range.ack_range_length
+                : 0U;
+        if (sent.packet_number >= low &&
+            sent.packet_number <= range.largest) {
+          acked = true;
+          break;
+        }
+      }
+      if (acked) {
+        bytes_in_flight = bytes_in_flight >= sent.packet_size
+                              ? bytes_in_flight - sent.packet_size
+                              : 0U;
+        if (in_slow_start) {
+          cwnd_bytes += sent.packet_size;
+        } else {
+          const std::uint64_t mss = options.max_packet_payload;
+          cwnd_bytes += std::max<std::uint64_t>(
+              1U, (mss * mss) / std::max<std::uint64_t>(1U, cwnd_bytes));
+        }
+        if (!rtt_sampled && !sent.is_retransmission &&
+            sent.packet_number == frame.largest_ack) {
+          on_rtt_sample(std::max<std::int64_t>(0, now_ms - sent.sent_at_ms),
+                        frame.ack_delay);
+          rtt_sampled = true;
+        }
+        continue;
+      }
+      const bool packet_loss =
+          sent.packet_number + options.congestion.packet_threshold <=
+          frame.largest_ack;
+      const bool time_loss = sent.packet_number < frame.largest_ack &&
+                             now_ms - sent.sent_at_ms >= loss_time;
+      if (packet_loss || time_loss) {
+        bytes_in_flight = bytes_in_flight >= sent.packet_size
+                              ? bytes_in_flight - sent.packet_size
+                              : 0U;
+        ++packets_lost;
+        lost.push_back(sent);
+        continue;
+      }
+      remaining.push_back(sent);
+    }
+    unacked = std::move(remaining);
+    if (!lost.empty()) {
+      const bool new_loss = std::any_of(
+          lost.begin(), lost.end(), [&](const SentFrame& f) {
+            return f.packet_number > largest_sent_before_loss;
+          });
+      if (new_loss) on_congestion_event(now_ms);
+      pending_loss_retransmit.insert(pending_loss_retransmit.end(),
+                                     lost.begin(), lost.end());
+    }
+    if (in_recovery && now_ms - recovery_start_ms >= pto_ms) {
+      in_recovery = false;
+    }
+  }
+
+  // Re-emits a STREAM frame recorded in `record`. When `reenqueue` is true
+  // (fast retransmit on loss detection) the new packet is tracked in `unacked`
+  // and charged against `bytes_in_flight` again.
+  Result<void> retransmit_record(const SentFrame& record, std::int64_t now_ms,
+                                 std::vector<std::string>& out,
+                                 bool reenqueue) {
+    QuicFrame frame;
+    frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
+                 kQuicStreamBitOff | kQuicStreamBitLen |
+                 (record.fin ? kQuicStreamBitFin : 0U);
+    frame.stream_id = record.stream_id;
+    frame.offset = record.offset;
+    frame.fin = record.fin;
+    frame.data = record.data;
+    auto emitted = emit_frame(frame);
+    if (!emitted) return emitted.error();
+    const std::string& packet = emitted.value().front();
+    if (reenqueue) {
+      SentFrame updated = record;
+      updated.packet_number = next_pn - 1U;
+      updated.sent_at_ms = now_ms;
+      updated.packet_size = packet.size();
+      updated.is_retransmission = true;
+      ++updated.retries;
+      largest_sent_pn = std::max(largest_sent_pn, updated.packet_number);
+      unacked.push_back(std::move(updated));
+      bytes_in_flight += packet.size();
+    }
+    out.insert(out.end(), emitted.value().begin(), emitted.value().end());
+    return {};
+  }
+
+  Result<void> handle_frame(const QuicFrame& frame, std::int64_t now_ms) {
     const auto kPadding = static_cast<std::uint64_t>(QuicFrameType::kPadding);
     const auto kPing = static_cast<std::uint64_t>(QuicFrameType::kPing);
     const auto kAck = static_cast<std::uint64_t>(QuicFrameType::kAck);
@@ -604,28 +883,32 @@ struct QuicConnection::Impl {
         static_cast<std::uint64_t>(QuicFrameType::kMaxStreamData);
     const auto kClose =
         static_cast<std::uint64_t>(QuicFrameType::kConnectionClose);
+    const auto kPathChallenge =
+        static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
+    const auto kPathResponse =
+        static_cast<std::uint64_t>(QuicFrameType::kPathResponse);
     if (frame.type == kPadding || frame.type == kPing ||
         frame.type == static_cast<std::uint64_t>(QuicFrameType::kHandshakeDone)) {
       return {};
     }
     if (frame.type == kAck || frame.type == kAckEcn) {
-      std::vector<SentFrame> remaining;
-      for (const auto& sent : unacked) {
-        bool acked = false;
-        for (const auto& range : frame.ack_ranges) {
-          const std::uint64_t low =
-              range.largest >= range.ack_range_length
-                  ? range.largest - range.ack_range_length
-                  : 0U;
-          if (sent.packet_number >= low &&
-              sent.packet_number <= range.largest) {
-            acked = true;
-            break;
-          }
-        }
-        if (!acked) remaining.push_back(sent);
+      on_ack_received(frame, now_ms);
+      return {};
+    }
+    if (frame.type == kPathChallenge) {
+      if (frame.data.size() == 8U) {
+        QuicFrame response;
+        response.type = kPathResponse;
+        response.data = frame.data;
+        pending_control.push_back(std::move(response));
       }
-      unacked = std::move(remaining);
+      return {};
+    }
+    if (frame.type == kPathResponse) {
+      if (!path_challenge.empty() && frame.data == path_challenge) {
+        path_validated = true;
+        path_challenge.clear();
+      }
       return {};
     }
     if ((frame.type & ~0x07ULL) == kStream) {
@@ -700,7 +983,8 @@ Result<QuicConnection> QuicConnection::create(QuicConnectionOptions options) {
 }
 
 Result<std::vector<std::string>> QuicConnection::send_stream(
-    std::uint64_t stream_id, std::string_view data, bool fin) {
+    std::uint64_t stream_id, std::string_view data, bool fin,
+    std::int64_t now_ms) {
   if (!impl_ || impl_->is_closed) {
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
@@ -710,51 +994,23 @@ Result<std::vector<std::string>> QuicConnection::send_stream(
           s.options.peer_max_stream_data) {
     return Error(ErrorCode::kInvalidState, "QUIC: flow control blocked");
   }
-  const std::size_t max_chunk = s.options.max_packet_payload - 64U;
+  const std::int64_t ts = s.effective_now(now_ms);
   std::vector<std::string> out;
-  std::size_t pos = 0U;
-  do {
-    const std::size_t chunk = std::min(max_chunk, data.size() - pos);
-    const bool last = pos + chunk == data.size();
-    QuicFrame frame;
-    frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
-                 kQuicStreamBitOff | kQuicStreamBitLen |
-                 (fin && last ? kQuicStreamBitFin : 0U);
-    frame.stream_id = stream_id;
-    frame.offset = s.tx[stream_id].offset;
-    frame.fin = fin && last;
-    frame.data.assign(data.substr(pos, chunk));
-    auto emitted = s.emit_frame(frame);
-    if (!emitted) return emitted.error();
-    const std::uint64_t pn = s.next_pn - 1U;
-    Impl::SentFrame record;
-    record.packet_number = pn;
-    record.stream_id = stream_id;
-    record.offset = frame.offset;
-    record.data = frame.data;
-    record.fin = frame.fin;
-    record.sent_at_ms = steady_ms();
-    s.unacked.push_back(std::move(record));
-    s.tx[stream_id].offset += static_cast<std::uint64_t>(chunk);
-    s.bytes_sent += static_cast<std::uint64_t>(chunk);
-    out.insert(out.end(), emitted.value().begin(), emitted.value().end());
-    pos += chunk;
-  } while (pos < data.size());
-  if (data.empty() && fin) {
-    QuicFrame frame;
-    frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
-                 kQuicStreamBitOff | kQuicStreamBitLen | kQuicStreamBitFin;
-    frame.stream_id = stream_id;
-    frame.offset = s.tx[stream_id].offset;
-    frame.fin = true;
-    auto emitted = s.emit_frame(frame);
-    if (!emitted) return emitted.error();
-    out.insert(out.end(), emitted.value().begin(), emitted.value().end());
+  auto consumed = s.emit_stream_data(stream_id, data, fin, ts, out);
+  if (!consumed) return consumed.error();
+  if (consumed.value() < data.size() ||
+      (data.empty() && fin && out.empty())) {
+    Impl::PendingStream pending;
+    pending.stream_id = stream_id;
+    pending.data.assign(data.substr(consumed.value()));
+    pending.fin = fin;
+    s.pending_stream.push_back(std::move(pending));
   }
   return out;
 }
 
-Result<std::size_t> QuicConnection::receive_packet(std::string_view packet) {
+Result<std::size_t> QuicConnection::receive_packet(std::string_view packet,
+                                                    std::int64_t now_ms) {
   if (!impl_ || impl_->is_closed) {
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
@@ -768,8 +1024,9 @@ Result<std::size_t> QuicConnection::receive_packet(std::string_view packet) {
   s.pending_ack_pns[decoded.value().packet_number] = 1U;
   auto frames = quic_decode_frames(decoded.value().payload);
   if (!frames) return frames.error();
+  const std::int64_t ts = s.effective_now(now_ms);
   for (const auto& frame : frames.value()) {
-    auto handled = s.handle_frame(frame);
+    auto handled = s.handle_frame(frame, ts);
     if (!handled) return handled.error();
   }
   return frames.value().size();
@@ -862,26 +1119,95 @@ Result<std::vector<std::string>> QuicConnection::retransmit(
   if (!impl_ || impl_->is_closed) return std::vector<std::string>{};
   auto& s = *impl_;
   std::vector<std::string> out;
+  std::vector<Impl::SentFrame> fast_retransmit;
+  fast_retransmit.swap(s.pending_loss_retransmit);
+  for (const auto& lost : fast_retransmit) {
+    auto emitted = s.retransmit_record(lost, now_ms, out, true);
+    if (!emitted) return emitted.error();
+  }
   for (auto& sent : s.unacked) {
     const std::int64_t backoff =
-        s.options.rto_ms * (1LL << std::min(sent.retries, 4));
+        s.pto_ms * (1LL << std::min(sent.retries, 4));
     if (now_ms - sent.sent_at_ms < backoff) continue;
-    QuicFrame frame;
-    frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
-                 kQuicStreamBitOff | kQuicStreamBitLen |
-                 (sent.fin ? kQuicStreamBitFin : 0U);
-    frame.stream_id = sent.stream_id;
-    frame.offset = sent.offset;
-    frame.fin = sent.fin;
-    frame.data = sent.data;
-    auto emitted = s.emit_frame(frame);
+    auto emitted = s.retransmit_record(sent, now_ms, out, false);
     if (!emitted) return emitted.error();
     sent.packet_number = s.next_pn - 1U;
     sent.sent_at_ms = now_ms;
+    sent.packet_size = out.back().size();
+    sent.is_retransmission = true;
     ++sent.retries;
-    out.insert(out.end(), emitted.value().begin(), emitted.value().end());
+    s.largest_sent_pn = std::max(s.largest_sent_pn, sent.packet_number);
+  }
+  while (!s.pending_stream.empty()) {
+    auto& pending = s.pending_stream.front();
+    const bool was_empty_fin = pending.data.empty() && pending.fin;
+    const std::size_t before = out.size();
+    auto consumed = s.emit_stream_data(pending.stream_id, pending.data,
+                                       pending.fin, now_ms, out);
+    if (!consumed) return consumed.error();
+    if (was_empty_fin && out.size() == before) break;
+    if (consumed.value() >= pending.data.size()) {
+      s.pending_stream.pop_front();
+    } else {
+      pending.data.erase(0U, consumed.value());
+      break;
+    }
   }
   return out;
+}
+
+Result<std::string> QuicConnection::migrate_to(std::string new_dcid) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  // The short-header DCID length is not carried on the wire; the receiver
+  // locates the packet number using its own SCID length. Keep the DCID length
+  // stable so existing single-CID unprotection continues to work.
+  auto& s = *impl_;
+  if (new_dcid.empty() || new_dcid.size() != s.options.dcid.size()) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: migrated DCID must keep the peer SCID length");
+  }
+  std::random_device rd;
+  std::mt19937 gen(rd());
+  std::uniform_int_distribution<int> dist(0, 255);
+  std::string challenge;
+  challenge.reserve(8U);
+  for (int i = 0; i < 8; ++i) {
+    challenge.push_back(static_cast<char>(dist(gen)));
+  }
+  s.options.dcid = std::move(new_dcid);
+  s.path_challenge = challenge;
+  s.path_validated = false;
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
+  frame.data = challenge;
+  auto emitted = s.emit_frame(frame);
+  if (!emitted) return emitted.error();
+  return std::move(emitted.value().front());
+}
+
+QuicCongestionStats QuicConnection::congestion_stats() const noexcept {
+  QuicCongestionStats stats;
+  if (!impl_) return stats;
+  const auto& s = *impl_;
+  stats.latest_rtt_ms = s.latest_rtt_ms;
+  stats.min_rtt_ms = s.min_rtt_ms;
+  stats.smoothed_rtt_ms =
+      static_cast<std::int64_t>(std::llround(s.smoothed_rtt_ms));
+  stats.rttvar_ms = static_cast<std::int64_t>(std::llround(s.rttvar_ms));
+  stats.pto_ms = s.pto_ms;
+  stats.cwnd_bytes = s.cwnd_bytes;
+  stats.bytes_in_flight = s.bytes_in_flight;
+  stats.congestion_events = s.congestion_events;
+  stats.packets_lost = s.packets_lost;
+  stats.in_slow_start = s.in_slow_start;
+  stats.path_validated = s.path_validated;
+  return stats;
+}
+
+std::string QuicConnection::current_dcid() const noexcept {
+  return impl_ ? impl_->options.dcid : std::string{};
 }
 
 std::uint64_t QuicConnection::next_packet_number() const noexcept {
