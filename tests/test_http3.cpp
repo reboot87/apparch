@@ -1,7 +1,8 @@
-// RFC 9204 QPACK (static table) and RFC 9114 HTTP/3 framing / session tests.
+// RFC 9204 QPACK (static and dynamic table) and RFC 9114 HTTP/3 tests.
 #include "support/test_helpers.hpp"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,6 +29,24 @@ using apparch::platform::QuicHeader;
 using apparch::platform::QuicKeys;
 using apparch::platform::kHttp3ControlStreamType;
 using apparch::platform::kHttp3SettingMaxFieldSectionSize;
+using apparch::platform::kHttp3SettingQpackMaxTableCapacity;
+using apparch::platform::kQpackDecoderStreamType;
+using apparch::platform::kQpackEncoderStreamType;
+using apparch::platform::QpackDecoder;
+using apparch::platform::QpackDecoderInstruction;
+using apparch::platform::QpackDecoderOpcode;
+using apparch::platform::QpackDynamicTable;
+using apparch::platform::QpackEncoder;
+using apparch::platform::QpackEncoderInstruction;
+using apparch::platform::QpackEncoderOpcode;
+using apparch::platform::QpackFieldSectionPrefix;
+using apparch::platform::qpack_decode_decoder_stream;
+using apparch::platform::qpack_decode_decoder_stream_prefix;
+using apparch::platform::qpack_decode_encoder_stream;
+using apparch::platform::qpack_decode_encoder_stream_prefix;
+using apparch::platform::qpack_decode_field_section_prefix;
+using apparch::platform::qpack_encode_decoder_instruction;
+using apparch::platform::qpack_encode_encoder_instruction;
 using apparch::platform::kQuicStreamBitFin;
 using apparch::platform::kQuicStreamBitLen;
 using apparch::platform::kQuicStreamBitOff;
@@ -383,4 +402,513 @@ APPARCH_TEST_CASE("HTTP/3 session splits response frames across packets") {
   APPARCH_CHECK(response.value().has_value());
   APPARCH_CHECK_EQ(response.value().value().status, 206);
   APPARCH_CHECK_EQ(response.value().value().body, std::string("chunk-body"));
+}
+
+APPARCH_TEST_CASE("QPACK encoder and decoder stream instructions round-trip") {
+  // RFC 9204 Appendix B.2: Set Dynamic Table Capacity 4096 -> 0x3fe11f.
+  QpackEncoderInstruction capacity;
+  capacity.opcode = QpackEncoderOpcode::kSetDynamicTableCapacity;
+  capacity.capacity = 4096U;
+  auto cap_bytes = qpack_encode_encoder_instruction(capacity);
+  APPARCH_CHECK(cap_bytes.ok());
+  APPARCH_CHECK_EQ(cap_bytes.value(), unhex("3fe11f"));
+  auto cap_decoded = qpack_decode_encoder_stream(cap_bytes.value());
+  APPARCH_CHECK(cap_decoded.ok());
+  APPARCH_CHECK_EQ(cap_decoded.value().size(), 1U);
+  APPARCH_CHECK_EQ(cap_decoded.value()[0].capacity, 4096U);
+
+  // Insert With Static Name Reference index 1 (":path"), value "/index.html".
+  QpackEncoderInstruction insert_ref;
+  insert_ref.opcode = QpackEncoderOpcode::kInsertWithNameReference;
+  insert_ref.static_ref = true;
+  insert_ref.name_index = 1U;
+  insert_ref.value = "/index.html";
+  auto ref_bytes = qpack_encode_encoder_instruction(insert_ref);
+  APPARCH_CHECK(ref_bytes.ok());
+  APPARCH_CHECK_EQ(ref_bytes.value(), unhex("c10b2f696e6465782e68746d6c"));
+  auto ref_decoded = qpack_decode_encoder_stream(ref_bytes.value());
+  APPARCH_CHECK(ref_decoded.ok());
+  APPARCH_CHECK_EQ(ref_decoded.value().size(), 1U);
+  APPARCH_CHECK_EQ(ref_decoded.value()[0].name_index, 1U);
+  APPARCH_CHECK(ref_decoded.value()[0].static_ref);
+  APPARCH_CHECK_EQ(ref_decoded.value()[0].value, std::string("/index.html"));
+
+  // Insert With Literal Name and Duplicate.
+  QpackEncoderInstruction insert_lit;
+  insert_lit.opcode = QpackEncoderOpcode::kInsertWithLiteralName;
+  insert_lit.name = "custom-key";
+  insert_lit.value = "custom-value";
+  auto lit_bytes = qpack_encode_encoder_instruction(insert_lit);
+  APPARCH_CHECK(lit_bytes.ok());
+  QpackEncoderInstruction duplicate;
+  duplicate.opcode = QpackEncoderOpcode::kDuplicate;
+  duplicate.name_index = 0U;
+  auto dup_bytes = qpack_encode_encoder_instruction(duplicate);
+  APPARCH_CHECK(dup_bytes.ok());
+  APPARCH_CHECK_EQ(dup_bytes.value(), std::string("\0", 1));
+  auto mixed = qpack_decode_encoder_stream(lit_bytes.value() + dup_bytes.value());
+  APPARCH_CHECK(mixed.ok());
+  APPARCH_CHECK_EQ(mixed.value().size(), 2U);
+  APPARCH_CHECK_EQ(mixed.value()[0].name, std::string("custom-key"));
+  APPARCH_CHECK_EQ(mixed.value()[0].value, std::string("custom-value"));
+  APPARCH_CHECK_EQ(mixed.value()[1].opcode, QpackEncoderOpcode::kDuplicate);
+  APPARCH_CHECK_EQ(mixed.value()[1].name_index, 0U);
+
+  // Prefix parsing tolerates trailing incomplete instruction bytes.
+  const std::string partial = cap_bytes.value() + std::string("\x81\x20", 2);
+  std::size_t consumed = 0U;
+  auto prefix = qpack_decode_encoder_stream_prefix(partial, &consumed);
+  APPARCH_CHECK(prefix.ok());
+  APPARCH_CHECK_EQ(consumed, cap_bytes.value().size());
+  APPARCH_CHECK_EQ(prefix.value().size(), 1U);
+  APPARCH_CHECK(!qpack_decode_encoder_stream(partial).ok());
+
+  // Decoder stream instructions.
+  QpackDecoderInstruction inc;
+  inc.opcode = QpackDecoderOpcode::kInsertCountIncrement;
+  inc.value = 3U;
+  QpackDecoderInstruction ack;
+  ack.opcode = QpackDecoderOpcode::kSectionAcknowledgment;
+  ack.value = 4U;
+  QpackDecoderInstruction cancel;
+  cancel.opcode = QpackDecoderOpcode::kStreamCancellation;
+  cancel.value = 8U;
+  auto dec_bytes = qpack_encode_decoder_instruction(inc).value() +
+                   qpack_encode_decoder_instruction(ack).value() +
+                   qpack_encode_decoder_instruction(cancel).value();
+  APPARCH_CHECK_EQ(dec_bytes, unhex("038448"));
+  std::size_t dec_consumed = 0U;
+  auto dec_prefix = qpack_decode_decoder_stream_prefix(dec_bytes, &dec_consumed);
+  APPARCH_CHECK(dec_prefix.ok());
+  APPARCH_CHECK_EQ(dec_consumed, dec_bytes.size());
+  APPARCH_CHECK_EQ(dec_prefix.value().size(), 3U);
+  APPARCH_CHECK_EQ(dec_prefix.value()[0].value, 3U);
+  APPARCH_CHECK_EQ(dec_prefix.value()[1].value, 4U);
+  APPARCH_CHECK_EQ(dec_prefix.value()[2].value, 8U);
+}
+
+APPARCH_TEST_CASE("QPACK RFC 9204 Appendix B.2 and B.3 wire vectors") {
+  // Set Dynamic Table Capacity = 220 -> 3fbd01.
+  QpackEncoderInstruction cap;
+  cap.opcode = QpackEncoderOpcode::kSetDynamicTableCapacity;
+  cap.capacity = 220U;
+  auto cap_bytes = qpack_encode_encoder_instruction(cap);
+  APPARCH_CHECK(cap_bytes.ok());
+  APPARCH_CHECK_EQ(cap_bytes.value(), unhex("3fbd01"));
+
+  QpackEncoder encoder(220U);
+  QpackDecoder decoder(220U);
+  APPARCH_CHECK(decoder.receive_encoder_stream(unhex("3fbd01")).ok());
+  APPARCH_CHECK(encoder.set_capacity(220U).ok());
+
+  // Insert With Name Reference: static :authority -> "www.example.com".
+  QpackEncoderInstruction ins0;
+  ins0.opcode = QpackEncoderOpcode::kInsertWithNameReference;
+  ins0.static_ref = true;
+  ins0.name_index = 0U;
+  ins0.value = "www.example.com";
+  auto ins0_bytes = qpack_encode_encoder_instruction(ins0);
+  APPARCH_CHECK(ins0_bytes.ok());
+  APPARCH_CHECK_EQ(ins0_bytes.value(),
+                   unhex("c00f7777772e6578616d706c652e636f6d"));
+
+  QpackEncoderInstruction ins1;
+  ins1.opcode = QpackEncoderOpcode::kInsertWithNameReference;
+  ins1.static_ref = true;
+  ins1.name_index = 1U;
+  ins1.value = "/sample/path";
+  auto ins1_bytes = qpack_encode_encoder_instruction(ins1);
+  APPARCH_CHECK(ins1_bytes.ok());
+  APPARCH_CHECK_EQ(ins1_bytes.value(),
+                   unhex("c10c2f73616d706c652f70617468"));
+
+  auto inserted = decoder.receive_encoder_stream(ins0_bytes.value() +
+                                                 ins1_bytes.value());
+  APPARCH_CHECK(inserted.ok());
+  APPARCH_CHECK_EQ(inserted.value(), 2U);
+  APPARCH_CHECK_EQ(decoder.entry_count(), 2U);
+  // Table size: (10+15+32) + (5+12+32) = 57 + 49 = 106 (RFC Appendix B.2).
+  // Field section: RIC=2, Base=0 (sign=1, delta=1) + two post-base lines.
+  auto section = decoder.decode_field_section(unhex("03811011"));
+  APPARCH_CHECK(section.ok());
+  APPARCH_CHECK(section.value().has_value());
+  if (section.value().has_value()) {
+    APPARCH_CHECK_EQ(section.value().value().size(), 2U);
+    APPARCH_CHECK_EQ(section.value().value()[0].name, std::string(":authority"));
+    APPARCH_CHECK_EQ(section.value().value()[0].value,
+                     std::string("www.example.com"));
+    APPARCH_CHECK_EQ(section.value().value()[1].name, std::string(":path"));
+    APPARCH_CHECK_EQ(section.value().value()[1].value,
+                     std::string("/sample/path"));
+  }
+
+  // Decoder stream: Section Acknowledgment (stream=4) -> 84.
+  QpackDecoderInstruction ack;
+  ack.opcode = QpackDecoderOpcode::kSectionAcknowledgment;
+  ack.value = 4U;
+  auto ack_bytes = qpack_encode_decoder_instruction(ack);
+  APPARCH_CHECK(ack_bytes.ok());
+  APPARCH_CHECK_EQ(ack_bytes.value(), unhex("84"));
+
+  // B.3: Insert With Literal Name (custom-key=custom-value) and Increment(1).
+  QpackEncoderInstruction ins2;
+  ins2.opcode = QpackEncoderOpcode::kInsertWithLiteralName;
+  ins2.name = "custom-key";
+  ins2.value = "custom-value";
+  auto ins2_bytes = qpack_encode_encoder_instruction(ins2);
+  APPARCH_CHECK(ins2_bytes.ok());
+  APPARCH_CHECK_EQ(
+      ins2_bytes.value(),
+      unhex("4a637573746f6d2d6b65790c637573746f6d2d76616c7565"));
+  APPARCH_CHECK(decoder.receive_encoder_stream(ins2_bytes.value()).ok());
+  APPARCH_CHECK_EQ(decoder.entry_count(), 3U);
+  QpackDecoderInstruction inc;
+  inc.opcode = QpackDecoderOpcode::kInsertCountIncrement;
+  inc.value = 1U;
+  auto inc_bytes = qpack_encode_decoder_instruction(inc);
+  APPARCH_CHECK(inc_bytes.ok());
+  APPARCH_CHECK_EQ(inc_bytes.value(), unhex("01"));
+}
+
+APPARCH_TEST_CASE("QPACK dynamic table eviction and relative indices") {
+  QpackDynamicTable table(100U);
+  APPARCH_CHECK(table.insert("custom-key", "custom-value"));  // 10+12+32=54
+  APPARCH_CHECK_EQ(table.insert_count(), 1U);
+  APPARCH_CHECK_EQ(table.size(), 54U);
+  APPARCH_CHECK_EQ(table.entry_count(), 1U);
+  APPARCH_CHECK(table.insert("x", "y"));  // 1+1+32=34, total 88 <= 100
+  APPARCH_CHECK_EQ(table.insert_count(), 2U);
+  APPARCH_CHECK_EQ(table.size(), 88U);
+  const auto* newest = table.relative(0U);
+  APPARCH_CHECK(newest != nullptr);
+  APPARCH_CHECK_EQ(newest->name, std::string("x"));
+  const auto* oldest = table.relative(1U);
+  APPARCH_CHECK(oldest != nullptr);
+  APPARCH_CHECK_EQ(oldest->name, std::string("custom-key"));
+  APPARCH_CHECK(table.entry(0U) == oldest);
+  APPARCH_CHECK(table.entry(2U) == nullptr);
+  // Adding a 54-byte entry evicts the oldest (54+34+54 > 100; drop 54).
+  APPARCH_CHECK(table.insert("custom-key", "custom-value"));
+  APPARCH_CHECK_EQ(table.insert_count(), 3U);
+  APPARCH_CHECK_EQ(table.entry_count(), 2U);
+  APPARCH_CHECK_EQ(table.entry(0U), nullptr);
+  APPARCH_CHECK_EQ(table.size(), 88U);
+  APPARCH_CHECK(!QpackDynamicTable(40U).insert("custom-key", "custom-value"));
+}
+
+APPARCH_TEST_CASE("QPACK field section prefix wrapped RIC and signed Base") {
+  // RFC 9204 section 4.5.1.1/4.5.1.2: max_entries=64 -> full_range=128.
+  // total_inserts=10 -> MaxValue=74, MaxWrapped=0.
+  // EncInsertCount=2 -> RIC=1, Sign=0 Delta=0 -> Base=1.
+  auto p1 = qpack_decode_field_section_prefix(unhex("0200"), 64U, 10U);
+  APPARCH_CHECK(p1.ok());
+  APPARCH_CHECK_EQ(p1.value().required_insert_count, 1U);
+  APPARCH_CHECK_EQ(p1.value().base, 1U);
+  APPARCH_CHECK_EQ(p1.value().encoded_size, 2U);
+
+  // EncInsertCount=3 -> RIC=2, Sign=1 Delta=0 -> Base=2-0-1=1.
+  auto p2 = qpack_decode_field_section_prefix(unhex("0380"), 64U, 10U);
+  APPARCH_CHECK(p2.ok());
+  APPARCH_CHECK_EQ(p2.value().required_insert_count, 2U);
+  APPARCH_CHECK_EQ(p2.value().base, 1U);
+
+  // EncInsertCount=4 -> RIC=3, Sign=0 Delta=2 -> Base=3+2=5.
+  auto p3 = qpack_decode_field_section_prefix(unhex("0402"), 64U, 10U);
+  APPARCH_CHECK(p3.ok());
+  APPARCH_CHECK_EQ(p3.value().required_insert_count, 3U);
+  APPARCH_CHECK_EQ(p3.value().base, 5U);
+
+  // Zero RIC ignores Delta Base sign (Base=0).
+  auto p4 = qpack_decode_field_section_prefix(unhex("0000"), 64U, 10U);
+  APPARCH_CHECK(p4.ok());
+  APPARCH_CHECK_EQ(p4.value().required_insert_count, 0U);
+  APPARCH_CHECK_EQ(p4.value().base, 0U);
+  // EncInsertCount=1 with MaxWrapped=0 decodes to RIC=0 -> invalid.
+  APPARCH_CHECK(!qpack_decode_field_section_prefix(unhex("0100"), 64U, 10U).ok());
+  // Sign=1 with Delta >= RIC -> negative Base.
+  APPARCH_CHECK(!qpack_decode_field_section_prefix(unhex("0281"), 64U, 10U).ok());
+  APPARCH_CHECK(!qpack_decode_field_section_prefix("", 64U, 10U).ok());
+}
+
+APPARCH_TEST_CASE("QPACK encoder and decoder dynamic table round-trip") {
+  QpackEncoder encoder(1024U);
+  QpackDecoder decoder(1024U);
+  auto cap = encoder.set_capacity(1024U);
+  APPARCH_CHECK(cap.ok());
+  auto cap_applied = decoder.receive_encoder_stream(cap.value());
+  APPARCH_CHECK(cap_applied.ok());
+  APPARCH_CHECK_EQ(cap_applied.value(), 0U);
+  APPARCH_CHECK_EQ(decoder.capacity(), 1024U);
+
+  std::vector<HpackHeader> headers{
+      {":method", "GET"},
+      {":scheme", "https"},
+      {":authority", "example.com"},
+      {":path", "/index.html"},
+      {"content-type", "application/json"},
+      {"x-custom-token", "opaque-value-123"},
+      {"x-other", "value-2"},
+      {"x-third", "value-3"},
+  };
+  auto first = encoder.encode_field_section(headers);
+  APPARCH_CHECK(first.ok());
+  APPARCH_CHECK(!first.value().encoder_stream.empty());
+  APPARCH_CHECK_EQ(encoder.insert_count(), 3U);
+  auto first_applied =
+      decoder.receive_encoder_stream(first.value().encoder_stream);
+  APPARCH_CHECK(first_applied.ok());
+  APPARCH_CHECK_EQ(first_applied.value(), 3U);
+  auto decoded = decoder.decode_field_section(first.value().field_section);
+  APPARCH_CHECK(decoded.ok());
+  APPARCH_CHECK(decoded.value().has_value());
+  APPARCH_CHECK_EQ(decoded.value().value().size(), headers.size());
+  for (std::size_t i = 0U; i < headers.size(); ++i) {
+    APPARCH_CHECK_EQ(decoded.value().value()[i].name, headers[i].name);
+    APPARCH_CHECK_EQ(decoded.value().value()[i].value, headers[i].value);
+  }
+  APPARCH_CHECK_EQ(decoder.insert_count(), 3U);
+  APPARCH_CHECK_EQ(decoder.entry_count(), 3U);
+
+  // Second section reuses a dynamic entry; Insert Count Increment lets the
+  // encoder acknowledge insertions and keep the table in sync.
+  QpackDecoderInstruction ack;
+  ack.opcode = QpackDecoderOpcode::kInsertCountIncrement;
+  ack.value = 3U;
+  auto ack_bytes = qpack_encode_decoder_instruction(ack);
+  APPARCH_CHECK(ack_bytes.ok());
+  APPARCH_CHECK(encoder.receive_decoder_stream(ack_bytes.value()).ok());
+  APPARCH_CHECK_EQ(encoder.known_received_count(), 3U);
+  auto second = encoder.encode_field_section(
+      {{"x-custom-token", "opaque-value-123"}, {"content-type", "text/plain"}});
+  APPARCH_CHECK(second.ok());
+  auto second_applied =
+      decoder.receive_encoder_stream(second.value().encoder_stream);
+  APPARCH_CHECK(second_applied.ok());
+  APPARCH_CHECK_EQ(second_applied.value(), 0U);
+  auto decoded2 = decoder.decode_field_section(second.value().field_section);
+  APPARCH_CHECK(decoded2.ok());
+  APPARCH_CHECK(decoded2.value().has_value());
+  APPARCH_CHECK_EQ(decoded2.value().value().size(), 2U);
+  APPARCH_CHECK_EQ(decoded2.value().value()[0].name,
+                   std::string("x-custom-token"));
+  APPARCH_CHECK_EQ(decoded2.value().value()[1].value, std::string("text/plain"));
+}
+
+APPARCH_TEST_CASE("QPACK blocked field section decodes after insertions") {
+  QpackEncoder encoder(1024U);
+  QpackDecoder decoder(1024U);
+  auto cap = encoder.set_capacity(1024U);
+  APPARCH_CHECK(cap.ok());
+  auto cap_applied = decoder.receive_encoder_stream(cap.value());
+  APPARCH_CHECK(cap_applied.ok());
+  auto encoded = encoder.encode_field_section(
+      {{"x-blocked-name", "x-blocked-value"}});
+  APPARCH_CHECK(encoded.ok());
+  APPARCH_CHECK_EQ(encoder.insert_count(), 1U);
+  // Field section arrives before the encoder stream: blocked, not an error.
+  auto blocked = decoder.decode_field_section(encoded.value().field_section);
+  APPARCH_CHECK(blocked.ok());
+  APPARCH_CHECK(!blocked.value().has_value());
+  APPARCH_CHECK_EQ(decoder.insert_count(), 0U);
+  // Once the encoder-stream insertion arrives, retry succeeds.
+  auto applied = decoder.receive_encoder_stream(encoded.value().encoder_stream);
+  APPARCH_CHECK(applied.ok());
+  APPARCH_CHECK_EQ(applied.value(), 1U);
+  auto unblocked = decoder.decode_field_section(encoded.value().field_section);
+  APPARCH_CHECK(unblocked.ok());
+  APPARCH_CHECK(unblocked.value().has_value());
+  APPARCH_CHECK_EQ(unblocked.value().value().size(), 1U);
+  APPARCH_CHECK_EQ(unblocked.value().value()[0].name,
+                   std::string("x-blocked-name"));
+  APPARCH_CHECK_EQ(unblocked.value().value()[0].value,
+                   std::string("x-blocked-value"));
+}
+
+APPARCH_TEST_CASE("QPACK post-base indexed and name-reference field lines") {
+  QpackDecoder decoder(2048U);
+  auto cap_set = qpack_encode_encoder_instruction(
+      {QpackEncoderOpcode::kSetDynamicTableCapacity, 2048U, 0U, true, {}, {}});
+  APPARCH_CHECK(cap_set.ok());
+  auto cap_applied = decoder.receive_encoder_stream(cap_set.value());
+  APPARCH_CHECK(cap_applied.ok());
+  APPARCH_CHECK_EQ(cap_applied.value(), 0U);
+  QpackEncoderInstruction ins;
+  ins.opcode = QpackEncoderOpcode::kInsertWithLiteralName;
+  ins.name = "custom-key";
+  ins.value = "custom-value";
+  auto i0 = qpack_encode_encoder_instruction(ins);
+  ins.name = "other-key";
+  ins.value = "other-value";
+  auto i1 = qpack_encode_encoder_instruction(ins);
+  ins.name = "third-key";
+  ins.value = "third-value";
+  auto i2 = qpack_encode_encoder_instruction(ins);
+  auto inserted = decoder.receive_encoder_stream(i0.value() + i1.value() +
+                                                 i2.value());
+  APPARCH_CHECK(inserted.ok());
+  APPARCH_CHECK_EQ(inserted.value(), 3U);
+  // Prefix: EncInsertCount=4 -> RIC=4-1=3 (max_entries=64, total_inserts=3),
+  // Delta Base=0, Sign=1 -> Base=3-0-1=2. Post-base index 0 => abs 2.
+  const std::string prefix = unhex("0480");
+  const std::string post_base_indexed = prefix + unhex("10");  // 0001 Index(0)
+  auto indexed = decoder.decode_field_section(post_base_indexed);
+  APPARCH_CHECK(indexed.ok());
+  APPARCH_CHECK(indexed.value().has_value());
+  APPARCH_CHECK_EQ(indexed.value().value().size(), 1U);
+  APPARCH_CHECK_EQ(indexed.value().value()[0].name, std::string("third-key"));
+  APPARCH_CHECK_EQ(indexed.value().value()[0].value, std::string("third-value"));
+  // Post-base name reference: 0000 N NameIdx(0) + value string "new".
+  const std::string post_base_name = prefix + unhex("00") + unhex("036e6577");
+  auto named = decoder.decode_field_section(post_base_name);
+  APPARCH_CHECK(named.ok());
+  APPARCH_CHECK(named.value().has_value());
+  APPARCH_CHECK_EQ(named.value().value()[0].name, std::string("third-key"));
+  APPARCH_CHECK_EQ(named.value().value()[0].value, std::string("new"));
+}
+
+APPARCH_TEST_CASE("HTTP/3 session uses QPACK dynamic table and QPACK streams") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client_quic = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  APPARCH_CHECK(client_quic.ok());
+  Http3SessionOptions options;
+  options.qpack_max_table_capacity = 1024U;
+  auto session = Http3Session::create(std::move(client_quic.value()), options);
+  APPARCH_CHECK(session.ok());
+
+  // drain() emits control stream (id 2) and QPACK encoder stream (id 6).
+  auto initial = session.value().drain(0);
+  APPARCH_CHECK(initial.ok());
+  APPARCH_CHECK_EQ(initial.value().size(), 2U);
+  auto c2 = quic_unprotect(c2s, initial.value()[0], 11U, 0U);
+  APPARCH_CHECK(c2.ok());
+  auto c2_frames = quic_decode_frames(c2.value().payload);
+  APPARCH_CHECK(c2_frames.ok());
+  APPARCH_CHECK_EQ(c2_frames.value().front().stream_id, 2U);
+  auto control_settings = http3_decode_settings(
+      http3_decode_frames(c2_frames.value().front().data.substr(1))
+          .value()
+          .front()
+          .payload);
+  APPARCH_CHECK(control_settings.ok());
+  bool saw_capacity = false;
+  for (const auto& setting : control_settings.value()) {
+    if (setting.first == kHttp3SettingQpackMaxTableCapacity) {
+      saw_capacity = true;
+      APPARCH_CHECK_EQ(setting.second, 1024U);
+    }
+  }
+  APPARCH_CHECK(saw_capacity);
+  auto e2 = quic_unprotect(c2s, initial.value()[1], 11U, 0U);
+  APPARCH_CHECK(e2.ok());
+  auto e2_frames = quic_decode_frames(e2.value().payload);
+  APPARCH_CHECK(e2_frames.ok());
+  APPARCH_CHECK_EQ(e2_frames.value().front().stream_id, 6U);
+  APPARCH_CHECK_EQ(static_cast<unsigned char>(e2_frames.value().front().data[0]),
+                   kQpackEncoderStreamType);
+  auto set_cap = qpack_decode_encoder_stream(
+      e2_frames.value().front().data.substr(1));
+  APPARCH_CHECK(set_cap.ok());
+  APPARCH_CHECK_EQ(set_cap.value().size(), 1U);
+  APPARCH_CHECK_EQ(set_cap.value()[0].capacity, 1024U);
+
+  // Submit a request: HEADERS field section uses the dynamic table, and the
+  // encoder instructions arrive on stream 6 in an earlier datagram.
+  Http3Request request;
+  request.path = "/dynamic";
+  request.fields = {{"x-custom-token", "opaque-value-123"}};
+  auto req_packets = session.value().submit(request);
+  APPARCH_CHECK(req_packets.ok());
+  if (!req_packets.ok()) return;
+  // Group outbound STREAM data per stream; encoder instructions must be
+  // emitted before the HEADERS field section that references them.
+  std::map<std::uint64_t, std::string> req_streams;
+  std::vector<std::uint64_t> req_stream_order;
+  for (const auto& datagram : req_packets.value()) {
+    auto unwrapped = quic_unprotect(c2s, datagram, 11U, 0U);
+    APPARCH_CHECK(unwrapped.ok());
+    if (!unwrapped.ok()) continue;
+    auto frames = quic_decode_frames(unwrapped.value().payload);
+    APPARCH_CHECK(frames.ok());
+    if (!frames.ok()) continue;
+    for (const auto& frame : frames.value()) {
+      if (req_streams.find(frame.stream_id) == req_streams.end()) {
+        req_stream_order.push_back(frame.stream_id);
+      }
+      req_streams[frame.stream_id].append(frame.data);
+    }
+  }
+  APPARCH_CHECK(req_streams.count(6U) == 1U);
+  APPARCH_CHECK(req_streams.count(0U) == 1U);
+  if (req_streams.count(6U) != 1U || req_streams.count(0U) != 1U) return;
+  auto first_of = [&](std::uint64_t id) {
+    for (std::size_t i = 0; i < req_stream_order.size(); ++i) {
+      if (req_stream_order[i] == id) return i;
+    }
+    return req_stream_order.size();
+  };
+  APPARCH_CHECK(first_of(6U) < first_of(0U));
+  auto req_ins = qpack_decode_encoder_stream(req_streams[6U]);
+  APPARCH_CHECK(req_ins.ok());
+  APPARCH_CHECK(!req_ins.value().empty());
+  auto req_h3 = http3_decode_frames(req_streams[0U]);
+  APPARCH_CHECK(req_h3.ok());
+  if (!req_h3.ok() || req_h3.value().empty()) return;
+  APPARCH_CHECK_EQ(req_h3.value().front().type,
+                   static_cast<std::uint64_t>(Http3FrameType::kHeaders));
+  APPARCH_CHECK(req_h3.value().front().payload[0] != 0 ||
+                req_h3.value().front().payload[1] != 0);
+
+  // Server uses its own QpackEncoder to produce a dynamic response. Feed the
+  // HEADERS first (blocked), then the server QPACK encoder stream (id 7).
+  QpackEncoder server_encoder(1024U);
+  APPARCH_CHECK(server_encoder.set_capacity(1024U).ok());
+  auto server_resp = server_encoder.encode_field_section(
+      http3_encode_response_headers(200, {{"x-server-field", "server-value"}})
+          .value());
+  APPARCH_CHECK(server_resp.ok());
+  auto server_section = http3_encode_frame(
+      {static_cast<std::uint64_t>(Http3FrameType::kHeaders),
+       server_resp.value().field_section});
+  APPARCH_CHECK(server_section.ok());
+  APPARCH_CHECK(session.value()
+                    .receive_packet(make_server_packet(
+                        s2c, 0U, 0U, 0U, server_section.value(), true))
+                    .ok());
+  APPARCH_CHECK(!session.value().take_response(0U).value().has_value());
+
+  const std::string server_qpack_stream =
+      std::string(1, char{kQpackEncoderStreamType}) +
+      server_encoder.set_capacity(1024U).value() +
+      server_resp.value().encoder_stream;
+  APPARCH_CHECK(session.value()
+                    .receive_packet(make_server_packet(
+                        s2c, 1U, 7U, 0U, server_qpack_stream, true))
+                    .ok());
+  auto response = session.value().take_response(0U);
+  APPARCH_CHECK(response.ok());
+  APPARCH_CHECK(response.value().has_value());
+  APPARCH_CHECK_EQ(response.value().value().status, 200);
+  APPARCH_CHECK_EQ(response.value().value().fields.size(), 1U);
+  APPARCH_CHECK_EQ(response.value().value().fields[0].name,
+                   std::string("x-server-field"));
+  APPARCH_CHECK_EQ(response.value().value().fields[0].value,
+                   std::string("server-value"));
+
+  // Decoder stream (id 10) carries Insert Count Increment for server inserts.
+  auto out = session.value().drain(100);
+  APPARCH_CHECK(out.ok());
+  bool saw_decoder_ack = false;
+  for (const auto& datagram : out.value()) {
+    auto unwrapped = quic_unprotect(c2s, datagram, 11U, 0U);
+    if (!unwrapped) continue;
+    auto frames = quic_decode_frames(unwrapped.value().payload);
+    if (!frames) continue;
+    for (const auto& frame : frames.value()) {
+      if (frame.stream_id == 10U && frame.data.size() > 1U) {
+        saw_decoder_ack = true;
+      }
+    }
+  }
+  APPARCH_CHECK(saw_decoder_ack);
 }

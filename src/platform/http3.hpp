@@ -2,15 +2,17 @@
 
 // Minimal RFC 9114 HTTP/3 framing and caller-driven request/response session.
 //
-// Built on the RFC 9000 QUIC framing (quic.hpp) and the static-table-only
-// RFC 9204 QPACK codec (qpack.hpp). Frames are encoded with QUIC
-// variable-length integers; field sections are QPACK-encoded. Traffic keys
-// are supplied explicitly through QuicConnectionOptions (no TLS 1.3 / QUIC
-// handshake integration here).
+// Built on the RFC 9000 QUIC framing (quic.hpp) and the RFC 9204 QPACK codec
+// (qpack.hpp). Frames are encoded with QUIC variable-length integers; field
+// sections are QPACK-encoded. Traffic keys are supplied explicitly through
+// QuicConnectionOptions (no TLS 1.3 / QUIC handshake integration here).
+// When Http3SessionOptions::qpack_max_table_capacity is non-zero, dedicated
+// QPACK encoder/decoder unidirectional streams carry dynamic-table instructions
+// and field sections use dynamic references with blocked decoding.
 //
-// Boundaries: no dynamic table / QPACK encoder & decoder streams, no server
-// push, no CONNECT / extended CONNECT, no Alt-Svc, no automatic GOAWAY or
-// idle timeout, no congestion control or loss recovery beyond QuicConnection.
+// Boundaries: no server push, no CONNECT / extended CONNECT, no Alt-Svc, no
+// automatic GOAWAY or idle timeout, no congestion control or loss recovery
+// beyond QuicConnection.
 
 #include <cstddef>
 #include <cstdint>
@@ -42,8 +44,13 @@ enum class Http3FrameType : std::uint64_t {
 // RFC 9114 section 6.2 unidirectional stream types.
 constexpr std::uint64_t kHttp3ControlStreamType = 0x00;
 constexpr std::uint64_t kHttp3PushStreamType = 0x01;
+// RFC 9204 section 4.2 unidirectional stream types (QPACK).
+constexpr std::uint64_t kQpackEncoderStreamType = 0x02;
+constexpr std::uint64_t kQpackDecoderStreamType = 0x03;
 
-// RFC 9114 section 7.2.4.1 SETTINGS parameters.
+// RFC 9114 section 7.2.4.1 / RFC 9204 section 5 SETTINGS parameters.
+constexpr std::uint64_t kHttp3SettingQpackMaxTableCapacity = 0x01;
+constexpr std::uint64_t kHttp3SettingQpackBlockedStreams = 0x02;
 constexpr std::uint64_t kHttp3SettingMaxFieldSectionSize = 0x06;
 
 // RFC 9114 section 8.1 error codes.
@@ -104,6 +111,10 @@ struct Http3Response {
 struct Http3SessionOptions {
   std::uint64_t max_field_section_size = 16384U;
   std::uint64_t max_response_body = 1U << 20;
+  // 0 keeps the static-table-only codec with no QPACK streams; a positive
+  // value enables the dynamic table, advertises SETTINGS_QPACK_MAX_TABLE_
+  // CAPACITY, and opens client QPACK encoder (stream 6) and decoder (10).
+  std::uint64_t qpack_max_table_capacity = 0U;
 };
 
 // Caller-driven HTTP/3 client session over one QuicConnection. Sends a
@@ -111,8 +122,9 @@ struct Http3SessionOptions {
 // using HEADERS + DATA frames; responses are collected by feeding incoming
 // QUIC datagrams through receive_packet() and reading completed streams with
 // take_response(). A client unidirectional control stream (id 2) with stream
-// type 0x00 and SETTINGS is emitted on create(). Only the static QPACK table
-// is used, so no QPACK streams are needed.
+// type 0x00 and SETTINGS is emitted on create(). When dynamic QPACK is enabled,
+// client encoder (id 6) and decoder (id 10) streams are emitted too, and
+// inbound peer QPACK streams feed the decoder/encoder contexts.
 class Http3Session final {
  public:
   Http3Session();
