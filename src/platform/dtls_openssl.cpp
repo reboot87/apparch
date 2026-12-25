@@ -312,8 +312,9 @@ Result<void> configure_context(SSL_CTX** out, DtlsMode mode,
       if (!joined.empty()) joined.push_back(':');
       joined.append(name);
     }
+    // SSL_CTX_set_tlsext_use_srtp returns 0 on success and 1 on failure.
     if (joined.empty() ||
-        SSL_CTX_set_tlsext_use_srtp(context, joined.c_str()) != 1) {
+        SSL_CTX_set_tlsext_use_srtp(context, joined.c_str()) != 0) {
       const std::string message =
           "cannot configure DTLS-SRTP profiles: " + ssl_error_text();
       SSL_CTX_free(context);
