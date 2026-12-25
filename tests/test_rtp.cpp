@@ -167,3 +167,220 @@ APPARCH_TEST_CASE("RTP reorder handles duplicates, late packets and wrap") {
   APPARCH_CHECK_EQ(reorder.dropped_late(), std::uint64_t{1});
   APPARCH_CHECK_EQ(reorder.pending_count(), std::size_t{0});
 }
+
+APPARCH_TEST_CASE("RTP encodes and preserves CSRC, extension and padding") {
+  using apparch::platform::decode_rtp;
+  using apparch::platform::encode_rtp;
+
+  RtpPacket packet;
+  packet.payload_type = 111U;
+  packet.marker = true;
+  packet.sequence = 42U;
+  packet.timestamp = 90000U;
+  packet.ssrc = 0xA1B2C3D4U;
+  packet.csrcs = {0x01020304U, 0xAABBCCDDU, 0x11223344U};
+  packet.has_extension = true;
+  packet.extension_profile = 0xBEDEU;
+  packet.extension = std::string("abcdefghij", 10U);  // 10 -> padded to 12
+  packet.payload = "media-payload";
+  packet.padding_bytes = 5U;
+
+  auto wire = encode_rtp(packet);
+  APPARCH_CHECK(wire.ok());
+  if (!wire.ok()) return;
+  const auto* raw = reinterpret_cast<const unsigned char*>(wire.value().data());
+  APPARCH_CHECK_EQ(raw[0] & 0x0FU, static_cast<unsigned char>(3U));   // CC=3
+  APPARCH_CHECK_EQ(raw[0] & 0x10U, static_cast<unsigned char>(0x10U));  // X=1
+  APPARCH_CHECK_EQ(raw[0] & 0x20U, static_cast<unsigned char>(0x20U));  // P=1
+
+  auto decoded = decode_rtp(wire.value());
+  APPARCH_CHECK(decoded.ok());
+  if (!decoded.ok()) return;
+  APPARCH_CHECK_EQ(decoded.value().csrcs, packet.csrcs);
+  APPARCH_CHECK(decoded.value().has_extension);
+  APPARCH_CHECK_EQ(decoded.value().extension_profile, std::uint16_t{0xBEDE});
+  APPARCH_CHECK_EQ(decoded.value().extension.size(), std::size_t{12});
+  APPARCH_CHECK_EQ(decoded.value().extension.substr(0U, 10U), packet.extension);
+  APPARCH_CHECK_EQ(decoded.value().extension[11], '\0');
+  APPARCH_CHECK_EQ(decoded.value().payload, packet.payload);
+  APPARCH_CHECK_EQ(decoded.value().padding_bytes, std::size_t{5});
+
+  RtpPacket aligned = packet;
+  aligned.extension = std::string("12345678", 8U);
+  aligned.padding_bytes = 0U;
+  auto rewire = encode_rtp(aligned);
+  auto redecode = decode_rtp(rewire.value());
+  APPARCH_CHECK(rewire.ok() && redecode.ok());
+  if (rewire.ok() && redecode.ok()) APPARCH_CHECK(redecode.value() == aligned);
+
+  RtpPacket too_many_csrc = aligned;
+  too_many_csrc.csrcs.assign(16U, 1U);
+  APPARCH_CHECK(!encode_rtp(too_many_csrc).ok());
+  RtpPacket bad_pad = aligned;
+  bad_pad.padding_bytes = 256U;
+  APPARCH_CHECK(!encode_rtp(bad_pad).ok());
+
+  // Corrupt padding length byte (last octet) -> rejected.
+  std::string corrupt_pad = wire.value();
+  corrupt_pad[corrupt_pad.size() - 1U] = '\0';
+  APPARCH_CHECK(!decode_rtp(corrupt_pad).ok());
+}
+
+APPARCH_TEST_CASE("RTCP compound packets round-trip SR/RR/SDES/BYE and feedback") {
+  using apparch::platform::RtcpPacket;
+  using namespace apparch::platform;
+
+  RtcpPacket sr;
+  sr.packet_type = kRtcpTypeSr;
+  sr.ssrc = 0x11111111U;
+  sr.ntp_timestamp = 0x0102030405060708ULL;
+  sr.rtp_timestamp = 90000U;
+  sr.packet_count = 10U;
+  sr.octet_count = 12345U;
+  RtcpReportBlock b1;
+  b1.ssrc = 0x22222222U;
+  b1.fraction_lost = 10U;
+  b1.cumulative_lost = -5;
+  b1.extended_highest_sequence = 1000U;
+  b1.interarrival_jitter = 23U;
+  b1.last_sr_timestamp = 0xABCDEF01U;
+  b1.delay_since_last_sr = 0x00010000U;
+  RtcpReportBlock b2 = b1;
+  b2.ssrc = 0x33333333U;
+  b2.cumulative_lost = 7;
+  sr.report_blocks = {b1, b2};
+
+  RtcpPacket rr;
+  rr.packet_type = kRtcpTypeRr;
+  rr.ssrc = 0x44444444U;
+  rr.report_blocks = {b1};
+
+  RtcpPacket sdes;
+  sdes.packet_type = kRtcpTypeSdes;
+  sdes.sdes_chunks = {
+      RtcpSdesChunk{0x11111111U, {{kRtcpSdesCname, "alice@example.com"}}},
+      RtcpSdesChunk{0x44444444U, {{kRtcpSdesCname, "bob"},
+                                   {2U, "Bob Smith"}}}};
+
+  RtcpPacket bye;
+  bye.packet_type = kRtcpTypeBye;
+  bye.bye_sources = {0x11111111U, 0x44444444U};
+  bye.bye_reason = "shutdown";
+
+  RtcpPacket nack;
+  nack.packet_type = kRtcpTypeRtpfb;
+  nack.subtype_or_fmt = 1U;
+  nack.ssrc = 0x44444444U;
+  nack.media_ssrc = 0x11111111U;
+  nack.fci = std::string("\x00\x10\x00\x01", 4U);
+
+  RtcpPacket pli;
+  pli.packet_type = kRtcpTypePsfb;
+  pli.subtype_or_fmt = 1U;
+  pli.ssrc = 0x44444444U;
+  pli.media_ssrc = 0x11111111U;
+
+  RtcpPacket fir;
+  fir.packet_type = kRtcpTypePsfb;
+  fir.subtype_or_fmt = 4U;
+  fir.ssrc = 0x44444444U;
+  fir.media_ssrc = 0x11111111U;
+  fir.fci = std::string(8U, '\x07');
+
+  RtcpPacket app;
+  app.packet_type = kRtcpTypeApp;
+  app.subtype_or_fmt = 3U;
+  app.raw_body = std::string("APP-DATA", 8U);
+
+  const std::vector<RtcpPacket> expected = {sr, rr, sdes, bye, nack, pli, fir, app};
+  auto compound = encode_rtcp_compound(expected);
+  APPARCH_CHECK(compound.ok());
+  if (!compound.ok()) return;
+  APPARCH_CHECK_EQ(compound.value().size() % 4U, std::size_t{0});
+
+  auto decoded = decode_rtcp_compound(compound.value());
+  APPARCH_CHECK(decoded.ok());
+  if (!decoded.ok()) return;
+  APPARCH_CHECK_EQ(decoded.value().size(), expected.size());
+  for (std::size_t i = 0U; i < expected.size() && i < decoded.value().size(); ++i) {
+    APPARCH_CHECK(decoded.value()[i] == expected[i]);
+  }
+
+  // Single-packet compatibility with legacy helpers.
+  auto legacy_sr = encode_rtcp_sr(RtcpSenderReport{1U, 2U, 3U, 4U, 5U});
+  APPARCH_CHECK(legacy_sr.ok());
+  if (legacy_sr.ok()) {
+    auto one = decode_rtcp_compound(legacy_sr.value());
+    APPARCH_CHECK(one.ok());
+    if (one.ok()) {
+      APPARCH_CHECK_EQ(one.value().size(), std::size_t{1});
+      APPARCH_CHECK_EQ(one.value()[0].ssrc, std::uint32_t{1});
+      APPARCH_CHECK_EQ(one.value()[0].packet_count, std::uint32_t{4});
+    }
+  }
+
+  // Malformed inputs are rejected.
+  APPARCH_CHECK(!decode_rtcp_compound("").ok());
+  APPARCH_CHECK(!decode_rtcp_compound(compound.value() + "ab").ok());
+  APPARCH_CHECK(!decode_rtcp_compound(compound.value().substr(0U, compound.value().size() - 2U)).ok());
+  std::string bad_version = legacy_sr.value();
+  bad_version[0] = static_cast<char>(0x40U);
+  APPARCH_CHECK(!decode_rtcp_compound(bad_version).ok());
+
+  // SR whose header report count does not match the wire length.
+  RtcpPacket sr_one = sr;
+  sr_one.report_blocks = {b1};
+  auto sr_wire = encode_rtcp_packet(sr_one);
+  APPARCH_CHECK(sr_wire.ok());
+  if (sr_wire.ok()) {
+    std::string bad_rc = sr_wire.value();
+    bad_rc[0] = static_cast<char>(0x80U | 2U);  // claim 2 blocks, carry 1
+    APPARCH_CHECK(!decode_rtcp_compound(bad_rc).ok());
+  }
+
+  // SDES without an END terminator / with item length overrun.
+  RtcpPacket sdes_one;
+  sdes_one.packet_type = kRtcpTypeSdes;
+  sdes_one.sdes_chunks = {RtcpSdesChunk{0x55U, {{1U, "abc"}}}};
+  auto sdes_wire = encode_rtcp_packet(sdes_one);
+  APPARCH_CHECK(sdes_wire.ok());
+  if (sdes_wire.ok()) {
+    std::string corrupt = sdes_wire.value();
+    // Item starts at byte 8 (header 4 + SSRC 4): type=1, len=3 at byte 9.
+    corrupt[9] = static_cast<char>(250U);  // item length far beyond packet
+    APPARCH_CHECK(!decode_rtcp_compound(corrupt).ok());
+    // Build an SDES subpacket with no zero END octet (forged header).
+    std::string no_end;
+    no_end.push_back(static_cast<char>(0x81U));
+    no_end.push_back(static_cast<char>(202U));
+    no_end.push_back('\0');
+    no_end.push_back(static_cast<char>(2U));  // length = 2 words (12 bytes total)
+    put_u32(&no_end, 0x55U);
+    no_end.push_back(static_cast<char>(1U));
+    no_end.push_back(static_cast<char>(2U));
+    no_end.push_back('x');
+    no_end.push_back('y');  // 4(SSRC)+4(item)=8 body bytes, total 12 bytes, no END octet
+    APPARCH_CHECK(!decode_rtcp_compound(no_end).ok());
+  }
+
+  // Encoder validation.
+  RtcpPacket bad_item;
+  bad_item.packet_type = kRtcpTypeSdes;
+  bad_item.sdes_chunks = {RtcpSdesChunk{1U, {{0U, "x"}}}};  // type 0 is END
+  APPARCH_CHECK(!encode_rtcp_packet(bad_item).ok());
+  RtcpPacket empty_sdes;
+  empty_sdes.packet_type = kRtcpTypeSdes;
+  APPARCH_CHECK(!encode_rtcp_packet(empty_sdes).ok());
+  RtcpPacket unaligned_raw;
+  unaligned_raw.packet_type = kRtcpTypeApp;
+  unaligned_raw.raw_body = "abc";
+  APPARCH_CHECK(!encode_rtcp_packet(unaligned_raw).ok());
+  APPARCH_CHECK(!encode_rtcp_compound({}).ok());
+
+  // Padding flag on a non-final subpacket is rejected.
+  if (legacy_sr.ok()) {
+    std::string two = legacy_sr.value() + legacy_sr.value();
+    two[0] = static_cast<char>(0xA0U);  // P=1 on first subpacket
+    APPARCH_CHECK(!decode_rtcp_compound(two).ok());
+  }
+}

@@ -462,3 +462,33 @@ APPARCH_TEST_CASE("SRTP-GCM rejects cross-suite packets and handles rollover") {
   APPARCH_CHECK(!cm_receiver.unprotect_rtp(gcm_protected.value()).ok());
   APPARCH_CHECK(!gcm_receiver.unprotect_rtp(cm_protected.value()).ok());
 }
+
+APPARCH_TEST_CASE("SRTP protects RTP headers with CSRC and extensions") {
+  const SrtpKeys keys = rfc_master_keys();
+  apparch::platform::RtpPacket packet;
+  packet.payload_type = 96U;
+  packet.sequence = 300U;
+  packet.timestamp = 123456U;
+  packet.ssrc = 0x5555AAAAU;
+  packet.csrcs = {0x1111U, 0x2222U};
+  packet.has_extension = true;
+  packet.extension_profile = 0xBEDEU;
+  packet.extension = std::string("ext-data", 8U);
+  packet.payload = "body-over-ext";
+  auto wire = apparch::platform::encode_rtp(packet);
+  APPARCH_CHECK(wire.ok());
+  if (!wire.ok()) return;
+
+  for (SrtpSuite suite : {SrtpSuite::kAes128CmSha1_80, SrtpSuite::kAeadAes128Gcm}) {
+    SrtpContext sender(keys, suite);
+    SrtpContext receiver(keys, suite);
+    auto srtp = sender.protect_rtp(wire.value());
+    APPARCH_CHECK(srtp.ok());
+    if (!srtp.ok()) continue;
+    // Encrypted portion must differ, header (including CSRC/ext) unchanged (CM leaves header clear).
+    APPARCH_CHECK(srtp.value().substr(0U, 12U + 8U + 12U) == wire.value().substr(0U, 32U));
+    auto plain = receiver.unprotect_rtp(srtp.value());
+    APPARCH_CHECK(plain.ok());
+    if (plain.ok()) APPARCH_CHECK_EQ(plain.value(), wire.value());
+  }
+}

@@ -37,10 +37,12 @@ struct RtpMediaOptions {
   int height = 0;
   int sample_rate = 0;
   int channels = 0;
-  // When set, RTP/RTCP packets are protected with SRTP (AES-128-CM +
-  // HMAC-SHA1-80). Both endpoints must be configured with matching keys.
-  // The sender's ROC starts at 0; the receiver estimates it per RFC 3711.
+  // When set, RTP/RTCP packets are protected with SRTP using `srtp_suite`
+  // (AES-128-CM + HMAC-SHA1-80 by default, or AEAD_AES_128_GCM). Both endpoints
+  // must be configured with matching keys and suite. The sender's ROC starts
+  // at 0; the receiver estimates it per RFC 3711.
   std::optional<SrtpKeys> srtp_keys;
+  SrtpSuite srtp_suite = SrtpSuite::kAes128CmSha1_80;
   // Non-zero enables the receiver playout jitter buffer with this target
   // delay in milliseconds. 0 keeps the original "deliver as soon as decoded"
   // behaviour. Only the receiving side uses it.

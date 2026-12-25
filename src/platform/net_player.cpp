@@ -252,7 +252,7 @@ Result<RtpMediaSender> RtpMediaSender::create(
   sender.impl_->options = options;
   sender.impl_->ssrc = options.ssrc == 0U ? random_ssrc() : options.ssrc;
   if (options.srtp_keys.has_value()) {
-    sender.impl_->srtp.emplace(options.srtp_keys.value());
+    sender.impl_->srtp.emplace(options.srtp_keys.value(), options.srtp_suite);
   }
   return sender;
 }
@@ -439,7 +439,7 @@ Result<std::unique_ptr<RtpMediaSource>> RtpMediaSource::bind(
   source->impl_->options = options;
   source->impl_->ssrc = options.ssrc == 0U ? random_ssrc() : options.ssrc;
   if (options.srtp_keys.has_value()) {
-    source->impl_->srtp.emplace(options.srtp_keys.value());
+    source->impl_->srtp.emplace(options.srtp_keys.value(), options.srtp_suite);
   }
   if (options.jitter_delay_ms > 0) {
     JitterBufferOptions jitter = options.jitter_options;

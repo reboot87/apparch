@@ -272,3 +272,46 @@ APPARCH_TEST_CASE("SRTP and jitter buffer work together end to end") {
     }
   }
 }
+
+APPARCH_TEST_CASE("RtpMedia transports video with SRTP AEAD_AES_128_GCM") {
+  using apparch::platform::SrtpSuite;
+  apparch::platform::SrtpKeys keys;
+  for (std::size_t index = 0U; index < keys.master_key.size(); ++index) {
+    keys.master_key[index] = static_cast<std::uint8_t>(0x30U + index);
+  }
+  for (std::size_t index = 0U; index < keys.master_salt.size(); ++index) {
+    keys.master_salt[index] = static_cast<std::uint8_t>(0x60U + index);
+  }
+  RtpMediaOptions options;
+  options.ssrc = 0x777U;
+  options.receive_timeout_ms = 500;
+  options.srtp_keys = keys;
+  options.srtp_suite = SrtpSuite::kAeadAes128Gcm;
+
+  auto source_created = RtpMediaSource::bind({"127.0.0.1", 0U}, options);
+  auto sender_socket = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(source_created.ok());
+  APPARCH_CHECK(sender_socket.ok());
+  if (!source_created.ok() || !sender_socket.ok()) return;
+  auto source = std::move(source_created).take();
+  auto socket = std::move(sender_socket).take();
+
+  auto sender_created = RtpMediaSender::create(
+      *socket, Endpoint{"127.0.0.1", source->port()}, options);
+  APPARCH_CHECK(sender_created.ok());
+  if (!sender_created.ok()) return;
+  auto sender = std::move(sender_created).take();
+
+  for (int index = 0; index < 3; ++index) {
+    APPARCH_CHECK(sender.send(video_sample(index * 33)).ok());
+  }
+  APPARCH_CHECK(sender.send_sender_report(1700000000000LL).ok());
+  for (int index = 0; index < 3; ++index) {
+    auto received = source->read_next();
+    APPARCH_CHECK(received.ok());
+    if (received.ok()) {
+      APPARCH_CHECK_EQ(received.value().video.timestamp_ms,
+                       static_cast<std::int64_t>(index * 33));
+    }
+  }
+}
