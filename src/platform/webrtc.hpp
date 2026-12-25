@@ -39,13 +39,13 @@
 #include "platform/dtls_srtp.hpp"
 #include "platform/ice.hpp"
 #include "platform/rtp.hpp"
+#include "platform/rtp_codec.hpp"
 #include "platform/sdp.hpp"
 #include "platform/socket.hpp"
 #include "platform/srtp.hpp"
 
 namespace apparch::platform {
 
-constexpr std::uint16_t kRtpOneByteExtensionProfile = 0xBEDEU;
 constexpr const char* kWebrtcMediaProtocol = "UDP/TLS/RTP/SAVPF";
 
 struct IceLocalCredentials {
@@ -148,6 +148,11 @@ struct WebRtcSessionOptions {
   // RFC 8285 one-byte extension id for MID (1..14; 0 disables MID stamping and
   // demux, leaving SSRC / payload type demux active).
   std::uint8_t mid_extension_id = 1U;
+  // RFC 4588 RTX retransmission: caches sent RTP for NACK-driven retransmission
+  // over a per-mid RTX SSRC, and unwraps inbound RTX packets registered with
+  // set_remote_rtx_ssrc() back to their original RTP sequence/SSRC.
+  bool enable_rtx = false;
+  std::size_t retransmission_cache_size = 64U;
 };
 
 enum class WebRtcInboundType { kRtp, kRtcp };
@@ -156,6 +161,7 @@ struct WebRtcInboundPacket {
   WebRtcInboundType type = WebRtcInboundType::kRtp;
   std::string mid;                    // demultiplexed media mid
   RtpPacket rtp;                      // type == kRtp
+  bool retransmitted = false;         // RTP recovered from an RTX packet
   std::vector<RtcpPacket> rtcp;       // type == kRtcp (decoded compound)
 };
 
@@ -210,6 +216,37 @@ class WebRtcSession final {
   // Maps an inbound SSRC to a negotiated media mid for BUNDLE demux.
   foundation::Result<void> set_remote_ssrc(const std::string& mid,
                                           std::uint32_t ssrc);
+
+  // Registers the peer's RFC 4588 RTX SSRC for `primary_ssrc` (enable_rtx must
+  // be true). Inbound RTP on `rtx_ssrc` is unwrapped to its original sequence
+  // and SSRC (OSN in the first two payload bytes) before demux and delivery.
+  foundation::Result<void> set_remote_rtx_ssrc(const std::string& mid,
+                                               std::uint32_t primary_ssrc,
+                                               std::uint32_t rtx_ssrc);
+  // Returns the locally allocated RTX SSRC for `mid` (0 when RTX is disabled
+  // or no RTP has been sent on `mid` yet); pass it to the peer's
+  // set_remote_rtx_ssrc().
+  std::uint32_t local_rtx_ssrc(const std::string& mid) const;
+
+  // Sends RTCP RTPFB NACK (fmt=1) requesting retransmission of `lost_sequences`
+  // belonging to `media_ssrc`, or PSFB PLI (fmt=1) / FIR (fmt=4) requesting a
+  // key frame. Both require a connected session and a negotiated `mid`.
+  foundation::Result<void> send_nack(
+      const std::string& mid, std::uint32_t media_ssrc,
+      const std::vector<std::uint16_t>& lost_sequences);
+  foundation::Result<void> send_pli(const std::string& mid,
+                                    std::uint32_t media_ssrc);
+  foundation::Result<void> send_fir(const std::string& mid,
+                                    std::uint32_t media_ssrc,
+                                    std::uint8_t sequence_number = 0U);
+
+  // True when an inbound PLI or FIR was received (for `mid`, or any mid when
+  // empty) since the last take_keyframe_requests(). The application triggers
+  // its encoder's key frame; no encoder lives in this layer.
+  bool keyframe_requested(const std::string& mid = std::string()) const;
+  std::vector<std::string> take_keyframe_requests();
+  // Number of RTP packets retransmitted via RTX in response to inbound NACKs.
+  std::uint64_t retransmitted_packets() const noexcept;
 
   // Encodes RTP with the negotiated PT for `mid` (and MID extension when
   // enabled), stamps `packet.ssrc` (or the per-mid default SSRC when 0),

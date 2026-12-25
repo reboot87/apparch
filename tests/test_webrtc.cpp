@@ -797,3 +797,109 @@ APPARCH_TEST_CASE("WebRtcSession rejects a mismatched remote DTLS fingerprint") 
   APPARCH_CHECK(!client_connect.ok());
   APPARCH_CHECK(answerer_finished.load());
 }
+
+APPARCH_TEST_CASE("WebRtcSession NACK triggers RTX retransmission and PLI/FIR keyframe requests") {
+  if (!dtls_available()) return;
+
+  WebRtcSessionOptions offerer_options;
+  offerer_options.dtls = test_webrtc_dtls_options();
+  offerer_options.controlling = true;
+  offerer_options.srtp_suites = {SrtpSuite::kAeadAes128Gcm,
+                                 SrtpSuite::kAes128CmSha1_80};
+  offerer_options.enable_rtx = true;
+  offerer_options.retransmission_cache_size = 16U;
+  WebRtcSessionOptions answerer_options = offerer_options;
+  answerer_options.controlling = false;
+
+  auto offerer = WebRtcSession::create(offerer_options);
+  auto answerer = WebRtcSession::create(answerer_options);
+  APPARCH_CHECK(offerer.ok() && answerer.ok());
+  if (!offerer.ok() || !answerer.ok()) return;
+  APPARCH_CHECK(!offerer.value().send_nack("0", 1U, {1U}).ok());
+  APPARCH_CHECK(offerer.value().local_rtx_ssrc("0") == 0U);
+
+  APPARCH_CHECK(connect_webrtc_pair_with_sdp(offerer.value(), answerer.value()));
+  APPARCH_CHECK(offerer.value().connected() && answerer.value().connected());
+
+  const std::uint32_t primary_ssrc = 0xDDDD0001U;
+  for (std::uint16_t seq = 10U; seq <= 12U; ++seq) {
+    RtpPacket packet;
+    packet.ssrc = primary_ssrc;
+    packet.sequence = seq;
+    packet.timestamp = 48000U + seq;
+    packet.payload = "frame-" + std::to_string(seq);
+    APPARCH_CHECK(offerer.value().send_rtp("0", packet).ok());
+  }
+  const std::uint32_t rtx_ssrc = offerer.value().local_rtx_ssrc("0");
+  APPARCH_CHECK(rtx_ssrc != 0U && rtx_ssrc != primary_ssrc);
+  for (int i = 0; i < 3; ++i) {
+    auto received = receive_until(answerer.value(), WebRtcInboundType::kRtp, 2000);
+    APPARCH_CHECK(received.has_value());
+    if (received.has_value()) {
+      APPARCH_CHECK(!received->retransmitted);
+      APPARCH_CHECK_EQ(received->rtp.ssrc, primary_ssrc);
+    }
+  }
+
+  APPARCH_CHECK(!answerer.value().set_remote_rtx_ssrc("0", primary_ssrc, 0U).ok());
+  APPARCH_CHECK(answerer.value()
+                    .set_remote_rtx_ssrc("0", primary_ssrc, rtx_ssrc)
+                    .ok());
+  APPARCH_CHECK(answerer.value().send_nack("0", primary_ssrc, {11U}).ok());
+
+  // The offerer's receive() parses the NACK and retransmits seq 11 over RTX.
+  auto nack_event = receive_until(offerer.value(), WebRtcInboundType::kRtcp, 2000);
+  APPARCH_CHECK(nack_event.has_value());
+  if (nack_event.has_value()) {
+    APPARCH_CHECK_EQ(nack_event->rtcp.size(), std::size_t{1});
+    APPARCH_CHECK_EQ(nack_event->rtcp[0].packet_type,
+                     static_cast<std::uint8_t>(kRtcpTypeRtpfb));
+    APPARCH_CHECK_EQ(nack_event->rtcp[0].subtype_or_fmt,
+                     static_cast<std::uint8_t>(kRtcpFmtNack));
+  }
+  APPARCH_CHECK_EQ(offerer.value().retransmitted_packets(), std::uint64_t{1});
+
+  auto recovered = receive_until(answerer.value(), WebRtcInboundType::kRtp, 2000);
+  APPARCH_CHECK(recovered.has_value());
+  if (recovered.has_value()) {
+    APPARCH_CHECK(recovered->retransmitted);
+    APPARCH_CHECK_EQ(recovered->mid, std::string("0"));
+    APPARCH_CHECK_EQ(recovered->rtp.ssrc, primary_ssrc);
+    APPARCH_CHECK_EQ(recovered->rtp.sequence, std::uint16_t{11});
+    APPARCH_CHECK_EQ(recovered->rtp.payload, std::string("frame-11"));
+  }
+
+  APPARCH_CHECK(answerer.value().send_pli("0", primary_ssrc).ok());
+  auto pli_event = receive_until(offerer.value(), WebRtcInboundType::kRtcp, 2000);
+  APPARCH_CHECK(pli_event.has_value());
+  if (pli_event.has_value()) {
+    APPARCH_CHECK_EQ(pli_event->rtcp[0].packet_type,
+                     static_cast<std::uint8_t>(kRtcpTypePsfb));
+    APPARCH_CHECK_EQ(pli_event->rtcp[0].subtype_or_fmt,
+                     static_cast<std::uint8_t>(kRtcpFmtPli));
+  }
+  APPARCH_CHECK(offerer.value().keyframe_requested("0"));
+  APPARCH_CHECK(offerer.value().keyframe_requested());
+  APPARCH_CHECK(!offerer.value().keyframe_requested("1"));
+  auto requests = offerer.value().take_keyframe_requests();
+  APPARCH_CHECK((requests == std::vector<std::string>{"0"}));
+  APPARCH_CHECK(!offerer.value().keyframe_requested());
+
+  APPARCH_CHECK(answerer.value().send_fir("0", primary_ssrc, 4U).ok());
+  auto fir_event = receive_until(offerer.value(), WebRtcInboundType::kRtcp, 2000);
+  APPARCH_CHECK(fir_event.has_value());
+  if (fir_event.has_value()) {
+    APPARCH_CHECK_EQ(fir_event->rtcp[0].subtype_or_fmt,
+                     static_cast<std::uint8_t>(kRtcpFmtFir));
+    auto entries = rtcp_parse_fir_fci(fir_event->rtcp[0].fci);
+    APPARCH_CHECK(entries.ok());
+    if (entries.ok()) {
+      APPARCH_CHECK((entries.value() ==
+                     std::vector<RtcpFirEntry>{{primary_ssrc, 4U}}));
+    }
+  }
+  APPARCH_CHECK(offerer.value().keyframe_requested("0"));
+  APPARCH_CHECK(!offerer.value().send_nack("unknown", primary_ssrc, {1U}).ok());
+  APPARCH_CHECK(!offerer.value().send_pli("unknown", primary_ssrc).ok());
+  APPARCH_CHECK(!offerer.value().send_fir("unknown", primary_ssrc).ok());
+}

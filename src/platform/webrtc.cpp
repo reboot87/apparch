@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -34,11 +35,6 @@ Error invalid_error(const char* function, std::string text) {
 
 Error state_error(const char* function, std::string text) {
   return Error(ErrorCode::kInvalidState,
-               std::string(function) + ": " + std::move(text));
-}
-
-Error malformed_error(const char* function, std::string text) {
-  return Error(ErrorCode::kFormat,
                std::string(function) + ": " + std::move(text));
 }
 
@@ -376,33 +372,15 @@ Result<void> rtp_set_mid_extension(RtpPacket& packet,
   }
   // Rebuild the extension body without an older item carrying the same id,
   // so replacing MID never leaves a shadowed duplicate ahead of the new one.
-  std::string body;
-  const std::string& old = packet.extension;
-  std::size_t pos = 0U;
-  while (pos < old.size()) {
-    const std::uint8_t byte = static_cast<std::uint8_t>(old[pos]);
-    if (byte == 0U) {
-      ++pos;
-      continue;
-    }
-    const std::uint8_t id = static_cast<std::uint8_t>(byte >> 4U);
-    const std::size_t len = static_cast<std::size_t>(byte & 0x0FU);
-    if (id == 15U) break;
-    if (pos + 1U + len > old.size()) {
-      return invalid_error(__func__, "existing RTP extension is malformed");
-    }
-    if (id != extension_id) {
-      body.append(old.data() + pos, len + 1U);
-    }
-    pos += len + 1U;
+  auto existing = rtp_parse_extensions(packet);
+  if (!existing) return existing.error();
+  std::vector<RtpExtensionItem> items;
+  for (RtpExtensionItem& item : existing.value()) {
+    if (item.id != extension_id) items.push_back(std::move(item));
   }
-  body.push_back(static_cast<char>((extension_id << 4U) |
-                                   static_cast<std::uint8_t>(mid.size())));
-  body.append(mid.data(), mid.size());
-  packet.extension = std::move(body);
+  items.push_back(RtpExtensionItem{extension_id, std::string(mid)});
   packet.extension_profile = kRtpOneByteExtensionProfile;
-  packet.has_extension = true;
-  return {};
+  return rtp_write_extensions(packet, items);
 }
 
 Result<std::optional<std::string>> rtp_mid_extension(
@@ -411,28 +389,15 @@ Result<std::optional<std::string>> rtp_mid_extension(
       packet.extension.empty()) {
     return std::optional<std::string>(std::nullopt);
   }
-  const std::string& body = packet.extension;
-  std::size_t pos = 0U;
-  while (pos < body.size()) {
-    const std::uint8_t byte = static_cast<std::uint8_t>(body[pos]);
-    if (byte == 0U) {
-      ++pos;
-      continue;
-    }
-    const std::uint8_t id = static_cast<std::uint8_t>(byte >> 4U);
-    const std::size_t len = static_cast<std::size_t>(byte & 0x0FU);
-    if (id == 15U) break;  // reserved id terminates extension parsing
-    if (pos + 1U + len > body.size()) {
-      return malformed_error(__func__,
-                             "RTP extension item exceeds extension block");
-    }
-    if (id == extension_id) {
-      if (len == 0U) {
+  auto items = rtp_parse_extensions(packet);
+  if (!items) return items.error();
+  for (const RtpExtensionItem& item : items.value()) {
+    if (item.id == extension_id) {
+      if (item.value.empty()) {
         return std::optional<std::string>(std::nullopt);
       }
-      return std::optional<std::string>(body.substr(pos + 1U, len));
+      return std::optional<std::string>(item.value);
     }
-    pos += len + 1U;
   }
   return std::optional<std::string>(std::nullopt);
 }
@@ -751,6 +716,83 @@ struct WebRtcSession::Impl {
   std::unique_ptr<SrtpContext> rtcp_send_ctx;
   std::unique_ptr<SrtpContext> rtcp_recv_ctx;
 
+  struct CachedRtp {
+    std::string mid;
+    RtpPacket packet;  // encoded RTP before SRTP, with MID extension
+  };
+  std::map<std::uint32_t, std::deque<CachedRtp>> retransmit_cache;
+  std::map<std::string, std::uint32_t> local_rtx_ssrcs;
+  std::map<std::uint32_t, std::uint16_t> local_rtx_seq;
+  std::map<std::uint32_t, std::uint32_t> remote_rtx_to_primary;
+  std::set<std::string> keyframe_requests;
+  std::uint64_t retransmitted_packets = 0U;
+
+  std::uint32_t allocate_unique_ssrc() const {
+    for (int attempt = 0; attempt < 16; ++attempt) {
+      auto bytes = foundation::secure_random_bytes(4U);
+      if (bytes && bytes.value().size() == 4U) {
+        const std::uint32_t value =
+            read_be32(reinterpret_cast<const char*>(bytes.value().data()));
+        if (value == 0U) continue;
+        bool used = local_rtx_seq.find(value) != local_rtx_seq.end();
+        for (const auto& entry : local_default_ssrc) {
+          if (entry.second == value) used = true;
+        }
+        for (const auto& entry : local_rtx_ssrcs) {
+          if (entry.second == value) used = true;
+        }
+        if (!used) return value;
+      }
+    }
+    return 0x70000000U +
+           static_cast<std::uint32_t>(local_rtx_ssrcs.size() + 1U);
+  }
+
+  // Retransmits one cached RTP packet over its mid's RTX SSRC (RFC 4588).
+  // Cache misses are ignored; returns errors from encoding/protection/sending.
+  Result<void> retransmit_one(std::uint32_t primary_ssrc,
+                              std::uint16_t original_seq) {
+    const auto cache = retransmit_cache.find(primary_ssrc);
+    if (cache == retransmit_cache.end()) return {};
+    const CachedRtp* found = nullptr;
+    for (const CachedRtp& entry : cache->second) {
+      if (entry.packet.sequence == original_seq) {
+        found = &entry;
+        break;
+      }
+    }
+    if (found == nullptr) return {};
+    const auto rtx = local_rtx_ssrcs.find(found->mid);
+    if (rtx == local_rtx_ssrcs.end()) return {};
+    const std::uint32_t rtx_ssrc = rtx->second;
+
+    RtpPacket packet = found->packet;
+    packet.ssrc = rtx_ssrc;
+    packet.sequence = local_rtx_seq[rtx_ssrc]++;
+    std::string payload;
+    payload.reserve(2U + found->packet.payload.size());
+    payload.push_back(static_cast<char>(original_seq >> 8U));
+    payload.push_back(static_cast<char>(original_seq & 0xFFU));
+    payload.append(found->packet.payload);
+    packet.payload = std::move(payload);
+
+    auto wire = encode_rtp(packet);
+    if (!wire) return wire.error();
+    auto inserted = send_rtp_ctxs.try_emplace(
+        rtx_ssrc, srtp_session->send_keys, srtp_session->suite);
+    auto protected_packet =
+        inserted.first->second.protect_rtp(wire.value());
+    if (!protected_packet) return protected_packet.error();
+    auto sent = socket->send_to(selected_remote, protected_packet.value().data(),
+                                protected_packet.value().size());
+    if (!sent) return sent.error();
+    if (sent.value() != protected_packet.value().size()) {
+      return Error(ErrorCode::kIo, "short SRTP RTX datagram write");
+    }
+    ++retransmitted_packets;
+    return {};
+  }
+
   std::string default_mid() const {
     for (const WebRtcNegotiatedMedia& media : negotiated) {
       if (media.bundled) return media.mid;
@@ -775,6 +817,14 @@ struct WebRtcSession::Impl {
     for (auto it = remote_ssrc_mid.begin(); it != remote_ssrc_mid.end();) {
       if (media_for_mid(it->second) == nullptr) {
         it = remote_ssrc_mid.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = remote_rtx_to_primary.begin();
+         it != remote_rtx_to_primary.end();) {
+      if (remote_ssrc_mid.find(it->second) == remote_ssrc_mid.end()) {
+        it = remote_rtx_to_primary.erase(it);
       } else {
         ++it;
       }
@@ -1245,6 +1295,109 @@ Result<void> WebRtcSession::set_remote_ssrc(const std::string& mid,
   return {};
 }
 
+Result<void> WebRtcSession::set_remote_rtx_ssrc(const std::string& mid,
+                                                std::uint32_t primary_ssrc,
+                                                std::uint32_t rtx_ssrc) {
+  if (!impl_->options.enable_rtx) {
+    return state_error(__func__, "RTX is not enabled");
+  }
+  if (primary_ssrc == 0U || rtx_ssrc == 0U || primary_ssrc == rtx_ssrc) {
+    return invalid_error(__func__, "primary and RTX SSRCs must be distinct");
+  }
+  if (impl_->media_for_mid(mid) == nullptr) {
+    return invalid_error(__func__, "mid is not a negotiated media line: " + mid);
+  }
+  impl_->remote_rtx_to_primary[rtx_ssrc] = primary_ssrc;
+  impl_->remote_ssrc_mid[primary_ssrc] = mid;
+  return {};
+}
+
+std::uint32_t WebRtcSession::local_rtx_ssrc(const std::string& mid) const {
+  const auto found = impl_->local_rtx_ssrcs.find(mid);
+  return found == impl_->local_rtx_ssrcs.end() ? 0U : found->second;
+}
+
+Result<void> WebRtcSession::send_nack(
+    const std::string& mid, std::uint32_t media_ssrc,
+    const std::vector<std::uint16_t>& lost_sequences) {
+  if (!impl_->connected) {
+    return state_error(__func__, "session is not connected");
+  }
+  if (impl_->media_for_mid(mid) == nullptr) {
+    return invalid_error(__func__, "unknown negotiated mid: " + mid);
+  }
+  auto fci = rtcp_build_nack_fci(lost_sequences);
+  if (!fci) return fci.error();
+  RtcpPacket packet;
+  packet.packet_type = kRtcpTypeRtpfb;
+  packet.subtype_or_fmt = kRtcpFmtNack;
+  const auto sender = impl_->local_default_ssrc.find(mid);
+  packet.ssrc = sender != impl_->local_default_ssrc.end() ? sender->second : 0U;
+  packet.media_ssrc = media_ssrc;
+  packet.fci = std::move(fci).take();
+  auto wire = encode_rtcp_packet(packet);
+  if (!wire) return wire.error();
+  return send_rtcp(mid, wire.value());
+}
+
+Result<void> WebRtcSession::send_pli(const std::string& mid,
+                                     std::uint32_t media_ssrc) {
+  if (!impl_->connected) {
+    return state_error(__func__, "session is not connected");
+  }
+  if (impl_->media_for_mid(mid) == nullptr) {
+    return invalid_error(__func__, "unknown negotiated mid: " + mid);
+  }
+  RtcpPacket packet;
+  packet.packet_type = kRtcpTypePsfb;
+  packet.subtype_or_fmt = kRtcpFmtPli;
+  const auto sender = impl_->local_default_ssrc.find(mid);
+  packet.ssrc = sender != impl_->local_default_ssrc.end() ? sender->second : 0U;
+  packet.media_ssrc = media_ssrc;
+  auto wire = encode_rtcp_packet(packet);
+  if (!wire) return wire.error();
+  return send_rtcp(mid, wire.value());
+}
+
+Result<void> WebRtcSession::send_fir(const std::string& mid,
+                                     std::uint32_t media_ssrc,
+                                     std::uint8_t sequence_number) {
+  if (!impl_->connected) {
+    return state_error(__func__, "session is not connected");
+  }
+  if (impl_->media_for_mid(mid) == nullptr) {
+    return invalid_error(__func__, "unknown negotiated mid: " + mid);
+  }
+  auto fci = rtcp_build_fir_fci({{media_ssrc, sequence_number}});
+  if (!fci) return fci.error();
+  RtcpPacket packet;
+  packet.packet_type = kRtcpTypePsfb;
+  packet.subtype_or_fmt = kRtcpFmtFir;
+  const auto sender = impl_->local_default_ssrc.find(mid);
+  packet.ssrc = sender != impl_->local_default_ssrc.end() ? sender->second : 0U;
+  packet.media_ssrc = media_ssrc;
+  packet.fci = std::move(fci).take();
+  auto wire = encode_rtcp_packet(packet);
+  if (!wire) return wire.error();
+  return send_rtcp(mid, wire.value());
+}
+
+bool WebRtcSession::keyframe_requested(const std::string& mid) const {
+  if (mid.empty()) return !impl_->keyframe_requests.empty();
+  return impl_->keyframe_requests.find(mid) != impl_->keyframe_requests.end();
+}
+
+std::vector<std::string> WebRtcSession::take_keyframe_requests() {
+  std::vector<std::string> result(impl_->keyframe_requests.begin(),
+                                  impl_->keyframe_requests.end());
+  impl_->keyframe_requests.clear();
+  return result;
+}
+
+std::uint64_t WebRtcSession::retransmitted_packets() const noexcept {
+  return impl_->retransmitted_packets;
+}
+
 Result<void> WebRtcSession::send_rtp(const std::string& mid, RtpPacket packet) {
   if (!impl_->connected) {
     return state_error(__func__, "session is not connected");
@@ -1285,6 +1438,23 @@ Result<void> WebRtcSession::send_rtp(const std::string& mid, RtpPacket packet) {
   }
   auto wire = encode_rtp(packet);
   if (!wire) return wire.error();
+  if (impl_->options.enable_rtx &&
+      impl_->options.retransmission_cache_size > 0U) {
+    auto rtx = impl_->local_rtx_ssrcs.find(mid);
+    if (rtx == impl_->local_rtx_ssrcs.end()) {
+      const std::uint32_t generated = impl_->allocate_unique_ssrc();
+      if (generated == 0U) {
+        return state_error(__func__, "cannot allocate an RTX SSRC");
+      }
+      rtx = impl_->local_rtx_ssrcs.emplace(mid, generated).first;
+      impl_->local_rtx_seq.emplace(generated, std::uint16_t{1U});
+    }
+    auto& cache = impl_->retransmit_cache[packet.ssrc];
+    cache.push_back(Impl::CachedRtp{mid, packet});
+    while (cache.size() > impl_->options.retransmission_cache_size) {
+      cache.pop_front();
+    }
+  }
   auto inserted = impl_->send_rtp_ctxs.try_emplace(
       packet.ssrc, impl_->srtp_session->send_keys, impl_->srtp_session->suite);
   auto protected_packet = inserted.first->second.protect_rtp(wire.value());
@@ -1381,6 +1551,25 @@ Result<std::optional<WebRtcInboundPacket>> WebRtcSession::receive(
         }
       }
       if (packet.mid.empty()) packet.mid = impl_->default_mid();
+      for (const RtcpPacket& sub : packet.rtcp) {
+        if (sub.packet_type == kRtcpTypeRtpfb &&
+            sub.subtype_or_fmt == kRtcpFmtNack &&
+            impl_->options.enable_rtx) {
+          auto pairs = rtcp_parse_nack_fci(sub.fci);
+          if (!pairs) return pairs.error();
+          for (const RtcpNackPair& pair : pairs.value()) {
+            for (std::uint16_t seq : rtcp_nack_pair_sequences(pair)) {
+              auto resent = impl_->retransmit_one(sub.media_ssrc, seq);
+              if (!resent) return resent.error();
+            }
+          }
+        } else if (sub.packet_type == kRtcpTypePsfb &&
+                   (sub.subtype_or_fmt == kRtcpFmtPli ||
+                    sub.subtype_or_fmt == kRtcpFmtFir) &&
+                   !packet.mid.empty()) {
+          impl_->keyframe_requests.insert(packet.mid);
+        }
+      }
       return std::optional<WebRtcInboundPacket>(std::move(packet));
     }
 
@@ -1393,8 +1582,33 @@ Result<std::optional<WebRtcInboundPacket>> WebRtcSession::receive(
         ssrc, impl_->srtp_session->receive_keys, impl_->srtp_session->suite);
     auto plain = inserted.first->second.unprotect_rtp(datagram);
     if (!plain) return plain.error();
+
     auto rtp = decode_rtp(plain.value());
     if (!rtp) return rtp.error();
+
+    std::uint32_t media_ssrc = ssrc;
+    bool retransmitted = false;
+    if (impl_->options.enable_rtx) {
+      const auto rtx = impl_->remote_rtx_to_primary.find(ssrc);
+      if (rtx != impl_->remote_rtx_to_primary.end()) {
+        // RFC 4588: first two payload octets carry the original sequence number.
+        if (rtp.value().payload.size() < 2U) {
+          if (timeout_ms == 0) {
+            return std::optional<WebRtcInboundPacket>(std::nullopt);
+          }
+          continue;
+        }
+        const std::uint16_t osn = static_cast<std::uint16_t>(
+            (static_cast<std::uint16_t>(
+                 static_cast<std::uint8_t>(rtp.value().payload[0])) << 8U) |
+            static_cast<std::uint8_t>(rtp.value().payload[1]));
+        rtp.value().payload.erase(0U, 2U);
+        rtp.value().sequence = osn;
+        rtp.value().ssrc = rtx->second;
+        media_ssrc = rtx->second;
+        retransmitted = true;
+      }
+    }
 
     std::string mid;
     if (impl_->options.mid_extension_id != 0U) {
@@ -1414,7 +1628,7 @@ Result<std::optional<WebRtcInboundPacket>> WebRtcSession::receive(
       }
     }
     if (mid.empty()) {
-      const auto known = impl_->remote_ssrc_mid.find(ssrc);
+      const auto known = impl_->remote_ssrc_mid.find(media_ssrc);
       if (known != impl_->remote_ssrc_mid.end()) mid = known->second;
     }
     if (mid.empty()) {
@@ -1424,11 +1638,12 @@ Result<std::optional<WebRtcInboundPacket>> WebRtcSession::receive(
       }
     }
     if (mid.empty()) mid = impl_->default_mid();
-    if (!mid.empty()) impl_->remote_ssrc_mid[ssrc] = mid;
+    if (!mid.empty()) impl_->remote_ssrc_mid[media_ssrc] = mid;
 
     WebRtcInboundPacket packet;
     packet.type = WebRtcInboundType::kRtp;
     packet.mid = std::move(mid);
+    packet.retransmitted = retransmitted;
     packet.rtp = std::move(rtp).take();
     return std::optional<WebRtcInboundPacket>(std::move(packet));
   }

@@ -66,6 +66,7 @@ add_library(apparch_platform STATIC
   network_watch.cpp
   net_media.cpp
   rtp.cpp
+  rtp_codec.cpp
   srtp.cpp
   sdp.cpp
   dtls_srtp.cpp
