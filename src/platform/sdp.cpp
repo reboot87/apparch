@@ -1,5 +1,6 @@
 #include "platform/sdp.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -82,6 +83,69 @@ bool parse_port(std::string_view text, std::uint16_t* port) {
   }
   *port = static_cast<std::uint16_t>(value);
   return true;
+}
+
+bool parse_u32(std::string_view text, std::uint32_t* value) {
+  if (text.empty()) return false;
+  std::uint64_t result = 0U;
+  for (const char ch : text) {
+    if (ch < '0' || ch > '9') return false;
+    result = result * 10U + static_cast<unsigned>(ch - '0');
+    if (result > 0xFFFFFFFFULL) return false;
+  }
+  *value = static_cast<std::uint32_t>(result);
+  return true;
+}
+
+int effective_channels(int channels) { return channels <= 0 ? 1 : channels; }
+
+struct StaticCodec {
+  int payload_type;
+  const char* encoding;
+  std::uint32_t clock_rate;
+  int channels;
+};
+
+constexpr StaticCodec kStaticCodecs[] = {
+    {0, "pcmu", 8000U, 0},
+    {8, "pcma", 8000U, 0},
+    {9, "g722", 8000U, 0},
+    {18, "g729", 8000U, 0},
+};
+
+const StaticCodec* find_static_codec(int payload_type) {
+  for (const StaticCodec& codec : kStaticCodecs) {
+    if (codec.payload_type == payload_type) return &codec;
+  }
+  return nullptr;
+}
+
+const SdpRtpMap* find_rtpmap(const std::vector<SdpRtpMap>& maps,
+                             int payload_type) {
+  for (const SdpRtpMap& map : maps) {
+    if (map.payload_type == payload_type) return &map;
+  }
+  return nullptr;
+}
+
+bool effective_codec(const SdpMediaDescription& media, int payload_type,
+                     std::string* encoding, std::uint32_t* clock_rate,
+                     int* channels) {
+  const SdpRtpMap* map = find_rtpmap(media.rtpmaps, payload_type);
+  if (map != nullptr) {
+    *encoding = map->encoding;
+    *clock_rate = map->clock_rate;
+    *channels = map->channels;
+    return true;
+  }
+  const StaticCodec* static_codec = find_static_codec(payload_type);
+  if (static_codec != nullptr) {
+    *encoding = static_codec->encoding;
+    *clock_rate = static_codec->clock_rate;
+    *channels = static_codec->channels;
+    return true;
+  }
+  return false;
 }
 
 Result<std::string> parse_connection_address(std::string_view value) {
@@ -185,6 +249,138 @@ Result<SdpFingerprint> parse_sdp_fingerprint(std::string_view value) {
   return result;
 }
 
+Result<SdpIceCandidate> parse_sdp_candidate(std::string_view value) {
+  const std::vector<std::string_view> tokens = split_tokens(trim(value));
+  if (tokens.size() < 8U) {
+    return invalid_error(__func__, "candidate needs at least 8 fields");
+  }
+  SdpIceCandidate candidate;
+  candidate.foundation = std::string(tokens[0]);
+  if (candidate.foundation.empty()) {
+    return invalid_error(__func__, "candidate foundation is empty");
+  }
+  std::uint32_t component = 0U;
+  if (!parse_u32(tokens[1], &component) || component == 0U ||
+      component > 256U) {
+    return invalid_error(__func__, "invalid candidate component");
+  }
+  candidate.component = component;
+  candidate.transport = lower_ascii(tokens[2]);
+  if (candidate.transport != "udp" && candidate.transport != "tcp") {
+    return invalid_error(__func__, "invalid candidate transport");
+  }
+  if (!parse_u32(tokens[3], &candidate.priority)) {
+    return invalid_error(__func__, "invalid candidate priority");
+  }
+  candidate.address = std::string(tokens[4]);
+  if (candidate.address.empty()) {
+    return invalid_error(__func__, "candidate address is empty");
+  }
+  std::uint32_t port = 0U;
+  if (!parse_u32(tokens[5], &port) || port > 65535U) {
+    return invalid_error(__func__, "invalid candidate port");
+  }
+  candidate.port = static_cast<std::uint16_t>(port);
+  if (lower_ascii(tokens[6]) != "typ") {
+    return invalid_error(__func__, "candidate missing typ");
+  }
+  candidate.type = lower_ascii(tokens[7]);
+  if (candidate.type != "host" && candidate.type != "srflx" &&
+      candidate.type != "prflx" && candidate.type != "relay") {
+    return invalid_error(__func__, "invalid candidate type");
+  }
+  std::size_t index = 8U;
+  while (index < tokens.size()) {
+    if (index + 1U >= tokens.size()) {
+      return invalid_error(__func__, "candidate extension key without value");
+    }
+    const std::string key = lower_ascii(tokens[index]);
+    const std::string_view extension = tokens[index + 1U];
+    if (key == "raddr") {
+      candidate.related_address = std::string(extension);
+    } else if (key == "rport") {
+      std::uint32_t related_port = 0U;
+      if (!parse_u32(extension, &related_port) || related_port > 65535U) {
+        return invalid_error(__func__, "invalid candidate rport");
+      }
+      candidate.related_port = static_cast<std::uint16_t>(related_port);
+    } else if (key == "tcptype") {
+      candidate.tcptype = lower_ascii(extension);
+    }
+    index += 2U;
+  }
+  return candidate;
+}
+
+std::string encode_sdp_candidate(const SdpIceCandidate& candidate) {
+  std::string out = candidate.foundation + " " +
+                    std::to_string(candidate.component) + " " +
+                    (candidate.transport.empty()
+                         ? std::string("udp")
+                         : lower_ascii(candidate.transport)) +
+                    " " + std::to_string(candidate.priority) + " " +
+                    candidate.address + " " + std::to_string(candidate.port) +
+                    " typ " +
+                    (candidate.type.empty() ? std::string("host")
+                                            : lower_ascii(candidate.type));
+  if (!candidate.related_address.empty()) {
+    out += " raddr " + candidate.related_address;
+    if (candidate.related_port != 0U) {
+      out += " rport " + std::to_string(candidate.related_port);
+    }
+  }
+  if (!candidate.tcptype.empty()) {
+    out += " tcptype " + lower_ascii(candidate.tcptype);
+  }
+  return out;
+}
+
+Result<SdpRtpMap> parse_sdp_rtpmap(std::string_view value) {
+  const std::vector<std::string_view> tokens = split_tokens(trim(value));
+  if (tokens.size() != 2U) {
+    return invalid_error(__func__, "rtpmap needs payload type and codec");
+  }
+  std::uint32_t payload_type = 0U;
+  if (!parse_u32(tokens[0], &payload_type) || payload_type > 127U) {
+    return invalid_error(__func__, "invalid rtpmap payload type");
+  }
+  SdpRtpMap map;
+  map.payload_type = static_cast<int>(payload_type);
+  const std::string_view codec = tokens[1];
+  const std::size_t first_slash = codec.find('/');
+  if (first_slash == std::string_view::npos) {
+    return invalid_error(__func__, "rtpmap needs encoding/clock");
+  }
+  map.encoding = std::string(codec.substr(0U, first_slash));
+  if (map.encoding.empty()) {
+    return invalid_error(__func__, "rtpmap encoding is empty");
+  }
+  const std::size_t second_slash = codec.find('/', first_slash + 1U);
+  const std::string_view clock =
+      second_slash == std::string_view::npos
+          ? codec.substr(first_slash + 1U)
+          : codec.substr(first_slash + 1U, second_slash - first_slash - 1U);
+  if (!parse_u32(clock, &map.clock_rate) || map.clock_rate == 0U) {
+    return invalid_error(__func__, "invalid rtpmap clock rate");
+  }
+  if (second_slash != std::string_view::npos) {
+    std::uint32_t channels = 0U;
+    if (!parse_u32(codec.substr(second_slash + 1U), &channels) ||
+        channels == 0U) {
+      return invalid_error(__func__, "invalid rtpmap channels");
+    }
+    map.channels = static_cast<int>(channels);
+  }
+  return map;
+}
+
+std::string encode_sdp_rtpmap(const SdpRtpMap& map) {
+  std::string out = std::to_string(map.payload_type) + " " + map.encoding +
+                    "/" + std::to_string(map.clock_rate);
+  if (map.channels > 0) out += "/" + std::to_string(map.channels);
+  return out;
+}
+
 Result<SdpDescription> parse_sdp(std::string_view sdp) {
   SdpDescription parsed;
   bool version_seen = false;
@@ -240,6 +436,13 @@ Result<SdpDescription> parse_sdp(std::string_view sdp) {
       constexpr std::string_view kFingerprint = "fingerprint:";
       constexpr std::string_view kSetup = "setup:";
       constexpr std::string_view kMid = "mid:";
+      constexpr std::string_view kIceUfrag = "ice-ufrag:";
+      constexpr std::string_view kIcePwd = "ice-pwd:";
+      constexpr std::string_view kGroup = "group:";
+      constexpr std::string_view kRtpmap = "rtpmap:";
+      constexpr std::string_view kFmtp = "fmtp:";
+      constexpr std::string_view kRtcpFb = "rtcp-fb:";
+      constexpr std::string_view kCandidate = "candidate:";
       if (value.substr(0U, kFingerprint.size()) == kFingerprint) {
         auto fingerprint =
             parse_sdp_fingerprint(value.substr(kFingerprint.size()));
@@ -265,6 +468,86 @@ Result<SdpDescription> parse_sdp(std::string_view sdp) {
         }
         parsed.media.back().mid =
             std::string(trim(value.substr(kMid.size())));
+      } else if (value.substr(0U, kIceUfrag.size()) == kIceUfrag) {
+        std::string ufrag(trim(value.substr(kIceUfrag.size())));
+        if (ufrag.empty()) {
+          return invalid_error(__func__, "SDP ice-ufrag is empty");
+        }
+        if (parsed.media.empty()) {
+          parsed.ice_ufrag = std::move(ufrag);
+        } else {
+          parsed.media.back().ice_ufrag = std::move(ufrag);
+        }
+      } else if (value.substr(0U, kIcePwd.size()) == kIcePwd) {
+        std::string pwd(trim(value.substr(kIcePwd.size())));
+        if (pwd.empty()) {
+          return invalid_error(__func__, "SDP ice-pwd is empty");
+        }
+        if (parsed.media.empty()) {
+          parsed.ice_pwd = std::move(pwd);
+        } else {
+          parsed.media.back().ice_pwd = std::move(pwd);
+        }
+      } else if (value.substr(0U, kGroup.size()) == kGroup) {
+        const std::vector<std::string_view> tokens =
+            split_tokens(value.substr(kGroup.size()));
+        if (tokens.empty()) {
+          return invalid_error(__func__, "SDP group attribute is empty");
+        }
+        if (lower_ascii(tokens[0]) == "bundle") {
+          if (tokens.size() < 2U) {
+            return invalid_error(__func__, "BUNDLE group needs at least one mid");
+          }
+          for (std::size_t i = 1U; i < tokens.size(); ++i) {
+            parsed.bundle.emplace_back(tokens[i]);
+          }
+        }
+        // Other group semantics (e.g. LS) are ignored.
+      } else if (value.substr(0U, kRtpmap.size()) == kRtpmap) {
+        auto map = parse_sdp_rtpmap(value.substr(kRtpmap.size()));
+        if (!map) return map.error();
+        if (parsed.media.empty()) {
+          parsed.rtpmaps.push_back(std::move(map).take());
+        } else {
+          parsed.media.back().rtpmaps.push_back(std::move(map).take());
+        }
+      } else if (value.substr(0U, kFmtp.size()) == kFmtp) {
+        std::string entry(trim(value.substr(kFmtp.size())));
+        if (entry.empty()) {
+          return invalid_error(__func__, "SDP fmtp is empty");
+        }
+        if (parsed.media.empty()) {
+          parsed.fmtp.push_back(std::move(entry));
+        } else {
+          parsed.media.back().fmtp.push_back(std::move(entry));
+        }
+      } else if (value.substr(0U, kRtcpFb.size()) == kRtcpFb) {
+        std::string entry(trim(value.substr(kRtcpFb.size())));
+        if (entry.empty()) {
+          return invalid_error(__func__, "SDP rtcp-fb is empty");
+        }
+        if (parsed.media.empty()) {
+          parsed.rtcp_fb.push_back(std::move(entry));
+        } else {
+          parsed.media.back().rtcp_fb.push_back(std::move(entry));
+        }
+      } else if (value.substr(0U, kCandidate.size()) == kCandidate) {
+        if (parsed.media.empty()) {
+          return invalid_error(__func__,
+                               "SDP candidate appears before any media");
+        }
+        auto candidate = parse_sdp_candidate(value.substr(kCandidate.size()));
+        if (!candidate) return candidate.error();
+        parsed.media.back().candidates.push_back(std::move(candidate).take());
+      } else if (value == "rtcp-mux") {
+        if (!parsed.media.empty()) parsed.media.back().rtcp_mux = true;
+      } else if (value == "sendrecv" || value == "sendonly" ||
+                 value == "recvonly" || value == "inactive") {
+        if (parsed.media.empty()) {
+          parsed.direction = std::string(value);
+        } else {
+          parsed.media.back().direction = std::string(value);
+        }
       }
     }
   }
@@ -292,6 +575,19 @@ std::string encode_sdp(const SdpDescription& sdp) {
                                ? std::string_view("127.0.0.1")
                                : std::string_view(sdp.connection_address)));
   add_line("t=0 0");
+  if (!sdp.bundle.empty()) {
+    add_line("a=group:BUNDLE " + join_formats(sdp.bundle));
+  }
+  if (!sdp.ice_ufrag.empty()) add_line("a=ice-ufrag:" + sdp.ice_ufrag);
+  if (!sdp.ice_pwd.empty()) add_line("a=ice-pwd:" + sdp.ice_pwd);
+  if (!sdp.direction.empty()) add_line("a=" + sdp.direction);
+  for (const SdpRtpMap& map : sdp.rtpmaps) {
+    add_line("a=rtpmap:" + encode_sdp_rtpmap(map));
+  }
+  for (const std::string& entry : sdp.fmtp) add_line("a=fmtp:" + entry);
+  for (const std::string& entry : sdp.rtcp_fb) {
+    add_line("a=rtcp-fb:" + entry);
+  }
   if (sdp.fingerprint.has_value()) {
     add_line("a=fingerprint:" + sdp.fingerprint->algorithm + " " +
              sdp.fingerprint->value);
@@ -310,6 +606,24 @@ std::string encode_sdp(const SdpDescription& sdp) {
       add_line(connection_line(media.connection_address));
     }
     if (!media.mid.empty()) add_line("a=mid:" + media.mid);
+    if (!media.ice_ufrag.empty()) {
+      add_line("a=ice-ufrag:" + media.ice_ufrag);
+    }
+    if (!media.ice_pwd.empty()) add_line("a=ice-pwd:" + media.ice_pwd);
+    if (media.rtcp_mux) add_line("a=rtcp-mux");
+    if (!media.direction.empty()) add_line("a=" + media.direction);
+    for (const SdpRtpMap& map : media.rtpmaps) {
+      add_line("a=rtpmap:" + encode_sdp_rtpmap(map));
+    }
+    for (const std::string& entry : media.fmtp) {
+      add_line("a=fmtp:" + entry);
+    }
+    for (const std::string& entry : media.rtcp_fb) {
+      add_line("a=rtcp-fb:" + entry);
+    }
+    for (const SdpIceCandidate& candidate : media.candidates) {
+      add_line("a=candidate:" + encode_sdp_candidate(candidate));
+    }
     if (media.setup.has_value()) {
       add_line(std::string("a=setup:") + sdp_setup_name(*media.setup));
     }
@@ -319,6 +633,61 @@ std::string encode_sdp(const SdpDescription& sdp) {
     }
   }
   return out;
+}
+
+Result<SdpCodecMatch> sdp_negotiate_codec(
+    const SdpMediaDescription& local, const SdpMediaDescription& remote) {
+  for (const std::string& format : local.formats) {
+    std::uint32_t payload_type = 0U;
+    if (!parse_u32(format, &payload_type) || payload_type > 127U) continue;
+    if (std::find(remote.formats.begin(), remote.formats.end(), format) ==
+        remote.formats.end()) {
+      continue;
+    }
+    std::string local_encoding;
+    std::string remote_encoding;
+    std::uint32_t local_clock = 0U;
+    std::uint32_t remote_clock = 0U;
+    int local_channels = 0;
+    int remote_channels = 0;
+    if (!effective_codec(local, static_cast<int>(payload_type),
+                         &local_encoding, &local_clock, &local_channels) ||
+        !effective_codec(remote, static_cast<int>(payload_type),
+                         &remote_encoding, &remote_clock, &remote_channels)) {
+      continue;
+    }
+    if (lower_ascii(local_encoding) != lower_ascii(remote_encoding) ||
+        local_clock != remote_clock ||
+        effective_channels(local_channels) != effective_channels(remote_channels)) {
+      continue;
+    }
+    SdpCodecMatch match;
+    match.payload_type = static_cast<int>(payload_type);
+    match.encoding = local_encoding;
+    match.clock_rate = local_clock;
+    match.channels = local_channels;
+    return match;
+  }
+  return Error(ErrorCode::kNotFound, "SDP: no common codec");
+}
+
+Result<std::string> sdp_bundle_mid(const SdpDescription& sdp) {
+  if (sdp.bundle.empty()) {
+    return Error(ErrorCode::kNotFound, "SDP: no a=group:BUNDLE");
+  }
+  for (const std::string& mid : sdp.bundle) {
+    bool found = false;
+    for (const SdpMediaDescription& media : sdp.media) {
+      if (media.mid == mid) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return invalid_error(__func__, "BUNDLE references unknown mid: " + mid);
+    }
+  }
+  return sdp.bundle.front();
 }
 
 }  // namespace apparch::platform
