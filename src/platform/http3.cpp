@@ -1057,7 +1057,11 @@ Result<Http3ServerSession> Http3ServerSession::create(
   auto payload = http3_encode_settings(settings_values);
   if (!payload) return payload.error();
   settings.payload = std::move(payload.value());
-  auto control = http3_encode_control_stream({std::move(settings)});
+  // Named vector avoids a GCC 15/16 -Wfree-nonheap-object false positive on
+  // the temporary std::vector<Http3Frame> initializer-list argument.
+  std::vector<Http3Frame> control_frames;
+  control_frames.push_back(std::move(settings));
+  auto control = http3_encode_control_stream(control_frames);
   if (!control) return control.error();
   auto sent =
       impl.connection.send_stream(Impl::kServerControlStreamId, control.value(),
