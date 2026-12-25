@@ -225,3 +225,240 @@ APPARCH_TEST_CASE("DTLS-SRTP exporter material splits into client and server key
                      std::string(59U, '\0'), true)
                      .ok());
 }
+
+namespace {
+
+using apparch::platform::SrtpSuite;
+
+SrtpContext::SessionKeys rfc7714_session_keys() {
+  SrtpContext::SessionKeys session;
+  const std::string key = from_hex("000102030405060708090A0B0C0D0E0F");
+  const std::string salt = from_hex("517569642070726F2071756F");
+  for (std::size_t i = 0U; i < 16U; ++i) {
+    session.rtp_cipher[i] = static_cast<std::uint8_t>(key[i]);
+    session.rtcp_cipher[i] = static_cast<std::uint8_t>(key[i]);
+  }
+  for (std::size_t i = 0U; i < 12U; ++i) {
+    session.rtp_salt[i] = static_cast<std::uint8_t>(salt[i]);
+    session.rtcp_salt[i] = static_cast<std::uint8_t>(salt[i]);
+  }
+  return session;
+}
+
+std::string srtp_to_hex(std::string_view text) {
+  return hex_bytes(reinterpret_cast<const std::uint8_t*>(text.data()),
+                   text.size());
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("SRTP-GCM KDF and suite metadata match RFC 7714 parameters") {
+  APPARCH_CHECK_EQ(apparch::platform::srtp_suite_profile_id(SrtpSuite::kAes128CmSha1_80),
+                   static_cast<std::uint16_t>(0x0001U));
+  APPARCH_CHECK_EQ(apparch::platform::srtp_suite_profile_id(SrtpSuite::kAeadAes128Gcm),
+                   static_cast<std::uint16_t>(0x0007U));
+  APPARCH_CHECK_EQ(apparch::platform::srtp_suite_exporter_bytes(SrtpSuite::kAes128CmSha1_80),
+                   std::size_t{60});
+  APPARCH_CHECK_EQ(apparch::platform::srtp_suite_exporter_bytes(SrtpSuite::kAeadAes128Gcm),
+                   std::size_t{56});
+  APPARCH_CHECK_EQ(apparch::platform::srtp_suite_master_salt_bytes(SrtpSuite::kAeadAes128Gcm),
+                   std::size_t{12});
+  auto mapped = apparch::platform::srtp_suite_from_profile_id(0x0007U);
+  APPARCH_CHECK(mapped.ok());
+  if (mapped.ok()) APPARCH_CHECK(mapped.value() == SrtpSuite::kAeadAes128Gcm);
+  APPARCH_CHECK(!apparch::platform::srtp_suite_from_profile_id(0x0002U).ok());
+  APPARCH_CHECK(std::string(apparch::platform::srtp_suite_openssl_name(
+                    SrtpSuite::kAeadAes128Gcm)) == "SRTP_AEAD_AES_128_GCM");
+
+  // Master key 00..0f with 12-byte master salt "Quid pro quo", zero-extended
+  // to the 14-byte PRF salt slot (libsrtp-compatible AES-CM KDF); expected
+  // first AES-128-ECB blocks computed with OpenSSL.
+  SrtpKeys keys;
+  const std::string mk = from_hex("000102030405060708090A0B0C0D0E0F");
+  const std::string ms = from_hex("517569642070726F2071756F");
+  for (std::size_t i = 0U; i < 16U; ++i) {
+    keys.master_key[i] = static_cast<std::uint8_t>(mk[i]);
+  }
+  for (std::size_t i = 0U; i < 12U; ++i) {
+    keys.master_salt[i] = static_cast<std::uint8_t>(ms[i]);
+  }
+  SrtpContext context(keys, SrtpSuite::kAeadAes128Gcm);
+  APPARCH_CHECK(context.suite() == SrtpSuite::kAeadAes128Gcm);
+  const auto& session = context.session_keys();
+  APPARCH_CHECK_EQ(srtp_to_hex(std::string_view(
+                       reinterpret_cast<const char*>(session.rtp_cipher.data()), 16U)),
+                   std::string("B1BB5EE1803C7CB022C25343FEB23261"));
+  APPARCH_CHECK_EQ(srtp_to_hex(std::string_view(
+                       reinterpret_cast<const char*>(session.rtp_salt.data()), 12U)),
+                   std::string("52FA33DCDDD7C677E513CE75"));
+  APPARCH_CHECK_EQ(srtp_to_hex(std::string_view(
+                       reinterpret_cast<const char*>(session.rtcp_cipher.data()), 16U)),
+                   std::string("02657506D1E93C6639357FB793C2B082"));
+  APPARCH_CHECK_EQ(srtp_to_hex(std::string_view(
+                       reinterpret_cast<const char*>(session.rtcp_salt.data()), 12U)),
+                   std::string("6F09033E2235E99CC6537C7A"));
+  APPARCH_CHECK_EQ(hex_bytes(session.rtp_auth.data(), session.rtp_auth.size()),
+                   std::string(40U, '0'));
+
+  // GCM DTLS-SRTP exporter layout: 16+16+12+12 = 56 bytes.
+  std::string material(56U, '\0');
+  for (std::size_t i = 0U; i < material.size(); ++i) {
+    material[i] = static_cast<char>(i + 1U);
+  }
+  auto client = apparch::platform::srtp_keys_from_exporter(
+      material, true, SrtpSuite::kAeadAes128Gcm);
+  auto server = apparch::platform::srtp_keys_from_exporter(
+      material, false, SrtpSuite::kAeadAes128Gcm);
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(server.ok());
+  if (client.ok() && server.ok()) {
+    APPARCH_CHECK_EQ(hex_bytes(client.value().master_key.data(), 16U),
+                     std::string("0102030405060708090A0B0C0D0E0F10"));
+    APPARCH_CHECK_EQ(hex_bytes(server.value().master_key.data(), 16U),
+                     std::string("1112131415161718191A1B1C1D1E1F20"));
+    APPARCH_CHECK_EQ(hex_bytes(client.value().master_salt.data(), 14U),
+                     std::string("2122232425262728292A2B2C0000"));
+    APPARCH_CHECK_EQ(hex_bytes(server.value().master_salt.data(), 14U),
+                     std::string("2D2E2F3031323334353637380000"));
+  }
+  APPARCH_CHECK(!apparch::platform::srtp_keys_from_exporter(
+                     std::string(55U, '\0'), true, SrtpSuite::kAeadAes128Gcm)
+                     .ok());
+}
+
+APPARCH_TEST_CASE("SRTP-GCM matches RFC 7714 section 16 SRTP vector") {
+  SrtpContext sender =
+      SrtpContext::from_session_keys(SrtpSuite::kAeadAes128Gcm, rfc7714_session_keys());
+  SrtpContext receiver =
+      SrtpContext::from_session_keys(SrtpSuite::kAeadAes128Gcm, rfc7714_session_keys());
+  const std::string rtp = from_hex(
+      "8040F17B8041F8D35501A0B2"
+      "47616C6C696120657374206F6D6E6973"
+      "2064697669736120696E207061727465"
+      "732074726573");
+  const std::string expected_srtp = from_hex(
+      "8040F17B8041F8D35501A0B2"
+      "F24DE3A3FB34DE6CACBA861C9D7E4BCA"
+      "BE633BD50D294E6F42A5F47A51C7D19B"
+      "36DE3ADF8833"
+      "899D7F27BEB16A9152CF765EE4390CCE");
+  auto srtp = sender.protect_rtp(rtp);
+  APPARCH_CHECK(srtp.ok());
+  if (!srtp.ok()) return;
+  APPARCH_CHECK_EQ(srtp.value(), expected_srtp);
+
+  // Tampering must fail without poisoning the replay window.
+  std::string tampered = srtp.value();
+  tampered[20] ^= 0x01;
+  APPARCH_CHECK(!receiver.unprotect_rtp(tampered).ok());
+  auto plain = receiver.unprotect_rtp(srtp.value());
+  APPARCH_CHECK(plain.ok());
+  if (plain.ok()) APPARCH_CHECK_EQ(plain.value(), rtp);
+  APPARCH_CHECK(!receiver.unprotect_rtp(srtp.value()).ok());  // replay
+
+  // Empty payload is permitted by RFC 7714 (16-byte tag only).
+  const std::string header_only = from_hex("804000018041F8D35501A0B2");
+  auto enc_empty = sender.protect_rtp(header_only);
+  APPARCH_CHECK(enc_empty.ok());
+  if (enc_empty.ok()) {
+    APPARCH_CHECK_EQ(enc_empty.value().size(), header_only.size() + 16U);
+    auto dec_empty = receiver.unprotect_rtp(enc_empty.value());
+    APPARCH_CHECK(dec_empty.ok());
+    if (dec_empty.ok()) APPARCH_CHECK_EQ(dec_empty.value(), header_only);
+  }
+}
+
+APPARCH_TEST_CASE("SRTCP-GCM matches RFC 7714 section 17 E=1 and E=0 vectors") {
+  const std::string rtcp = from_hex(
+      "81C8000D4D617273"
+      "4E5450314E545032525450200000042A"
+      "0000E9304C756E61DEADBEEFDEADBEEF"
+      "DEADBEEFDEADBEEFDEADBEEF");
+  const std::string expected_encrypted = from_hex(
+      "81C8000D4D617273"
+      "63E94885DCDAB67CA727D7662F6B7E99"
+      "7FF5C0F76C06F32DC676A5F1730D6FDA"
+      "4CE09B4686303DED0BB9275B"
+      "C84AA45896CF4D2FC5ABF87245D9EADE"
+      "800005D4");
+  const std::string expected_auth_only = from_hex(
+      srtp_to_hex(rtcp) +
+      "841DD9683DD78EC92AE58790125F62B3"
+      "000005D4");
+
+  SrtpContext enc_sender =
+      SrtpContext::from_session_keys(SrtpSuite::kAeadAes128Gcm, rfc7714_session_keys());
+  SrtpContext auth_sender =
+      SrtpContext::from_session_keys(SrtpSuite::kAeadAes128Gcm, rfc7714_session_keys());
+  SrtpContext receiver =
+      SrtpContext::from_session_keys(SrtpSuite::kAeadAes128Gcm, rfc7714_session_keys());
+
+  // Advance the 31-bit SRTCP index to the vector's 0x5D4.
+  for (std::uint32_t i = 0U; i < 0x5D4U; ++i) {
+    APPARCH_CHECK(enc_sender.protect_rtcp(rtcp).ok());
+    APPARCH_CHECK(auth_sender.protect_rtcp(rtcp).ok());
+  }
+  auto enc = enc_sender.protect_rtcp(rtcp);
+  APPARCH_CHECK(enc.ok());
+  if (!enc.ok()) return;
+  APPARCH_CHECK_EQ(enc.value(), expected_encrypted);
+
+  auto dec = receiver.unprotect_rtcp(enc.value());
+  APPARCH_CHECK(dec.ok());
+  if (dec.ok()) APPARCH_CHECK_EQ(dec.value(), rtcp);
+  APPARCH_CHECK(!receiver.unprotect_rtcp(enc.value()).ok());  // replay
+
+  auto auth_only = auth_sender.protect_rtcp(rtcp, false);
+  APPARCH_CHECK(auth_only.ok());
+  if (!auth_only.ok()) return;
+  APPARCH_CHECK_EQ(auth_only.value(), expected_auth_only);
+  // Fresh receiver: the E=1 packet above already used SRTCP index 0x5D4, and
+  // a receiver rejects a second packet with an already-seen index as a replay.
+  SrtpContext auth_receiver =
+      SrtpContext::from_session_keys(SrtpSuite::kAeadAes128Gcm, rfc7714_session_keys());
+  std::string tampered_auth = auth_only.value();
+  tampered_auth[10] ^= 0x02;  // auth-only body is AAD; flipping a bit fails tag check
+  APPARCH_CHECK(!auth_receiver.unprotect_rtcp(tampered_auth).ok());
+  auto dec_auth = auth_receiver.unprotect_rtcp(auth_only.value());
+  APPARCH_CHECK(dec_auth.ok());
+  if (dec_auth.ok()) APPARCH_CHECK_EQ(dec_auth.value(), rtcp);
+  APPARCH_CHECK(!auth_receiver.unprotect_rtcp(auth_only.value()).ok());
+
+  // AES-CM suite does not accept E=0 auth-only requests.
+  SrtpContext cm_sender(rfc_master_keys());
+  APPARCH_CHECK(!cm_sender.protect_rtcp(rtcp, false).ok());
+}
+
+APPARCH_TEST_CASE("SRTP-GCM rejects cross-suite packets and handles rollover") {
+  const SrtpKeys keys = rfc_master_keys();
+  SrtpContext cm_sender(keys);
+  SrtpContext gcm_sender(keys, SrtpSuite::kAeadAes128Gcm);
+  SrtpContext gcm_receiver(keys, SrtpSuite::kAeadAes128Gcm);
+  SrtpContext cm_receiver(keys);
+
+  const std::uint16_t sequences[] = {0xFFFEU, 0xFFFFU, 0x0000U, 0x0001U};
+  for (std::uint16_t sequence : sequences) {
+    auto wire = apparch::platform::encode_rtp(
+        sample_packet(sequence, 0x42U, "gcm-rollover"));
+    APPARCH_CHECK(wire.ok());
+    if (!wire.ok()) return;
+    auto srtp = gcm_sender.protect_rtp(wire.value());
+    APPARCH_CHECK(srtp.ok());
+    if (!srtp.ok()) return;
+    APPARCH_CHECK_EQ(srtp.value().size(), wire.value().size() + 16U);
+    auto plain = gcm_receiver.unprotect_rtp(srtp.value());
+    APPARCH_CHECK(plain.ok());
+    if (plain.ok()) APPARCH_CHECK_EQ(plain.value(), wire.value());
+  }
+
+  auto cm_wire = apparch::platform::encode_rtp(sample_packet(5U, 0x99U, "cm"));
+  auto gcm_wire = apparch::platform::encode_rtp(sample_packet(6U, 0x99U, "gcm"));
+  APPARCH_CHECK(cm_wire.ok() && gcm_wire.ok());
+  if (!cm_wire.ok() || !gcm_wire.ok()) return;
+  auto cm_protected = cm_sender.protect_rtp(cm_wire.value());
+  auto gcm_protected = gcm_sender.protect_rtp(gcm_wire.value());
+  APPARCH_CHECK(cm_protected.ok() && gcm_protected.ok());
+  if (!cm_protected.ok() || !gcm_protected.ok()) return;
+  APPARCH_CHECK(!cm_receiver.unprotect_rtp(gcm_protected.value()).ok());
+  APPARCH_CHECK(!gcm_receiver.unprotect_rtp(cm_protected.value()).ok());
+}

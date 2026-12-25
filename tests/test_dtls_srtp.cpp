@@ -300,3 +300,164 @@ APPARCH_TEST_CASE("DTLS-SRTP rejects ambiguous actpass roles") {
       options.dtls);
   APPARCH_CHECK(!negotiated.ok());
 }
+
+namespace {
+
+using apparch::platform::SrtpContext;
+using apparch::platform::SrtpSuite;
+
+DtlsOptions srtp_test_dtls_options() {
+  DtlsOptions options = test_dtls_options();
+  options.handshake_timeout_ms = 3000;
+  return options;
+}
+
+bool run_dtls_srtp_pair(const std::vector<SrtpSuite>& server_suites,
+                        const std::vector<SrtpSuite>& client_suites,
+                        DtlsSrtpSession* server_out,
+                        DtlsSrtpSession* client_out) {
+  auto server_socket_result = UdpSocket::bind({"127.0.0.1", 0U});
+  auto client_socket_result = UdpSocket::bind({"127.0.0.1", 0U});
+  if (!server_socket_result.ok() || !client_socket_result.ok()) return false;
+  auto server_socket = std::move(server_socket_result).take();
+  auto client_socket = std::move(client_socket_result).take();
+
+  DtlsSrtpOptions offer_options;
+  offer_options.dtls = srtp_test_dtls_options();
+  auto offer = apparch::platform::dtls_srtp_make_offer(offer_options);
+  if (!offer.ok()) return false;
+  DtlsSrtpOptions answer_options;
+  answer_options.dtls = offer_options.dtls;
+  auto answer =
+      apparch::platform::dtls_srtp_make_answer(offer.value(), answer_options);
+  if (!answer.ok()) return false;
+
+  std::atomic<bool> server_ok{false};
+  std::thread server([&] {
+    auto negotiated = apparch::platform::dtls_srtp_handshake(
+        *server_socket, Endpoint{}, offer.value(), answer.value(),
+        offer_options.dtls, server_suites);
+    if (!negotiated.ok()) return;
+    *server_out = std::move(negotiated).take();
+    server_ok = true;
+  });
+
+  auto negotiated = apparch::platform::dtls_srtp_handshake(
+      *client_socket, Endpoint{"127.0.0.1", server_socket->port()},
+      answer.value(), offer.value(), answer_options.dtls, client_suites);
+  bool client_ok = false;
+  if (negotiated.ok()) {
+    *client_out = std::move(negotiated).take();
+    client_ok = true;
+  }
+  server.join();
+  return server_ok.load() && client_ok;
+}
+
+void check_srtp_suite_traffic(const DtlsSrtpSession& sender,
+                              const DtlsSrtpSession& receiver) {
+  APPARCH_CHECK_EQ(sender.suite, receiver.suite);
+  SrtpContext protect(sender.send_keys, sender.suite);
+  SrtpContext unprotect(receiver.receive_keys, receiver.suite);
+  APPARCH_CHECK(protect.suite() == sender.suite);
+
+  apparch::platform::RtpPacket packet;
+  packet.payload_type = 96U;
+  packet.sequence = 77U;
+  packet.ssrc = 0x11223344U;
+  packet.payload = "gcm-suite-media";
+  auto wire = apparch::platform::encode_rtp(packet);
+  APPARCH_CHECK(wire.ok());
+  if (!wire.ok()) return;
+  auto protected_rtp = protect.protect_rtp(wire.value());
+  APPARCH_CHECK(protected_rtp.ok());
+  if (protected_rtp.ok()) {
+    APPARCH_CHECK(protected_rtp.value() != wire.value());
+    auto plain = unprotect.unprotect_rtp(protected_rtp.value());
+    APPARCH_CHECK(plain.ok());
+    if (plain.ok()) APPARCH_CHECK_EQ(plain.value(), wire.value());
+  }
+
+  apparch::platform::RtcpSenderReport report;
+  report.ssrc = 0x11223344U;
+  report.ntp_timestamp = 0x0102030405060708ULL;
+  report.rtp_timestamp = 90000U;
+  report.packet_count = 3U;
+  report.octet_count = 100U;
+  auto rtcp_wire = apparch::platform::encode_rtcp_sr(report);
+  APPARCH_CHECK(rtcp_wire.ok());
+  if (!rtcp_wire.ok()) return;
+  auto protected_rtcp = protect.protect_rtcp(rtcp_wire.value());
+  APPARCH_CHECK(protected_rtcp.ok());
+  if (protected_rtcp.ok()) {
+    auto plain_rtcp = unprotect.unprotect_rtcp(protected_rtcp.value());
+    APPARCH_CHECK(plain_rtcp.ok());
+    if (plain_rtcp.ok()) APPARCH_CHECK_EQ(plain_rtcp.value(), rtcp_wire.value());
+  }
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("DTLS-SRTP use_srtp negotiates AEAD_AES_128_GCM") {
+  if (!apparch::platform::dtls_available()) return;
+  DtlsSrtpSession server_session;
+  DtlsSrtpSession client_session;
+  const bool ok = run_dtls_srtp_pair(
+      {SrtpSuite::kAeadAes128Gcm, SrtpSuite::kAes128CmSha1_80},
+      {SrtpSuite::kAeadAes128Gcm, SrtpSuite::kAes128CmSha1_80},
+      &server_session, &client_session);
+  APPARCH_CHECK(ok);
+  if (!ok) return;
+  APPARCH_CHECK(server_session.suite == SrtpSuite::kAeadAes128Gcm);
+  APPARCH_CHECK(client_session.suite == SrtpSuite::kAeadAes128Gcm);
+  APPARCH_CHECK_EQ(server_session.dtls.selected_srtp_profile_id(),
+                   static_cast<std::uint16_t>(0x0007U));
+  APPARCH_CHECK_EQ(client_session.dtls.selected_srtp_profile_id(),
+                   static_cast<std::uint16_t>(0x0007U));
+  APPARCH_CHECK_EQ(client_session.dtls.selected_srtp_profile(),
+                   std::string("SRTP_AEAD_AES_128_GCM"));
+  APPARCH_CHECK(client_session.send_keys.master_key ==
+                server_session.receive_keys.master_key);
+  APPARCH_CHECK(client_session.send_keys.master_salt ==
+                server_session.receive_keys.master_salt);
+  check_srtp_suite_traffic(client_session, server_session);
+  check_srtp_suite_traffic(server_session, client_session);
+}
+
+APPARCH_TEST_CASE("DTLS-SRTP use_srtp defaults to CM and falls back on overlap") {
+  if (!apparch::platform::dtls_available()) return;
+  DtlsSrtpSession server_default;
+  DtlsSrtpSession client_default;
+  const bool default_ok = run_dtls_srtp_pair({}, {}, &server_default, &client_default);
+  APPARCH_CHECK(default_ok);
+  if (default_ok) {
+    APPARCH_CHECK(server_default.suite == SrtpSuite::kAes128CmSha1_80);
+    APPARCH_CHECK(client_default.suite == SrtpSuite::kAes128CmSha1_80);
+    APPARCH_CHECK_EQ(server_default.dtls.selected_srtp_profile_id(),
+                     static_cast<std::uint16_t>(0x0001U));
+    check_srtp_suite_traffic(client_default, server_default);
+  }
+
+  DtlsSrtpSession server_cm;
+  DtlsSrtpSession client_pref_gcm;
+  const bool overlap_ok = run_dtls_srtp_pair(
+      {SrtpSuite::kAes128CmSha1_80},
+      {SrtpSuite::kAeadAes128Gcm, SrtpSuite::kAes128CmSha1_80},
+      &server_cm, &client_pref_gcm);
+  APPARCH_CHECK(overlap_ok);
+  if (overlap_ok) {
+    APPARCH_CHECK(server_cm.suite == SrtpSuite::kAes128CmSha1_80);
+    APPARCH_CHECK(client_pref_gcm.suite == SrtpSuite::kAes128CmSha1_80);
+    check_srtp_suite_traffic(client_pref_gcm, server_cm);
+  }
+}
+
+APPARCH_TEST_CASE("DTLS-SRTP use_srtp rejects disjoint profile sets") {
+  if (!apparch::platform::dtls_available()) return;
+  DtlsSrtpSession server_session;
+  DtlsSrtpSession client_session;
+  const bool ok = run_dtls_srtp_pair({SrtpSuite::kAes128CmSha1_80},
+                                     {SrtpSuite::kAeadAes128Gcm},
+                                     &server_session, &client_session);
+  APPARCH_CHECK(!ok);
+}

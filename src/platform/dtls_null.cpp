@@ -47,6 +47,10 @@ foundation::Result<std::string>
 DtlsSession::peer_certificate_fingerprint_sha256() const {
   return unsupported_error();
 }
+std::uint16_t DtlsSession::selected_srtp_profile_id() const noexcept {
+  return 0U;
+}
+std::string DtlsSession::selected_srtp_profile() const { return ""; }
 bool DtlsSession::open() const noexcept { return false; }
 Endpoint DtlsSession::peer() const { return {}; }
 void DtlsSession::close() {}

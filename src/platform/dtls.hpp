@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "foundation/core/result.hpp"
 #include "platform/socket.hpp"
@@ -38,6 +39,12 @@ struct DtlsOptions {
   std::string certificate_pem;
   std::string private_key_pem;
   int handshake_timeout_ms = 5000;
+  // DTLS-SRTP protection profile names in preference order (RFC 5764
+  // use_srtp extension), e.g. "SRTP_AEAD_AES_128_GCM",
+  // "SRTP_AES128_CM_SHA1_80". Empty disables the use_srtp extension. Only
+  // honoured by the OpenSSL backend (returns kNotConfigured if OpenSSL was
+  // compiled without SRTP support).
+  std::vector<std::string> srtp_profiles;
 };
 
 // True when a real DTLS backend was compiled in.
@@ -84,6 +91,13 @@ class DtlsSession final {
   // SHA-256 fingerprint of the peer certificate in "AA:BB:..." form. Returns
   // an error when no peer certificate was presented or the backend is absent.
   foundation::Result<std::string> peer_certificate_fingerprint_sha256() const;
+
+  // DTLS-SRTP profile negotiated via use_srtp (RFC 5764): 0x0001 for
+  // SRTP_AES128_CM_SHA1_80, 0x0007 for SRTP_AEAD_AES_128_GCM. Returns 0 (and
+  // an empty name) when use_srtp was not negotiated or the session is closed.
+  std::uint16_t selected_srtp_profile_id() const noexcept;
+  std::string selected_srtp_profile() const;
+
   bool open() const noexcept;
   Endpoint peer() const;
   void close();

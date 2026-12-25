@@ -7,6 +7,7 @@
 
 #include "foundation/text/aes.hpp"
 #include "foundation/text/checksum.hpp"
+#include "platform/quic_crypto.hpp"
 
 namespace apparch::platform {
 
@@ -52,6 +53,44 @@ void write_be32(std::string* out, std::uint32_t value) {
   out->push_back(static_cast<char>((value >> 16U) & 0xFFU));
   out->push_back(static_cast<char>((value >> 8U) & 0xFFU));
   out->push_back(static_cast<char>(value & 0xFFU));
+}
+
+void write_be32_field(std::uint8_t* dest, std::uint32_t value) {
+  dest[0] = static_cast<std::uint8_t>((value >> 24U) & 0xFFU);
+  dest[1] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
+  dest[2] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+  dest[3] = static_cast<std::uint8_t>(value & 0xFFU);
+}
+
+// RFC 7714 §8.1: IV = (00 00 || SSRC || ROC || SEQ) XOR 12-octet salt.
+std::string gcm_rtp_nonce(const std::array<std::uint8_t, 14>& salt,
+                          std::uint32_t ssrc, std::uint32_t roc,
+                          std::uint16_t seq) {
+  std::uint8_t block[12] = {};
+  write_be32_field(block + 2U, ssrc);
+  write_be32_field(block + 6U, roc);
+  block[10] = static_cast<std::uint8_t>((seq >> 8U) & 0xFFU);
+  block[11] = static_cast<std::uint8_t>(seq & 0xFFU);
+  for (std::size_t i = 0U; i < 12U; ++i) {
+    block[i] = static_cast<std::uint8_t>(block[i] ^ salt[i]);
+  }
+  return std::string(reinterpret_cast<const char*>(block), 12U);
+}
+
+// RFC 7714 §8.2: IV = (00 00 || SSRC || 00 00 || 0|index) XOR 12-octet salt.
+std::string gcm_rtcp_nonce(const std::array<std::uint8_t, 14>& salt,
+                           std::uint32_t ssrc, std::uint32_t index) {
+  std::uint8_t block[12] = {};
+  write_be32_field(block + 2U, ssrc);
+  write_be32_field(block + 8U, index & 0x7FFFFFFFU);
+  for (std::size_t i = 0U; i < 12U; ++i) {
+    block[i] = static_cast<std::uint8_t>(block[i] ^ salt[i]);
+  }
+  return std::string(reinterpret_cast<const char*>(block), 12U);
+}
+
+std::string key_bytes(const std::array<std::uint8_t, 16>& key) {
+  return std::string(reinterpret_cast<const char*>(key.data()), key.size());
 }
 
 // RFC 3711 section 4.3.1 + 4.3.3: PRF_n(k_master, x) is AES-CM with IV =
@@ -166,39 +205,100 @@ class ReplayWindow {
 
 }  // namespace
 
-foundation::Result<SrtpKeys> srtp_keys_from_exporter(std::string_view material,
-                                                     bool client) {
-  // RFC 5764: client_key(16) || server_key(16) || client_salt(14) ||
-  // server_salt(14) = 60 bytes for AES-128-CM + HMAC-SHA1.
-  if (material.size() < 60U) {
-    return invalid(__func__, "DTLS-SRTP exporter material is shorter than 60 bytes");
+std::uint16_t srtp_suite_profile_id(SrtpSuite suite) noexcept {
+  return suite == SrtpSuite::kAeadAes128Gcm ? kSrtpProfileAeadAes128Gcm
+                                            : kSrtpProfileAes128CmSha1_80;
+}
+
+foundation::Result<SrtpSuite> srtp_suite_from_profile_id(std::uint16_t profile_id) {
+  if (profile_id == kSrtpProfileAes128CmSha1_80) {
+    return SrtpSuite::kAes128CmSha1_80;
+  }
+  if (profile_id == kSrtpProfileAeadAes128Gcm) {
+    return SrtpSuite::kAeadAes128Gcm;
+  }
+  return invalid(__func__, "unsupported DTLS-SRTP profile id");
+}
+
+const char* srtp_suite_openssl_name(SrtpSuite suite) noexcept {
+  return suite == SrtpSuite::kAeadAes128Gcm ? "SRTP_AEAD_AES_128_GCM"
+                                            : "SRTP_AES128_CM_SHA1_80";
+}
+
+std::size_t srtp_suite_master_salt_bytes(SrtpSuite suite) noexcept {
+  return suite == SrtpSuite::kAeadAes128Gcm ? kSrtpAeadMasterSaltBytes
+                                            : kSrtpMasterSaltBytes;
+}
+
+std::size_t srtp_suite_exporter_bytes(SrtpSuite suite) noexcept {
+  return suite == SrtpSuite::kAeadAes128Gcm ? 56U : 60U;
+}
+
+foundation::Result<SrtpKeys> srtp_keys_from_exporter(
+    std::string_view material, bool client, SrtpSuite suite) {
+  // RFC 5764 layout: client_key(16) || server_key(16) || client_salt ||
+  // server_salt, where the salt is 14 bytes (CM, 60 total) or 12 bytes
+  // (GCM, 56 total).
+  const std::size_t salt_size = srtp_suite_master_salt_bytes(suite);
+  const std::size_t expected = 32U + 2U * salt_size;
+  if (material.size() < expected) {
+    return invalid(__func__, "DTLS-SRTP exporter material is too short");
   }
   SrtpKeys keys;
   const std::size_t key_offset = client ? 0U : 16U;
-  const std::size_t salt_offset = client ? 32U : 46U;
+  const std::size_t salt_offset =
+      client ? 32U : (32U + salt_size);
   std::memcpy(keys.master_key.data(), material.data() + key_offset, 16U);
-  std::memcpy(keys.master_salt.data(), material.data() + salt_offset, 14U);
+  std::memcpy(keys.master_salt.data(), material.data() + salt_offset,
+              salt_size);
+  if (salt_size < kSrtpMasterSaltBytes) {
+    for (std::size_t i = salt_size; i < keys.master_salt.size(); ++i) {
+      keys.master_salt[i] = 0U;
+    }
+  }
   return keys;
 }
 
 struct SrtpContext::Impl {
-  explicit Impl(const SrtpKeys& keys) {
+  explicit Impl(const SrtpKeys& keys, SrtpSuite suite_value)
+      : suite(suite_value) {
     const Aes128Key key = keys.master_key;
     Aes128 master(key);
     session.rtp_cipher =
         derive_value<kSessionKeyBytes>(master, keys.master_salt, 0x00U);
-    session.rtp_auth =
-        derive_value<kSessionAuthBytes>(master, keys.master_salt, 0x01U);
     session.rtp_salt =
         derive_value<kSessionSaltBytes>(master, keys.master_salt, 0x02U);
     session.rtcp_cipher =
         derive_value<kSessionKeyBytes>(master, keys.master_salt, 0x03U);
-    session.rtcp_auth =
-        derive_value<kSessionAuthBytes>(master, keys.master_salt, 0x04U);
     session.rtcp_salt =
         derive_value<kSessionSaltBytes>(master, keys.master_salt, 0x05U);
+    if (suite == SrtpSuite::kAes128CmSha1_80) {
+      session.rtp_auth =
+          derive_value<kSessionAuthBytes>(master, keys.master_salt, 0x01U);
+      session.rtcp_auth =
+          derive_value<kSessionAuthBytes>(master, keys.master_salt, 0x04U);
+    } else {
+      // GCM session salts are 96 bits; zero the unused trailing bytes.
+      session.rtp_salt[12] = 0U;
+      session.rtp_salt[13] = 0U;
+      session.rtcp_salt[12] = 0U;
+      session.rtcp_salt[13] = 0U;
+    }
   }
 
+  Impl(SrtpSuite suite_value, const SessionKeys& preset)
+      : suite(suite_value), session(preset) {
+    if (suite == SrtpSuite::kAeadAes128Gcm) {
+      session.rtp_salt[12] = 0U;
+      session.rtp_salt[13] = 0U;
+      session.rtcp_salt[12] = 0U;
+      session.rtcp_salt[13] = 0U;
+      session.rtp_auth = {};
+      session.rtcp_auth = {};
+    }
+  }
+
+  SrtpSuite suite = SrtpSuite::kAes128CmSha1_80;
   SessionKeys session;
   Aes128 rtp_cipher{session.rtp_cipher};
   Aes128 rtcp_cipher{session.rtcp_cipher};
@@ -220,16 +320,57 @@ struct SrtpContext::Impl {
 };
 
 SrtpContext::SrtpContext(const SrtpKeys& keys)
-    : impl_(std::make_unique<Impl>(keys)) {}
+    : impl_(std::make_unique<Impl>(keys, SrtpSuite::kAes128CmSha1_80)) {}
+SrtpContext::SrtpContext(const SrtpKeys& keys, SrtpSuite suite)
+    : impl_(std::make_unique<Impl>(keys, suite)) {}
+SrtpContext::SrtpContext(SrtpSuite suite, const SessionKeys& session)
+    : impl_(std::make_unique<Impl>(suite, session)) {}
 SrtpContext::~SrtpContext() = default;
 SrtpContext::SrtpContext(SrtpContext&&) noexcept = default;
 SrtpContext& SrtpContext::operator=(SrtpContext&&) noexcept = default;
+
+SrtpContext SrtpContext::from_session_keys(SrtpSuite suite,
+                                           const SessionKeys& session) {
+  return SrtpContext(suite, session);
+}
+
+SrtpSuite SrtpContext::suite() const noexcept { return impl_->suite; }
 
 const SrtpContext::SessionKeys& SrtpContext::session_keys() const noexcept {
   return impl_->session;
 }
 
 Result<std::string> SrtpContext::protect_rtp(std::string_view rtp) {
+  if (impl_->suite == SrtpSuite::kAeadAes128Gcm) {
+    const std::size_t header = rtp_header_length(rtp);
+    if (header == 0U) return malformed(__func__, "malformed RTP header");
+    if (rtp.size() - header > 0xFFFFU) {
+      return invalid(__func__, "RTP payload is too large for SRTP");
+    }
+    const auto* data = reinterpret_cast<const std::uint8_t*>(rtp.data());
+    const std::uint16_t seq = read_u16(data + 2U);
+    const std::uint32_t ssrc = read_u32(data + 8U);
+
+    if (!impl_->have_send_seq) {
+      impl_->have_send_seq = true;
+      impl_->send_seq = seq;
+    } else if (seq < impl_->send_seq &&
+               static_cast<std::uint16_t>(impl_->send_seq - seq) > 0x8000U) {
+      ++impl_->send_roc;
+    }
+    impl_->send_seq = seq;
+
+    const std::string nonce =
+        gcm_rtp_nonce(impl_->session.rtp_salt, ssrc, impl_->send_roc, seq);
+    auto encrypted = quic_aes128_gcm_encrypt(
+        key_bytes(impl_->session.rtp_cipher), nonce, rtp.substr(0U, header),
+        rtp.substr(header));
+    if (!encrypted) return encrypted.error();
+    std::string out(rtp.substr(0U, header));
+    out.append(encrypted.value());
+    return out;
+  }
+
   const std::size_t header = rtp_header_length(rtp);
   if (header == 0U) return malformed(__func__, "malformed RTP header");
   if (rtp.size() <= header) return invalid(__func__, "RTP payload is empty");
@@ -271,6 +412,46 @@ Result<std::string> SrtpContext::protect_rtp(std::string_view rtp) {
 
 Result<std::string> SrtpContext::unprotect_rtp(std::string_view srtp,
                                                 std::uint32_t roc_hint) {
+  if (impl_->suite == SrtpSuite::kAeadAes128Gcm) {
+    if (srtp.size() < kRtpFixedHeader + kSrtpAeadTagBytes) {
+      return malformed(__func__, "SRTP-GCM packet is too short");
+    }
+    const std::size_t header = rtp_header_length(srtp);
+    if (header == 0U || srtp.size() < header + kSrtpAeadTagBytes) {
+      return malformed(__func__, "malformed SRTP-GCM packet");
+    }
+    const auto* data = reinterpret_cast<const std::uint8_t*>(srtp.data());
+    const std::uint16_t seq = read_u16(data + 2U);
+    const std::uint32_t ssrc = read_u32(data + 8U);
+
+    if (!impl_->have_recv_seq) {
+      impl_->have_recv_seq = true;
+      impl_->recv_roc = roc_hint;
+      impl_->recv_s_l = seq;
+    }
+    const std::uint64_t index =
+        estimate_index(seq, impl_->recv_roc, impl_->recv_s_l);
+    const std::uint32_t roc = static_cast<std::uint32_t>(index >> 16U);
+
+    const std::string nonce =
+        gcm_rtp_nonce(impl_->session.rtp_salt, ssrc, roc, seq);
+    auto plain_payload = quic_aes128_gcm_decrypt(
+        key_bytes(impl_->session.rtp_cipher), nonce, srtp.substr(0U, header),
+        srtp.substr(header));
+    if (!plain_payload) {
+      return malformed(__func__, "SRTP-GCM authentication failure");
+    }
+    if (!impl_->rtp_replay.check_and_set(index)) {
+      return malformed(__func__, "SRTP-GCM replay detected");
+    }
+    impl_->recv_roc = roc;
+    if (index > impl_->recv_s_l) impl_->recv_s_l = seq;
+
+    std::string out(srtp.substr(0U, header));
+    out.append(plain_payload.value());
+    return out;
+  }
+
   if (srtp.size() < kRtpFixedHeader + kSrtpAuthTagBytes) {
     return malformed(__func__, "SRTP packet is too short");
   }
@@ -325,12 +506,49 @@ Result<std::string> SrtpContext::unprotect_rtp(std::string_view srtp,
   return out;
 }
 
-Result<std::string> SrtpContext::protect_rtcp(std::string_view rtcp) {
+Result<std::string> SrtpContext::protect_rtcp(std::string_view rtcp,
+                                               bool encrypt) {
+  if (impl_->suite == SrtpSuite::kAes128CmSha1_80 && !encrypt) {
+    return invalid(__func__,
+                   "auth-only SRTCP (E=0) requires an AEAD suite");
+  }
   if (rtcp.size() < kRtcpCommonHeader + 4U) {
     return malformed(__func__, "RTCP packet is too short");
   }
   const auto* data = reinterpret_cast<const std::uint8_t*>(rtcp.data());
-  const std::uint32_t ssrc = read_u32(data + 4U);  // first packet's SSRC at octet 8? no: octet 4..7 for first RR/SR
+  const std::uint32_t ssrc = read_u32(data + 4U);
+
+  if (impl_->suite == SrtpSuite::kAeadAes128Gcm) {
+    const std::uint32_t index = impl_->send_rtcp_index & 0x7FFFFFFFU;
+    const std::uint32_t esrtcp = encrypt ? (0x80000000U | index) : index;
+    std::string esrtcp_bytes;
+    write_be32(&esrtcp_bytes, esrtcp);
+    const std::string nonce =
+        gcm_rtcp_nonce(impl_->session.rtcp_salt, ssrc, index);
+    std::string out(rtcp.substr(0U, 8U));
+    if (encrypt) {
+      // RFC 7714 §8.2: AAD = first 8 octets || ESRTCP word.
+      std::string aad(out);
+      aad.append(esrtcp_bytes);
+      auto encrypted = quic_aes128_gcm_encrypt(
+          key_bytes(impl_->session.rtcp_cipher), nonce, aad, rtcp.substr(8U));
+      if (!encrypted) return encrypted.error();
+      out.append(encrypted.value());  // ciphertext || tag
+      out.append(esrtcp_bytes);
+    } else {
+      // E=0: empty plaintext, AAD = whole packet body || ESRTCP word (E=0).
+      std::string aad(rtcp);
+      aad.append(esrtcp_bytes);
+      auto tag_only = quic_aes128_gcm_encrypt(
+          key_bytes(impl_->session.rtcp_cipher), nonce, aad, std::string_view{});
+      if (!tag_only) return tag_only.error();
+      out = std::string(rtcp);
+      out.append(tag_only.value());  // tag only
+      out.append(esrtcp_bytes);
+    }
+    impl_->send_rtcp_index = (index + 1U) & 0x7FFFFFFFU;
+    return out;
+  }
   std::string out(rtcp);
   // Encrypted portion is from octet 8 (ninth octet) to the end.
   if (out.size() > 8U) {
@@ -354,6 +572,56 @@ Result<std::string> SrtpContext::protect_rtcp(std::string_view rtcp) {
 }
 
 Result<std::string> SrtpContext::unprotect_rtcp(std::string_view srtcp) {
+  if (impl_->suite == SrtpSuite::kAeadAes128Gcm) {
+    // Minimum: 8-byte RTCP prefix + 16-byte tag + 4-byte ESRTCP word.
+    if (srtcp.size() < kRtcpCommonHeader + 4U + kSrtpAeadTagBytes + 4U) {
+      return malformed(__func__, "SRTCP-GCM packet is too short");
+    }
+    const auto* raw = reinterpret_cast<const std::uint8_t*>(srtcp.data());
+    const std::size_t esrtcp_offset = srtcp.size() - 4U;
+    const std::string_view esrtcp_bytes =
+        srtcp.substr(esrtcp_offset, 4U);
+    const std::uint32_t index_word = read_u32(raw + esrtcp_offset);
+    const bool encrypted = (index_word & 0x80000000U) != 0U;
+    const std::uint32_t index = index_word & 0x7FFFFFFFU;
+    const std::string nonce =
+        gcm_rtcp_nonce(impl_->session.rtcp_salt, read_u32(raw + 4U), index);
+    const std::string key = key_bytes(impl_->session.rtcp_cipher);
+
+    std::string plain;
+    if (encrypted) {
+      // Layout: prefix(8) || ciphertext || tag(16) || ESRTCP(4).
+      // ciphertext_with_tag is srtcp[8 .. esrtcp_offset).
+      std::string aad(srtcp.substr(0U, 8U));
+      aad.append(esrtcp_bytes);
+      auto decrypted = quic_aes128_gcm_decrypt(
+          key, nonce, aad, srtcp.substr(8U, esrtcp_offset - 8U));
+      if (!decrypted) {
+        return malformed(__func__, "SRTCP-GCM authentication failure");
+      }
+      plain = std::string(srtcp.substr(0U, 8U));
+      plain.append(decrypted.value());
+    } else {
+      // Layout: body || tag(16) || ESRTCP(4). AAD = body || ESRTCP word.
+      if (esrtcp_offset < kSrtpAeadTagBytes) {
+        return malformed(__func__, "SRTCP-GCM tag is missing");
+      }
+      const std::size_t body_end = esrtcp_offset - kSrtpAeadTagBytes;
+      std::string aad(srtcp.substr(0U, body_end));
+      aad.append(esrtcp_bytes);
+      auto verified = quic_aes128_gcm_decrypt(
+          key, nonce, aad, srtcp.substr(body_end, kSrtpAeadTagBytes));
+      if (!verified) {
+        return malformed(__func__, "SRTCP-GCM authentication failure");
+      }
+      plain = std::string(srtcp.substr(0U, body_end));
+    }
+    if (!impl_->rtcp_replay.check_and_set(index)) {
+      return malformed(__func__, "SRTCP-GCM replay detected");
+    }
+    return plain;
+  }
+
   if (srtcp.size() < kRtcpCommonHeader + 4U + kSrtpAuthTagBytes) {
     return malformed(__func__, "SRTCP packet is too short");
   }

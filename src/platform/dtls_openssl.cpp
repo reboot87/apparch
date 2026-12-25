@@ -16,6 +16,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/srtp.h>
 #include <openssl/opensslv.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
@@ -299,6 +300,27 @@ Result<void> configure_context(SSL_CTX** out, DtlsMode mode,
     SSL_CTX_free(context);
     return io_error(__func__, identity_error);
   }
+  if (!options.srtp_profiles.empty()) {
+#ifdef OPENSSL_NO_SRTP
+    SSL_CTX_free(context);
+    return Error(ErrorCode::kNotConfigured,
+                 "OpenSSL was built without SRTP profile support");
+#else
+    std::string joined;
+    for (const std::string& name : options.srtp_profiles) {
+      if (name.empty()) continue;
+      if (!joined.empty()) joined.push_back(':');
+      joined.append(name);
+    }
+    if (joined.empty() ||
+        SSL_CTX_set_tlsext_use_srtp(context, joined.c_str()) != 1) {
+      const std::string message =
+          "cannot configure DTLS-SRTP profiles: " + ssl_error_text();
+      SSL_CTX_free(context);
+      return invalid_error(__func__, message);
+    }
+#endif
+  }
   *out = context;
   return {};
 }
@@ -563,6 +585,30 @@ DtlsSession::peer_certificate_fingerprint_sha256() const {
     return io_error(__func__, "cannot compute peer certificate fingerprint");
   }
   return format_fingerprint(digest, length);
+}
+
+std::uint16_t DtlsSession::selected_srtp_profile_id() const noexcept {
+#ifdef OPENSSL_NO_SRTP
+  return 0U;
+#else
+  if (!impl_ || !impl_->open || impl_->ssl == nullptr) return 0U;
+  const SRTP_PROTECTION_PROFILE* profile =
+      SSL_get_selected_srtp_profile(impl_->ssl);
+  return profile == nullptr ? 0U : static_cast<std::uint16_t>(profile->id);
+#endif
+}
+
+std::string DtlsSession::selected_srtp_profile() const {
+#ifdef OPENSSL_NO_SRTP
+  return std::string();
+#else
+  if (!impl_ || !impl_->open || impl_->ssl == nullptr) return std::string();
+  const SRTP_PROTECTION_PROFILE* profile =
+      SSL_get_selected_srtp_profile(impl_->ssl);
+  return (profile == nullptr || profile->name == nullptr)
+             ? std::string()
+             : std::string(profile->name);
+#endif
 }
 
 bool DtlsSession::open() const noexcept { return impl_ && impl_->open; }

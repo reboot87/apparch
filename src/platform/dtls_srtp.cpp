@@ -227,7 +227,21 @@ Result<std::string> dtls_srtp_make_answer(std::string_view offer_sdp,
 
 Result<DtlsSrtpSession> dtls_srtp_handshake(
     UdpSocket& socket, const Endpoint& peer, std::string_view local_sdp,
-    std::string_view remote_sdp, const DtlsOptions& options) {
+    std::string_view remote_sdp, const DtlsOptions& options,
+    std::vector<SrtpSuite> suites) {
+  if (suites.empty()) suites.push_back(SrtpSuite::kAes128CmSha1_80);
+  std::vector<SrtpSuite> unique_suites;
+  std::vector<std::string> profile_names;
+  for (SrtpSuite suite : suites) {
+    bool seen = false;
+    for (SrtpSuite existing : unique_suites) {
+      if (existing == suite) seen = true;
+    }
+    if (seen) continue;
+    unique_suites.push_back(suite);
+    profile_names.emplace_back(srtp_suite_openssl_name(suite));
+  }
+
   auto local = parse_sdp(local_sdp);
   if (!local) return local.error();
   auto remote = parse_sdp(remote_sdp);
@@ -271,6 +285,7 @@ Result<DtlsSrtpSession> dtls_srtp_handshake(
   DtlsSrtpSession session;
   session.client = role.value();
   DtlsOptions dtls_options = options;
+  dtls_options.srtp_profiles = profile_names;
   if (!session.client) dtls_options.request_client_cert = true;
   if (session.client) {
     auto connected = session.dtls.connect(socket, peer, dtls_options);
@@ -286,12 +301,29 @@ Result<DtlsSrtpSession> dtls_srtp_handshake(
     return invalid_error(__func__,
                          "DTLS peer certificate fingerprint mismatch");
   }
+  const std::uint16_t selected_id = session.dtls.selected_srtp_profile_id();
+  auto selected_suite = srtp_suite_from_profile_id(selected_id);
+  if (!selected_suite) {
+    return invalid_error(__func__,
+                         "peer did not negotiate a supported DTLS-SRTP profile");
+  }
+  bool offered_suite = false;
+  for (SrtpSuite suite : unique_suites) {
+    if (suite == selected_suite.value()) offered_suite = true;
+  }
+  if (!offered_suite) {
+    return invalid_error(__func__,
+                         "negotiated DTLS-SRTP profile was not offered");
+  }
+  session.suite = selected_suite.value();
   auto exported = session.dtls.export_keying_material(
-      "EXTRACTOR-dtls_srtp", 60U);
+      "EXTRACTOR-dtls_srtp", srtp_suite_exporter_bytes(session.suite));
   if (!exported) return exported.error();
-  auto client_keys = srtp_keys_from_exporter(exported.value(), true);
+  auto client_keys =
+      srtp_keys_from_exporter(exported.value(), true, session.suite);
   if (!client_keys) return client_keys.error();
-  auto server_keys = srtp_keys_from_exporter(exported.value(), false);
+  auto server_keys =
+      srtp_keys_from_exporter(exported.value(), false, session.suite);
   if (!server_keys) return server_keys.error();
   if (session.client) {
     session.send_keys = client_keys.value();
