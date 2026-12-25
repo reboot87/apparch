@@ -617,6 +617,10 @@ struct QuicConnection::Impl {
     int retries = 0;
     std::size_t packet_size = 0;
     bool is_retransmission = false;
+    // BBR delivery-rate sampling snapshots at send time.
+    std::uint64_t delivered_at_send = 0;
+    std::int64_t delivered_time_at_send_ms = 0;
+    std::int64_t first_sent_at_send_ms = 0;
   };
   struct StreamTx {
     std::uint64_t offset = 0;
@@ -671,6 +675,26 @@ struct QuicConnection::Impl {
   double cubic_k = 0.0;              // K parameter in seconds
   bool cubic_epoch_active = false;   // epoch starts on the first CA ACK
   std::int64_t cubic_epoch_start_ms = 0;
+
+  // BBR state and token-bucket pacing (active when algorithm == kBbr).
+  enum class BbrState : std::uint8_t { kStartup = 0, kDrain = 1, kProbeBw = 2, kProbeRtt = 3 };
+  BbrState bbr_state = BbrState::kStartup;
+  std::uint8_t bbr_cycle_index = 0U;
+  std::deque<double> bbr_bw_window;  // last 10 delivery-rate samples (bytes/s)
+  double bbr_max_bw_bps = 0.0;       // windowed max filter (BtlBw)
+  std::int64_t bbr_min_rtt_ms = 0;
+  std::int64_t bbr_min_rtt_stamp_ms = 0;
+  std::int64_t bbr_mode_entered_ms = 0;
+  std::uint64_t bbr_cycle_end_pn = 0;  // round boundary for ProbeBW phase steps
+  std::uint64_t bbr_startup_round_end_pn = 0;
+  double bbr_startup_base_bw = 0.0;
+  std::uint32_t bbr_rounds_no_growth = 0U;
+  std::uint64_t delivered_bytes = 0;
+  std::int64_t delivered_time_ms = 0;
+  std::int64_t first_sent_time_ms = 0;
+  double pacing_credit_bytes = 0.0;
+  std::int64_t pacing_last_ms = 0;
+  bool pacing_initialized = false;
 
   // RFC 9000 path validation.
   std::string path_challenge;
@@ -734,6 +758,249 @@ struct QuicConnection::Impl {
     cubic_w_max_mss = 0.0;
     cubic_k = 0.0;
     cubic_epoch_active = false;
+
+    bbr_state = BbrState::kStartup;
+    bbr_cycle_index = 0U;
+    bbr_bw_window.clear();
+    bbr_max_bw_bps = 0.0;
+    bbr_min_rtt_ms = 0;
+    bbr_min_rtt_stamp_ms = 0;
+    bbr_mode_entered_ms = 0;
+    bbr_cycle_end_pn = 0U;
+    bbr_startup_round_end_pn = 0U;
+    bbr_startup_base_bw = 0.0;
+    bbr_rounds_no_growth = 0U;
+    delivered_bytes = 0U;
+    delivered_time_ms = 0;
+    first_sent_time_ms = 0;
+    pacing_credit_bytes = 0.0;
+    pacing_last_ms = 0;
+    pacing_initialized = false;
+  }
+
+  // ---------------- BBR and token-bucket pacing helpers ----------------
+  bool is_bbr() const noexcept {
+    return options.congestion.algorithm == QuicCongestionAlgorithm::kBbr;
+  }
+
+  std::uint64_t mss_bytes() const noexcept {
+    return std::max<std::uint64_t>(1U, options.max_packet_payload);
+  }
+
+  double bbr_startup_gain() const noexcept {
+    return std::min(10.0, std::max(1.0, options.congestion.bbr_startup_pacing_gain));
+  }
+
+  double bbr_cwnd_gain_factor() const noexcept {
+    return std::max(1.0, options.congestion.bbr_cwnd_gain);
+  }
+
+  double bbr_bw_bps() const noexcept {
+    if (bbr_max_bw_bps > 0.0) return bbr_max_bw_bps;
+    // Before the first delivery sample, seed BtlBw with initial cwnd / initial RTT.
+    const double rtt_s =
+        static_cast<double>(std::max(options.rto_ms, std::int64_t{1})) / 1000.0;
+    return static_cast<double>(options.congestion.initial_cwnd_packets *
+                               options.max_packet_payload) /
+           rtt_s;
+  }
+
+  std::int64_t bbr_effective_min_rtt_ms() const noexcept {
+    if (bbr_min_rtt_ms > 0) return bbr_min_rtt_ms;
+    return std::max<std::int64_t>(1, min_rtt_ms);
+  }
+
+  double bbr_bdp_bytes_value() const {
+    return bbr_bw_bps() * static_cast<double>(bbr_effective_min_rtt_ms()) / 1000.0;
+  }
+
+  double bbr_pacing_gain() const noexcept {
+    static constexpr double kProbeBwGains[8] = {1.25, 0.75, 1.0, 1.0,
+                                                1.0,  1.0,  1.0, 1.0};
+    switch (bbr_state) {
+      case BbrState::kStartup:
+        return bbr_startup_gain();
+      case BbrState::kDrain:
+        return 1.0 / bbr_startup_gain();
+      case BbrState::kProbeBw:
+        return kProbeBwGains[bbr_cycle_index % 8U];
+      case BbrState::kProbeRtt:
+        return 1.0;
+    }
+    return 1.0;
+  }
+
+  double bbr_pacing_rate_bps() const {
+    return bbr_pacing_gain() * bbr_bw_bps();
+  }
+
+  double pacing_bucket_capacity() const noexcept {
+    return std::max<double>(static_cast<double>(cwnd_bytes),
+                            10.0 * static_cast<double>(mss_bytes()));
+  }
+
+  void update_pacing(std::int64_t now_ms) {
+    if (!pacing_initialized) {
+      pacing_initialized = true;
+      pacing_last_ms = now_ms;
+      pacing_credit_bytes = pacing_bucket_capacity();
+      return;
+    }
+    if (now_ms <= pacing_last_ms) {
+      if (now_ms < pacing_last_ms) pacing_last_ms = now_ms;
+      return;
+    }
+    const double dt_ms = static_cast<double>(now_ms - pacing_last_ms);
+    pacing_credit_bytes =
+        std::min(pacing_bucket_capacity(),
+                 pacing_credit_bytes + (bbr_pacing_rate_bps() / 1000.0) * dt_ms);
+    pacing_last_ms = now_ms;
+  }
+
+  bool pacing_allows(std::size_t est_packet_bytes, std::int64_t now_ms) {
+    if (!is_bbr()) return true;
+    update_pacing(now_ms);
+    return pacing_credit_bytes + 1e-6 >= static_cast<double>(est_packet_bytes);
+  }
+
+  void charge_pacing(std::size_t packet_bytes) {
+    if (!is_bbr()) return;
+    pacing_credit_bytes =
+        std::max(0.0, pacing_credit_bytes - static_cast<double>(packet_bytes));
+  }
+
+  void bbr_enter_mode(BbrState mode, std::int64_t now_ms) {
+    bbr_state = mode;
+    bbr_mode_entered_ms = now_ms;
+    bbr_cycle_end_pn = largest_sent_pn;
+    bbr_startup_round_end_pn = largest_sent_pn;
+    if (mode == BbrState::kProbeBw) bbr_cycle_index = 0U;
+    if (mode == BbrState::kProbeRtt) {
+      cwnd_bytes = 4U * mss_bytes();
+    }
+    in_slow_start = (mode == BbrState::kStartup);
+  }
+
+  void on_bbr_rtt_sample(std::int64_t rtt_ms, std::int64_t now_ms) {
+    if (rtt_ms <= 0) rtt_ms = 1;
+    // Only strict improvements refresh the stamp; periodic ProbeRTT handles
+    // refreshing MinRtt once the window ages out (avoids starving ProbeRTT).
+    if (bbr_min_rtt_ms == 0 || rtt_ms < bbr_min_rtt_ms) {
+      bbr_min_rtt_ms = rtt_ms;
+      bbr_min_rtt_stamp_ms = now_ms;
+    }
+  }
+
+  void on_bbr_ack(const SentFrame* sample_frame,
+                  std::uint64_t acked_total_bytes, std::int64_t now_ms,
+                  bool rtt_sampled, std::uint64_t largest_acked_pn) {
+    delivered_bytes += acked_total_bytes;
+    if (acked_total_bytes > 0U) delivered_time_ms = now_ms;
+    if (rtt_sampled) on_bbr_rtt_sample(latest_rtt_ms, now_ms);
+
+    if (sample_frame != nullptr) {
+      const double send_elapsed_ms =
+          std::max(0.0, static_cast<double>(sample_frame->sent_at_ms -
+                                            sample_frame->first_sent_at_send_ms));
+      const double ack_elapsed_ms = std::max(
+          0.0, static_cast<double>(now_ms - sample_frame->delivered_time_at_send_ms));
+      const double interval_ms = std::max(send_elapsed_ms, ack_elapsed_ms);
+      const double delta_bytes = static_cast<double>(
+          delivered_bytes >= sample_frame->delivered_at_send
+              ? delivered_bytes - sample_frame->delivered_at_send
+              : 0U);
+      if (interval_ms >= 1.0 && delta_bytes > 0.0) {
+        const double sample_bw = delta_bytes * 1000.0 / interval_ms;
+        bbr_bw_window.push_back(sample_bw);
+        if (bbr_bw_window.size() > 10U) bbr_bw_window.pop_front();
+        bbr_max_bw_bps =
+            *std::max_element(bbr_bw_window.begin(), bbr_bw_window.end());
+      }
+    }
+
+    const std::uint64_t min_cwnd = 4U * mss_bytes();
+    // Periodic RTprop re-probe from Drain or ProbeBW once MinRtt ages out.
+    const std::int64_t probe_rtt_interval = std::max<std::int64_t>(
+        50, options.congestion.bbr_probe_rtt_interval_ms);
+    if ((bbr_state == BbrState::kProbeBw || bbr_state == BbrState::kDrain) &&
+        bbr_min_rtt_stamp_ms > 0 &&
+        now_ms - bbr_min_rtt_stamp_ms >= probe_rtt_interval) {
+      bbr_enter_mode(BbrState::kProbeRtt, now_ms);
+      return;
+    }
+    // Snapshot the state on entry so a freshly entered mode is never skipped
+    // within the same ACK; transitions are observable on subsequent ACKs.
+    switch (bbr_state) {
+      case BbrState::kStartup: {
+        if (bbr_startup_base_bw <= 0.0) {
+          bbr_startup_base_bw = bbr_max_bw_bps;
+          bbr_startup_round_end_pn = largest_sent_pn;
+        }
+        // A round completes only after new packets were sent past the prior
+        // round boundary and the ACK reaches that boundary (deduplicates
+        // duplicate ACKs of the same round).
+        if (largest_acked_pn >= bbr_startup_round_end_pn &&
+            largest_sent_pn > bbr_startup_round_end_pn) {
+          if (bbr_max_bw_bps >= bbr_startup_base_bw * 1.25) {
+            bbr_startup_base_bw = bbr_max_bw_bps;
+            bbr_rounds_no_growth = 0U;
+          } else {
+            ++bbr_rounds_no_growth;
+          }
+          bbr_startup_round_end_pn = largest_sent_pn;
+        }
+        const std::uint64_t target = std::max<std::uint64_t>(
+            min_cwnd,
+            static_cast<std::uint64_t>(
+                std::llround(bbr_cwnd_gain_factor() * bbr_bdp_bytes_value())));
+        cwnd_bytes = std::max(cwnd_bytes, target);
+        if (bbr_rounds_no_growth >= 3U) {
+          bbr_enter_mode(BbrState::kDrain, now_ms);
+        }
+        break;
+      }
+      case BbrState::kDrain: {
+        if (bytes_in_flight <= static_cast<std::uint64_t>(
+                                   std::llround(bbr_bdp_bytes_value()))) {
+          bbr_enter_mode(BbrState::kProbeBw, now_ms);
+          cwnd_bytes = std::max(
+              cwnd_bytes,
+              static_cast<std::uint64_t>(
+                  std::llround(bbr_cwnd_gain_factor() * bbr_bdp_bytes_value())));
+        }
+        break;
+      }
+      case BbrState::kProbeBw: {
+        if (largest_acked_pn >= bbr_cycle_end_pn &&
+            largest_sent_pn > bbr_cycle_end_pn) {
+          bbr_cycle_index = static_cast<std::uint8_t>((bbr_cycle_index + 1U) % 8U);
+          bbr_cycle_end_pn = largest_sent_pn;
+        }
+        const std::uint64_t target = std::max<std::uint64_t>(
+            min_cwnd,
+            static_cast<std::uint64_t>(
+                std::llround(bbr_cwnd_gain_factor() * bbr_bdp_bytes_value())));
+        cwnd_bytes = std::max(cwnd_bytes, target);
+        break;
+      }
+      case BbrState::kProbeRtt: {
+        cwnd_bytes = min_cwnd;
+        const std::int64_t hold_ms =
+            std::max<std::int64_t>(50, bbr_effective_min_rtt_ms());
+        if (now_ms - bbr_mode_entered_ms >= hold_ms &&
+            bytes_in_flight <= min_cwnd) {
+          bbr_min_rtt_ms = std::max<std::int64_t>(1, latest_rtt_ms);
+          bbr_min_rtt_stamp_ms = now_ms;
+          bbr_enter_mode(BbrState::kProbeBw, now_ms);
+          cwnd_bytes = std::max(
+              cwnd_bytes,
+              static_cast<std::uint64_t>(
+                  std::llround(bbr_cwnd_gain_factor() * bbr_bdp_bytes_value())));
+        }
+        break;
+      }
+    }
+    in_slow_start = (bbr_state == BbrState::kStartup);
   }
 
   // RFC 9002 section 5.3 RTT estimation. `ack_delay_raw` is in microseconds
@@ -782,6 +1049,17 @@ struct QuicConnection::Impl {
           std::llround(cubic_cwnd_mss * static_cast<double>(mss)));
       cubic_k = std::cbrt(cubic_w_max_mss * (1.0 - beta) / kCubicC);
       cubic_epoch_active = false;
+    } else if (options.congestion.algorithm == QuicCongestionAlgorithm::kBbr) {
+      // BBR models bottleneck bandwidth rather than halving on loss; loss in
+      // Startup signals a full pipe and exits Startup into Drain.
+      if (bbr_state == BbrState::kStartup) {
+        bbr_enter_mode(BbrState::kDrain, now_ms);
+      }
+      in_recovery = true;
+      recovery_start_ms = now_ms;
+      largest_sent_before_loss = largest_sent_pn;
+      ++congestion_events;
+      return;
     } else {
       cwnd_bytes = std::max<std::uint64_t>(2U * options.max_packet_payload,
                                            cwnd_bytes / 2U);
@@ -877,6 +1155,15 @@ struct QuicConnection::Impl {
     record.sent_at_ms = now_ms;
     record.packet_size = packet.size();
     record.is_retransmission = is_retransmission;
+    if (is_bbr()) {
+      if (unacked.empty()) {
+        first_sent_time_ms = now_ms;
+        delivered_time_ms = now_ms;
+      }
+      record.delivered_at_send = delivered_bytes;
+      record.delivered_time_at_send_ms = delivered_time_ms;
+      record.first_sent_at_send_ms = first_sent_time_ms;
+    }
     largest_sent_pn = std::max(largest_sent_pn, record.packet_number);
     unacked.push_back(std::move(record));
     bytes_in_flight += packet.size();
@@ -902,12 +1189,14 @@ struct QuicConnection::Impl {
       frame.fin = true;
       auto encoded = quic_encode_frame(frame);
       if (!encoded) return encoded.error();
-      if (bytes_in_flight + estimate_packet_size(encoded.value().size()) >
-          cwnd_bytes) {
+      const std::size_t est =
+          estimate_packet_size(encoded.value().size());
+      if (bytes_in_flight + est > cwnd_bytes || !pacing_allows(est, now_ms)) {
         return 0U;
       }
       auto emitted = emit_frame(frame);
       if (!emitted) return emitted.error();
+      charge_pacing(emitted.value().front().size());
       record_sent(emitted.value().front(), frame, now_ms, false);
       out.insert(out.end(), emitted.value().begin(), emitted.value().end());
       return 0U;
@@ -925,12 +1214,14 @@ struct QuicConnection::Impl {
       frame.data.assign(data.substr(pos, chunk));
       auto encoded = quic_encode_frame(frame);
       if (!encoded) return encoded.error();
-      if (bytes_in_flight + estimate_packet_size(encoded.value().size()) >
-          cwnd_bytes) {
+      const std::size_t est =
+          estimate_packet_size(encoded.value().size());
+      if (bytes_in_flight + est > cwnd_bytes || !pacing_allows(est, now_ms)) {
         break;
       }
       auto emitted = emit_frame(frame);
       if (!emitted) return emitted.error();
+      charge_pacing(emitted.value().front().size());
       record_sent(emitted.value().front(), frame, now_ms, false);
       out.insert(out.end(), emitted.value().begin(), emitted.value().end());
       pos += chunk;
@@ -944,6 +1235,9 @@ struct QuicConnection::Impl {
     std::vector<SentFrame> remaining;
     std::vector<SentFrame> lost;
     bool rtt_sampled = false;
+    const bool bbr_active = is_bbr();
+    std::uint64_t bbr_acked_total = 0U;
+    const SentFrame* bbr_sample_frame = nullptr;
     const std::int64_t loss_time = static_cast<std::int64_t>(
         (9.0 / 8.0) *
         std::max(static_cast<double>(latest_rtt_ms), smoothed_rtt_ms));
@@ -964,7 +1258,13 @@ struct QuicConnection::Impl {
         bytes_in_flight = bytes_in_flight >= sent.packet_size
                               ? bytes_in_flight - sent.packet_size
                               : 0U;
-        if (options.congestion.algorithm == QuicCongestionAlgorithm::kCubic) {
+        if (bbr_active) {
+          bbr_acked_total += sent.packet_size;
+          if (!sent.is_retransmission && bbr_sample_frame == nullptr) {
+            bbr_sample_frame = &sent;
+          }
+        } else if (options.congestion.algorithm ==
+                   QuicCongestionAlgorithm::kCubic) {
           on_cubic_ack(sent.packet_size, now_ms);
         } else if (in_slow_start) {
           cwnd_bytes += sent.packet_size;
@@ -995,6 +1295,10 @@ struct QuicConnection::Impl {
         continue;
       }
       remaining.push_back(sent);
+    }
+    if (bbr_active) {
+      on_bbr_ack(bbr_sample_frame, bbr_acked_total, now_ms, rtt_sampled,
+                 frame.largest_ack);
     }
     unacked = std::move(remaining);
     if (!lost.empty()) {
@@ -1646,7 +1950,39 @@ QuicCongestionStats QuicConnection::congestion_stats() const noexcept {
         static_cast<double>(std::max<std::uint64_t>(
             1U, s.options.max_packet_payload))));
   }
+  if (s.is_bbr()) {
+    stats.bbr_max_bw_bytes_per_sec =
+        static_cast<std::uint64_t>(std::llround(s.bbr_max_bw_bps));
+    stats.bbr_pacing_rate_bytes_per_sec =
+        static_cast<std::uint64_t>(std::llround(s.bbr_pacing_rate_bps()));
+    stats.bbr_bdp_bytes =
+        static_cast<std::uint64_t>(std::llround(s.bbr_bdp_bytes_value()));
+    stats.bbr_mode = static_cast<std::uint8_t>(s.bbr_state);
+    stats.bbr_cycle_phase = s.bbr_cycle_index;
+  }
   return stats;
+}
+
+std::int64_t QuicConnection::next_pacing_time_ms(std::int64_t now_ms) const noexcept {
+  if (!impl_) return now_ms < 0 ? 0 : now_ms;
+  const auto& s = *impl_;
+  const std::int64_t ts = s.effective_now(now_ms);
+  if (!s.is_bbr() || !s.pacing_initialized) return ts;
+  const double cap = s.pacing_bucket_capacity();
+  double credit = s.pacing_credit_bytes;
+  if (ts > s.pacing_last_ms) {
+    credit = std::min(
+        cap, credit + (s.bbr_pacing_rate_bps() / 1000.0) *
+                          static_cast<double>(ts - s.pacing_last_ms));
+  }
+  const double need = static_cast<double>(
+      s.estimate_packet_size(s.options.max_packet_payload - 64U));
+  if (credit + 1e-6 >= need) return ts;
+  const double rate_per_ms = s.bbr_pacing_rate_bps() / 1000.0;
+  if (rate_per_ms <= 0.0) return ts;
+  const auto wait_ms = static_cast<std::int64_t>(
+      std::ceil((need - credit) / rate_per_ms));
+  return ts + std::max<std::int64_t>(1, wait_ms);
 }
 
 std::string QuicConnection::current_dcid() const noexcept {

@@ -7,15 +7,15 @@
 // from a test fixture); no TLS handshake is performed here. The connection is
 // driven by feeding protected datagrams into receive_packet() and pulling
 // protected datagrams out of send_stream()/take_ack()/retransmit(). Includes
-// RFC 9002 RTT estimation, PTO, congestion control (NewReno by default, or
-// RFC 9438 CUBIC with TCP-friendly window estimation) and packet/time threshold
+// RFC 9002 RTT estimation, PTO, congestion control (NewReno by default, RFC 9438
+// CUBIC with TCP-friendly window estimation, or BBR with bottleneck bandwidth
+// and RTT estimation plus token-bucket pacing) and packet/time threshold
 // loss detection, plus RFC 9000 PATH_CHALLENGE/RESPONSE path validation,
 // NEW_CONNECTION_ID/RETIRE_CONNECTION_ID CID provisioning and variable-length
 // short-header DCID receive matching for connection migration.
 //
 // Boundaries: no TLS 1.3 / QUIC handshake integration, no packet coalescing,
-// no Retry/Version Negotiation, no ECN or BBR congestion control (BBR requires
-// a pacing/delivery-rate model), no DATAGRAM frames, no multi-path scheduling
+// no Retry/Version Negotiation, no ECN or BBRv2, no DATAGRAM frames, no multi-path scheduling
 // and no NAT rebinding detection; NEW_/RETIRE_CONNECTION_ID control frames are
 // emitted via take_control() without dedicated retransmission tracking.
 
@@ -145,10 +145,11 @@ foundation::Result<QuicDecodedPacket> quic_unprotect(
     const QuicKeys& keys, std::string_view protected_packet,
     std::size_t dcid_length, std::uint64_t largest_acknowledged);
 
-// Congestion controller selection (RFC 9002 NewReno or RFC 9438 CUBIC).
+// Congestion controller selection (RFC 9002 NewReno, RFC 9438 CUBIC or BBR).
 enum class QuicCongestionAlgorithm : std::uint8_t {
   kNewReno = 0,
   kCubic = 1,
+  kBbr = 2,
 };
 
 // RFC 9002 loss detection and congestion control tunables.
@@ -159,6 +160,9 @@ struct QuicCongestionOptions {
   std::uint64_t packet_threshold = 3U;       // RFC 9002 section 6.1.1
   QuicCongestionAlgorithm algorithm = QuicCongestionAlgorithm::kNewReno;
   double cubic_beta = 0.7;  // RFC 9438 multiplicative decrease factor
+  double bbr_startup_pacing_gain = 2.77;  // BBR Startup / Drain inverse gain
+  double bbr_cwnd_gain = 2.0;             // BBR cwnd target = gain * BDP
+  std::int64_t bbr_probe_rtt_interval_ms = 10000;  // ProbeRTT period
 };
 
 // Read-only snapshot of RFC 9002 loss-recovery and congestion state.
@@ -175,6 +179,12 @@ struct QuicCongestionStats {
   bool in_slow_start = true;
   bool path_validated = false;
   std::uint64_t cubic_w_max_bytes = 0;  // non-zero after a CUBIC reduction
+  // BBR observability (only populated when algorithm == kBbr).
+  std::uint64_t bbr_max_bw_bytes_per_sec = 0;      // filtered BtlBw estimate
+  std::uint64_t bbr_pacing_rate_bytes_per_sec = 0;  // gain * BtlBw
+  std::uint64_t bbr_bdp_bytes = 0;                 // BtlBw * MinRtt
+  std::uint8_t bbr_mode = 0;       // 0=Startup, 1=Drain, 2=ProbeBW, 3=ProbeRTT
+  std::uint8_t bbr_cycle_phase = 0;  // ProbeBW 8-phase index (0..7)
 };
 
 struct QuicConnectionOptions {
@@ -244,7 +254,7 @@ class QuicConnection final {
   foundation::Result<std::optional<std::string>> take_control();
 
   // Retransmits unacknowledged STREAM frames whose PTO has expired at `now_ms`
-  // and flushes any congestion-window-deferred STREAM data.
+  // and flushes congestion-window- or pacing-deferred STREAM data.
   foundation::Result<std::vector<std::string>> retransmit(std::int64_t now_ms);
 
   // RFC 9000 section 9: switches the outgoing Destination Connection ID and
@@ -275,6 +285,11 @@ class QuicConnection final {
   std::uint64_t current_peer_dcid_sequence() const noexcept;
 
   QuicCongestionStats congestion_stats() const noexcept;
+  // Earliest timestamp (>= effective `now_ms`) at which the BBR pacing token
+  // bucket holds credit for one full-sized STREAM packet. Returns `now_ms`
+  // when pacing is inactive (NewReno/CUBIC) or credit is already sufficient;
+  // cwnd availability additionally depends on ACKs arriving via receive_packet.
+  std::int64_t next_pacing_time_ms(std::int64_t now_ms) const noexcept;
   std::string current_dcid() const noexcept;
   std::uint64_t next_packet_number() const noexcept;
   bool closed() const noexcept;

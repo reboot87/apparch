@@ -1316,3 +1316,185 @@ APPARCH_TEST_CASE("QUIC variable-length DCID migration and Retire Prior To") {
       }());
   APPARCH_CHECK(!client.value().receive_packet(conflict, 1080).ok());
 }
+
+namespace {
+
+QuicConnectionOptions make_bbr_test_options(const QuicKeys& c2s,
+                                            const QuicKeys& s2c,
+                                            std::uint64_t initial_packets) {
+  auto options = make_cubic_test_options(c2s, s2c, initial_packets);
+  options.congestion.algorithm = QuicCongestionAlgorithm::kBbr;
+  return options;
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("QUIC BBR bandwidth estimation, token-bucket pacing and Drain/ProbeBW") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto opts = make_bbr_test_options(c2s, s2c, 10U);
+  auto client = QuicConnection::create(opts);
+  auto noreno = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(noreno.ok());
+
+  // Pacing is BBR-only; NewReno never delays on pacing tokens.
+  APPARCH_CHECK_EQ(noreno.value().next_pacing_time_ms(1000), 1000);
+  const auto initial = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(initial.bbr_mode, 0U);  // Startup
+  APPARCH_CHECK(initial.in_slow_start);
+  // Initial BtlBw seed = 10*1200 / 0.2s = 60000 B/s; Startup gain 2.77.
+  APPARCH_CHECK(initial.bbr_pacing_rate_bytes_per_sec > 160000U);
+  APPARCH_CHECK(initial.bbr_pacing_rate_bytes_per_sec < 172000U);
+
+  // Initial token bucket + cwnd allow a bounded burst, then throttle.
+  auto burst = client.value().send_stream(0U, std::string(40000U, 'a'), false, 1000);
+  APPARCH_CHECK(burst.ok());
+  APPARCH_CHECK(burst.value().size() >= 8U && burst.value().size() <= 10U);
+  APPARCH_CHECK(client.value().congestion_stats().bytes_in_flight <=
+                client.value().congestion_stats().cwnd_bytes);
+  const std::int64_t np = client.value().next_pacing_time_ms(1000);
+  APPARCH_CHECK(np > 1000 && np < 1020);
+  APPARCH_CHECK(client.value().next_pacing_time_ms(np) <= np + 1);
+
+  // Round 1: ACK the burst after a 40 ms RTT -> BtlBw and BDP estimated.
+  const std::uint64_t first_largest = client.value().next_packet_number() - 1U;
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(s2c, 1U, first_largest, std::nullopt),
+                        1040)
+                    .ok());
+  const auto r1 = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(r1.min_rtt_ms, 40);
+  APPARCH_CHECK(r1.bbr_max_bw_bytes_per_sec > 240000U &&
+                r1.bbr_max_bw_bytes_per_sec < 340000U);
+  APPARCH_CHECK(r1.bbr_bdp_bytes > 9000U && r1.bbr_bdp_bytes < 14000U);
+  APPARCH_CHECK(r1.cwnd_bytes > 18000U);  // ~2 * BDP
+  APPARCH_CHECK_EQ(r1.bytes_in_flight, 0U);
+  APPARCH_CHECK_EQ(r1.bbr_mode, 0U);
+
+  // Loss in Startup exits to Drain without NewReno-style cwnd halving.
+  APPARCH_CHECK(client.value().send_stream(0U, std::string(12000U, 'b'), false, 1050).ok());
+  const std::uint64_t after_loss_largest = client.value().next_packet_number() - 1U;
+  // Drop pn first_largest+1 (>= 3 newer packets above it for packet threshold).
+  const std::uint64_t drop_pn = first_largest + 1U;
+  APPARCH_CHECK(after_loss_largest >= drop_pn + 3U);
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(s2c, 2U, after_loss_largest, drop_pn),
+                        1090)
+                    .ok());
+  auto st = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(st.congestion_events, 1U);
+  APPARCH_CHECK_EQ(st.bbr_mode, 1U);  // Drain
+  APPARCH_CHECK(!st.in_slow_start);
+  APPARCH_CHECK(st.cwnd_bytes >= r1.cwnd_bytes);  // BBR does not halve on loss
+  APPARCH_CHECK(st.bbr_pacing_rate_bytes_per_sec < st.bbr_max_bw_bytes_per_sec);
+
+  // Drain -> ProbeBW once in-flight drops to or below the estimated BDP.
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(
+                            s2c, 3U, client.value().next_packet_number() - 1U,
+                            std::nullopt),
+                        1130)
+                    .ok());
+  st = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(st.bbr_mode, 2U);  // ProbeBW
+  APPARCH_CHECK_EQ(st.bbr_cycle_phase, 0U);
+  APPARCH_CHECK(st.bbr_pacing_rate_bytes_per_sec >
+                st.bbr_max_bw_bytes_per_sec);  // phase 0 gain = 1.25
+
+  // ProbeBW cycles through 8 phases across completed rounds; phase 1 has gain 0.75.
+  std::int64_t t = 1140;
+  std::uint64_t ack_pn = 4U;
+  for (int round = 1; round <= 8; ++round) {
+    APPARCH_CHECK(client.value().send_stream(0U, std::string(6000U, 'c'), false, t).ok());
+    APPARCH_CHECK(client.value().receive_packet(
+                      make_cubic_ack_packet(
+                          s2c, ack_pn++, client.value().next_packet_number() - 1U,
+                          std::nullopt),
+                      t + 40)
+                      .ok());
+    t += 40;
+    st = client.value().congestion_stats();
+    APPARCH_CHECK_EQ(st.bbr_mode, 2U);
+    APPARCH_CHECK_EQ(st.bbr_cycle_phase,
+                     static_cast<std::uint8_t>(round % 8));
+  }
+
+  // Drive to phase 1 (gain 0.75) and check pacing rate below BtlBw.
+  APPARCH_CHECK(client.value().send_stream(0U, std::string(6000U, 'd'), false, t).ok());
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(
+                            s2c, ack_pn, client.value().next_packet_number() - 1U,
+                            std::nullopt),
+                        t + 40)
+                    .ok());
+  st = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(st.bbr_cycle_phase, 1U);
+  APPARCH_CHECK(st.bbr_pacing_rate_bytes_per_sec <
+                st.bbr_max_bw_bytes_per_sec);
+}
+
+APPARCH_TEST_CASE("QUIC BBR periodic ProbeRTT shrinks cwnd and restores bandwidth") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto opts = make_bbr_test_options(c2s, s2c, 10U);
+  opts.congestion.bbr_probe_rtt_interval_ms = 150;  // shorten 10s ProbeRTT period
+  auto client = QuicConnection::create(opts);
+  APPARCH_CHECK(client.ok());
+
+  // Initial Startup burst + ACK at 40 ms RTT (min_rtt stamp at t=1040).
+  APPARCH_CHECK(client.value().send_stream(0U, std::string(12000U, 'x'), false, 1000).ok());
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(
+                            s2c, 1U, client.value().next_packet_number() - 1U,
+                            std::nullopt),
+                        1040)
+                    .ok());
+
+  // Drive constant-RTT rounds until bandwidth plateau -> Drain or ProbeBW.
+  std::int64_t t = 1040;
+  std::uint64_t ack_pn = 2U;
+  for (int i = 0; i < 12 && client.value().congestion_stats().bbr_mode == 0U; ++i) {
+    APPARCH_CHECK(client.value().send_stream(0U, std::string(16000U, 'y'), false, t).ok());
+    APPARCH_CHECK(client.value().receive_packet(
+                      make_cubic_ack_packet(
+                          s2c, ack_pn++, client.value().next_packet_number() - 1U,
+                          std::nullopt),
+                      t + 40)
+                      .ok());
+    t += 40;
+  }
+  // Whatever non-Startup steady mode we are in (Drain or ProbeBW), ProbeRTT
+  // must eventually trigger once min_rtt stamp ages past 150 ms.
+  for (int i = 0; i < 20 && client.value().congestion_stats().bbr_mode != 3U; ++i) {
+    APPARCH_CHECK(client.value().send_stream(0U, std::string(8000U, 'z'), false, t).ok());
+    APPARCH_CHECK(client.value().receive_packet(
+                      make_cubic_ack_packet(
+                          s2c, ack_pn++, client.value().next_packet_number() - 1U,
+                          std::nullopt),
+                      t + 40)
+                      .ok());
+    t += 40;
+  }
+  auto st = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(st.bbr_mode, 3U);  // ProbeRTT
+  APPARCH_CHECK_EQ(st.cwnd_bytes, 4U * 1200U);
+
+  // Drain in-flight below 4*MSS and hold >= max(50 ms, min_rtt) to exit.
+  APPARCH_CHECK(client.value().send_stream(0U, "tiny", false, t).ok());
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(
+                            s2c, ack_pn, client.value().next_packet_number() - 1U,
+                            std::nullopt),
+                        t + 70)
+                    .ok());
+  st = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(st.bbr_mode, 2U);  // back to ProbeBW
+  APPARCH_CHECK(st.cwnd_bytes > 10000U);
+}
