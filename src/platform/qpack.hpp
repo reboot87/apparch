@@ -188,6 +188,10 @@ class QpackEncoder final {
   };
 
   foundation::Result<std::string> set_capacity(std::uint64_t capacity);
+  // Sets the peer's SETTINGS_QPACK_BLOCKED_STREAMS limit (RFC 9204 section
+  // 2.1.2). encode_field_section() fails rather than producing a section that
+  // would block more streams than allowed. The default is unlimited.
+  foundation::Result<void> set_max_blocked_streams(std::uint64_t max_blocked_streams);
   // Encodes with exact Required Insert Count (max referenced absolute index
   // + 1, or 0 for static-only sections) and Base = Required Insert Count.
   // When `stream_id` is provided and RIC != 0, records the section as
@@ -208,6 +212,9 @@ class QpackEncoder final {
   std::uint64_t known_received_count() const noexcept;
   std::size_t entry_count() const noexcept;
   std::size_t outstanding_section_count() const noexcept;
+  // Number of streams with unacknowledged sections whose RIC exceeds the
+  // Known Received Count (i.e. streams that may be blocked at the decoder).
+  std::size_t blocked_stream_count() const noexcept;
 
  private:
   struct Impl;
@@ -237,7 +244,12 @@ class QpackDecoder final {
   foundation::Result<std::optional<std::vector<HpackHeader>>>
   decode_field_section(std::string_view data,
                        std::optional<std::uint64_t> stream_id = std::nullopt);
-  // Drains and returns queued decoder-stream instructions (Section Ack).
+  // Queues a Stream Cancellation instruction (RFC 9204 section 4.4.2) for a
+  // cancelled request/stream, letting the peer encoder drop outstanding
+  // references without changing Known Received Count.
+  foundation::Result<void> cancel_stream(std::uint64_t stream_id);
+  // Drains and returns queued decoder-stream instructions (Section Ack /
+  // Stream Cancellation).
   std::string take_decoder_stream();
 
   std::uint64_t capacity() const noexcept;

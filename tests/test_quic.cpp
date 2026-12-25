@@ -1498,3 +1498,153 @@ APPARCH_TEST_CASE("QUIC BBR periodic ProbeRTT shrinks cwnd and restores bandwidt
   APPARCH_CHECK_EQ(st.bbr_mode, 2U);  // back to ProbeBW
   APPARCH_CHECK(st.cwnd_bytes > 10000U);
 }
+
+APPARCH_TEST_CASE("QUIC RFC 9221 DATAGRAM frame encode/decode and unreliable transport") {
+  // Frame codec: 0x30 carries an explicit Length, 0x31 runs to end of packet.
+  {
+    QuicFrame with_len;
+    with_len.type = static_cast<std::uint64_t>(QuicFrameType::kDatagram);
+    with_len.data = "unreliable";
+    with_len.data.push_back('\0');
+    with_len.data.append("payload", 7U);
+    auto encoded = quic_encode_frame(with_len);
+    APPARCH_CHECK(encoded.ok());
+    auto decoded = quic_decode_frames(encoded.value());
+    APPARCH_CHECK(decoded.ok());
+    APPARCH_CHECK_EQ(decoded.value().size(), 1U);
+    APPARCH_CHECK_EQ(decoded.value().front().type,
+                     static_cast<std::uint64_t>(QuicFrameType::kDatagram));
+    APPARCH_CHECK_EQ(decoded.value().front().data, with_len.data);
+
+    QuicFrame no_len;
+    no_len.type = static_cast<std::uint64_t>(QuicFrameType::kDatagramNoLength);
+    no_len.data = "tail-datagram";
+    auto enc2 = quic_encode_frame(no_len);
+    APPARCH_CHECK(enc2.ok());
+    auto dec2 = quic_decode_frames(enc2.value());
+    APPARCH_CHECK(dec2.ok());
+    APPARCH_CHECK_EQ(dec2.value().size(), 1U);
+    APPARCH_CHECK_EQ(dec2.value().front().type,
+                     static_cast<std::uint64_t>(QuicFrameType::kDatagramNoLength));
+    APPARCH_CHECK_EQ(dec2.value().front().data, no_len.data);
+  }
+
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto opts = make_peer_options(true, c2s, s2c);
+  opts.max_datagram_frame_size = 1200U;
+  opts.peer_max_datagram_frame_size = 1200U;
+  auto client = QuicConnection::create(opts);
+  auto server_opts = make_peer_options(false, c2s, s2c);
+  server_opts.max_datagram_frame_size = 1200U;
+  server_opts.peer_max_datagram_frame_size = 1200U;
+  auto server = QuicConnection::create(server_opts);
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(server.ok());
+  if (!client.ok() || !server.ok()) return;
+
+  auto sent = client.value().send_datagram("hello-datagram");
+  APPARCH_CHECK(sent.ok());
+  APPARCH_CHECK_EQ(sent.value().size(), 1U);
+  auto unwrapped = quic_unprotect(c2s, sent.value().front(), 11U, 0U);
+  APPARCH_CHECK(unwrapped.ok());
+  if (!unwrapped.ok()) return;
+  auto qframes = quic_decode_frames(unwrapped.value().payload);
+  APPARCH_CHECK(qframes.ok());
+  APPARCH_CHECK_EQ(qframes.value().size(), 1U);
+  APPARCH_CHECK_EQ(qframes.value().front().type,
+                   static_cast<std::uint64_t>(QuicFrameType::kDatagram));
+  APPARCH_CHECK_EQ(qframes.value().front().data, std::string("hello-datagram"));
+
+  auto server_processed = server.value().receive_packet(sent.value().front());
+  APPARCH_CHECK(server_processed.ok());
+  APPARCH_CHECK_EQ(server_processed.value(), 1U);
+  auto received = server.value().take_datagrams();
+  APPARCH_CHECK(received.ok());
+  APPARCH_CHECK_EQ(received.value().size(), 1U);
+  APPARCH_CHECK_EQ(received.value().front(), std::string("hello-datagram"));
+  received = server.value().take_datagrams();
+  APPARCH_CHECK(received.ok());
+  APPARCH_CHECK_EQ(received.value().size(), 0U);
+
+  // 0x31 (no Length) is accepted on receive as well.
+  QuicFrame no_len;
+  no_len.type = static_cast<std::uint64_t>(QuicFrameType::kDatagramNoLength);
+  no_len.data = "from-server";
+  auto server_pkt = make_protected_frame_packet(s2c, "client-scid", 0U, no_len);
+  APPARCH_CHECK(client.value().receive_packet(server_pkt).ok());
+  auto cli_rx = client.value().take_datagrams();
+  APPARCH_CHECK(cli_rx.ok());
+  APPARCH_CHECK_EQ(cli_rx.value().size(), 1U);
+  APPARCH_CHECK_EQ(cli_rx.value().front(), std::string("from-server"));
+
+  APPARCH_CHECK(!client.value().send_datagram(std::string(1201U, 'x')).ok());
+  APPARCH_CHECK(!client.value().send_datagram(std::string(1200U, 'x')).ok());  // packet header overhead
+
+  // Unnegotiated endpoints reject DATAGRAM frames in both directions.
+  auto plain_opts = make_peer_options(true, c2s, s2c);
+  auto plain = QuicConnection::create(plain_opts);
+  APPARCH_CHECK(plain.ok());
+  APPARCH_CHECK(!plain.value().send_datagram("nope").ok());
+  auto plain_server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(plain_server.ok());
+  APPARCH_CHECK(!plain_server.value().receive_packet(sent.value().front()).ok());
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9000 NAT rebinding triggers PATH_CHALLENGE and validates path") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client.ok());
+  APPARCH_CHECK(server.ok());
+  APPARCH_CHECK(!client.value().rebinding_detected());
+  APPARCH_CHECK(!client.value().path_validated());
+
+  auto challenge = client.value().on_peer_address_change();
+  APPARCH_CHECK(challenge.ok());
+  APPARCH_CHECK(challenge.value().has_value());
+  APPARCH_CHECK(client.value().rebinding_detected());
+  APPARCH_CHECK(!client.value().path_validated());
+
+  auto unwrapped = quic_unprotect(c2s, challenge.value().value(), 11U, 0U);
+  APPARCH_CHECK(unwrapped.ok());
+  if (!unwrapped.ok()) return;
+  auto cframes = quic_decode_frames(unwrapped.value().payload);
+  APPARCH_CHECK(cframes.ok());
+  APPARCH_CHECK_EQ(cframes.value().size(), 1U);
+  APPARCH_CHECK_EQ(cframes.value().front().type,
+                   static_cast<std::uint64_t>(QuicFrameType::kPathChallenge));
+  APPARCH_CHECK_EQ(cframes.value().front().data.size(), 8U);
+
+  // A second address-change while validation is in flight must not emit a
+  // second challenge (RFC 9000 section 9.3).
+  auto extra = client.value().on_peer_address_change();
+  APPARCH_CHECK(extra.ok());
+  APPARCH_CHECK(!extra.value().has_value());
+
+  APPARCH_CHECK(server.value().receive_packet(challenge.value().value()).ok());
+  auto response = server.value().take_control();
+  APPARCH_CHECK(response.ok());
+  APPARCH_CHECK(response.value().has_value());
+  auto resp_unwrapped =
+      quic_unprotect(s2c, response.value().value(), 11U, 0U);
+  APPARCH_CHECK(resp_unwrapped.ok());
+  if (!resp_unwrapped.ok()) return;
+  auto rframes = quic_decode_frames(resp_unwrapped.value().payload);
+  APPARCH_CHECK(rframes.ok());
+  APPARCH_CHECK_EQ(rframes.value().size(), 1U);
+  APPARCH_CHECK_EQ(rframes.value().front().type,
+                   static_cast<std::uint64_t>(QuicFrameType::kPathResponse));
+  APPARCH_CHECK_EQ(rframes.value().front().data,
+                   cframes.value().front().data);
+
+  APPARCH_CHECK(client.value().receive_packet(response.value().value()).ok());
+  APPARCH_CHECK(client.value().path_validated());
+
+  // A further rebinding invalidates the path and sends a fresh challenge.
+  auto again = client.value().on_peer_address_change();
+  APPARCH_CHECK(again.ok());
+  APPARCH_CHECK(again.value().has_value());
+  APPARCH_CHECK(!client.value().path_validated());
+}

@@ -62,6 +62,9 @@ enum class QuicFrameType : std::uint64_t {
   kPathResponse = 0x1B,
   kConnectionClose = 0x1C,  // 0x1c (transport) / 0x1d (application)
   kHandshakeDone = 0x1E,
+  // RFC 9221 DATAGRAM: 0x30 (with Length), 0x31 (Length omitted).
+  kDatagram = 0x30,
+  kDatagramNoLength = 0x31,
 };
 
 constexpr std::uint8_t kQuicStreamBitOff = 0x04;
@@ -206,6 +209,11 @@ struct QuicConnectionOptions {
   QuicCongestionOptions congestion;
   // Idle timeout in ms on the caller's clock (0 disables; RFC 9000 section 10.1).
   std::int64_t idle_timeout_ms = 0;
+  // RFC 9221 max_datagram_frame_size transport parameter. 0 disables DATAGRAM
+  // reception; `peer_max_datagram_frame_size` is the peer's advertised limit
+  // (0 disables DATAGRAM transmission).
+  std::uint64_t max_datagram_frame_size = 0;
+  std::uint64_t peer_max_datagram_frame_size = 0;
 };
 
 struct QuicStreamData {
@@ -259,6 +267,14 @@ class QuicConnection final {
   // and flushes congestion-window- or pacing-deferred STREAM data.
   foundation::Result<std::vector<std::string>> retransmit(std::int64_t now_ms);
 
+  // RFC 9221: sends an unreliable DATAGRAM frame. Requires both local and peer
+  // max_datagram_frame_size to be set, and `data` to fit within both limits and
+  // one QUIC packet. DATAGRAM frames are never retransmitted.
+  foundation::Result<std::vector<std::string>> send_datagram(
+      std::string_view data);
+  // Takes received DATAGRAM payloads in arrival order.
+  foundation::Result<std::vector<std::string>> take_datagrams();
+
   // RFC 9000 section 9: switches the outgoing Destination Connection ID and
   // emits a PATH_CHALLENGE to validate the new path. The peer answers with a
   // PATH_RESPONSE (read via take_control()), which this connection matches to
@@ -266,6 +282,16 @@ class QuicConnection final {
   // Short-header DCID length must be 1..20 bytes; receive side matches any
   // issued local CID length using AEAD authentication.
   foundation::Result<std::string> migrate_to(std::string new_dcid);
+
+  // RFC 9000 section 9 NAT rebinding: signals that packets arrived from a new
+  // peer address while the Connection ID stayed the same. Queues a fresh
+  // PATH_CHALLENGE to validate the new path (returns its protected datagram,
+  // or nullopt if a challenge for another path is already in flight). The
+  // caller must not switch the UDP destination address until path_validated()
+  // becomes true after the peer's matching PATH_RESPONSE arrives.
+  foundation::Result<std::optional<std::string>> on_peer_address_change();
+  bool rebinding_detected() const noexcept;
+  bool path_validated() const noexcept;
 
   // RFC 9000 section 5.1.1: issues a new local connection ID to the peer via
   // NEW_CONNECTION_ID (sequence numbers start at 1; seq 0 is the initial

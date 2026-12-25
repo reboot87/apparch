@@ -832,12 +832,35 @@ struct QpackEncoder::Impl {
   // Unacknowledged field sections with non-zero RIC per stream (oldest first).
   std::map<std::uint64_t, std::deque<std::uint64_t>> outstanding_by_stream;
   std::size_t outstanding_total = 0U;
+  // Peer's SETTINGS_QPACK_BLOCKED_STREAMS (unlimited by default).
+  std::uint64_t max_blocked_streams = std::numeric_limits<std::uint64_t>::max();
 
   explicit Impl(std::uint64_t max_capacity)
       : max_table_capacity(max_capacity), table(0U) {}
 
   std::uint64_t max_entries() const noexcept {
     return max_table_capacity / kQpackEntrySizeOverhead;
+  }
+
+  bool stream_is_blocked(std::uint64_t stream_id) const noexcept {
+    auto it = outstanding_by_stream.find(stream_id);
+    return it != outstanding_by_stream.end() && !it->second.empty() &&
+           it->second.front() > known_received_count;
+  }
+
+  std::size_t blocked_stream_count() const noexcept {
+    std::size_t count = 0U;
+    for (const auto& entry : outstanding_by_stream) {
+      if (!entry.second.empty() && entry.second.front() > known_received_count) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+  bool can_block_stream(std::uint64_t stream_id) const noexcept {
+    return stream_is_blocked(stream_id) ||
+           blocked_stream_count() < max_blocked_streams;
   }
 
   // RFC 9204 section 2.1.1: only acknowledged entries may be evicted.
@@ -919,6 +942,12 @@ Result<std::string> QpackEncoder::set_capacity(std::uint64_t capacity) {
   return qpack_encode_encoder_instruction(instruction);
 }
 
+Result<void> QpackEncoder::set_max_blocked_streams(
+    std::uint64_t max_blocked_streams) {
+  impl_->max_blocked_streams = max_blocked_streams;
+  return {};
+}
+
 Result<QpackEncoder::EncodedSection> QpackEncoder::encode_field_section(
     const std::vector<HpackHeader>& headers,
     std::optional<std::uint64_t> stream_id) {
@@ -962,6 +991,14 @@ Result<QpackEncoder::EncodedSection> QpackEncoder::encode_field_section(
     const std::uint64_t dynamic_name_abs = dynamic_name.value_or(0U);
     if (!pseudo &&
         impl_->can_insert(QpackDynamicEntry{header.name, header.value}.size())) {
+      // A newly inserted entry makes RIC exceed Known Received Count, so the
+      // section may block its stream. Check the peer's blocked-stream limit
+      // before mutating the table or emitting encoder-stream bytes.
+      if (stream_id.has_value() &&
+          !impl_->can_block_stream(stream_id.value())) {
+        return Error(ErrorCode::kInvalidArgument,
+                     "QPACK: peer blocked streams limit exceeded");
+      }
       QpackEncoderInstruction instruction;
       if (static_name < kStaticTable.size()) {
         instruction.opcode = QpackEncoderOpcode::kInsertWithNameReference;
@@ -1010,6 +1047,12 @@ Result<QpackEncoder::EncodedSection> QpackEncoder::encode_field_section(
     }
   }
   const std::uint64_t ric = has_dynamic_ref ? max_abs + 1U : 0U;
+  if (ric != 0U && stream_id.has_value() &&
+      ric > impl_->known_received_count &&
+      !impl_->can_block_stream(stream_id.value())) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QPACK: peer blocked streams limit exceeded");
+  }
   const std::uint64_t base = ric;
   result.field_section = encode_ric(ric, impl_->max_entries());
   result.field_section.push_back('\0');  // Sign=0, Delta Base=0
@@ -1111,6 +1154,9 @@ std::size_t QpackEncoder::entry_count() const noexcept {
 }
 std::size_t QpackEncoder::outstanding_section_count() const noexcept {
   return impl_->outstanding_total;
+}
+std::size_t QpackEncoder::blocked_stream_count() const noexcept {
+  return impl_->blocked_stream_count();
 }
 
 // --------------------------- Stateful decoder ----------------------------
@@ -1219,6 +1265,14 @@ QpackDecoder::decode_field_section(std::string_view data,
     impl_->pending_decoder_stream.append(ack.value());
   }
   return lines;
+}
+
+Result<void> QpackDecoder::cancel_stream(std::uint64_t stream_id) {
+  auto instruction = qpack_encode_decoder_instruction(
+      {QpackDecoderOpcode::kStreamCancellation, stream_id});
+  if (!instruction) return instruction.error();
+  impl_->pending_decoder_stream.append(instruction.value());
+  return {};
 }
 
 std::string QpackDecoder::take_decoder_stream() {

@@ -1688,3 +1688,183 @@ APPARCH_TEST_CASE("HTTP/3 idle timeout closes connection and resets on activity"
     APPARCH_CHECK(client.value().idle_timed_out());
   }
 }
+
+APPARCH_TEST_CASE("QPACK encoder honors peer blocked streams limit and Stream Cancellation") {
+  QpackEncoder enc(1024U);
+  QpackDecoder dec(1024U);
+  auto cap = enc.set_capacity(1024U);
+  APPARCH_CHECK(cap.ok());
+  APPARCH_CHECK(dec.receive_encoder_stream(cap.value()).ok());
+  APPARCH_CHECK(enc.set_max_blocked_streams(1U).ok());
+
+  auto s0 = enc.encode_field_section({{"x-alpha", "1"}}, 0U);
+  APPARCH_CHECK(s0.ok());
+  APPARCH_CHECK_EQ(enc.blocked_stream_count(), 1U);
+  auto s4 = enc.encode_field_section({{"x-beta", "2"}}, 4U);
+  APPARCH_CHECK(!s4.ok());  // would block a second stream
+  APPARCH_CHECK_EQ(enc.insert_count(), 1U);  // rejected call did not mutate table
+  auto s0b = enc.encode_field_section({{"x-gamma", "3"}}, 0U);
+  APPARCH_CHECK(s0b.ok());  // same already-blocked stream may add sections
+  APPARCH_CHECK_EQ(enc.blocked_stream_count(), 1U);
+
+  std::string estream =
+      cap.value() + s0.value().encoder_stream + s0b.value().encoder_stream;
+  APPARCH_CHECK(dec.receive_encoder_stream(estream).ok());
+  auto d0 = dec.decode_field_section(s0.value().field_section, 0U);
+  APPARCH_CHECK(d0.ok() && d0.value().has_value());
+  auto d0b = dec.decode_field_section(s0b.value().field_section, 0U);
+  APPARCH_CHECK(d0b.ok() && d0b.value().has_value());
+  auto acks = dec.take_decoder_stream();
+  APPARCH_CHECK(enc.receive_decoder_stream(acks).ok());
+  APPARCH_CHECK_EQ(enc.blocked_stream_count(), 0U);
+  APPARCH_CHECK_EQ(enc.outstanding_section_count(), 0U);
+
+  APPARCH_CHECK(enc.set_max_blocked_streams(0U).ok());
+  auto stat = enc.encode_field_section({{":method", "GET"}, {":path", "/"}}, 8U);
+  APPARCH_CHECK(stat.ok());
+  auto dyn = enc.encode_field_section({{"x-delta", "4"}}, 8U);
+  APPARCH_CHECK(!dyn.ok());
+
+  auto krc_before = enc.known_received_count();
+  APPARCH_CHECK(dec.cancel_stream(20U).ok());
+  auto cancel_bytes = dec.take_decoder_stream();
+  auto cinstr = qpack_decode_decoder_stream(cancel_bytes);
+  APPARCH_CHECK(cinstr.ok());
+  APPARCH_CHECK_EQ(cinstr.value().size(), 1U);
+  APPARCH_CHECK(cinstr.value().front().opcode ==
+                QpackDecoderOpcode::kStreamCancellation);
+  APPARCH_CHECK_EQ(cinstr.value().front().value, 20U);
+  APPARCH_CHECK(enc.receive_decoder_stream(cancel_bytes).ok());
+  APPARCH_CHECK_EQ(enc.known_received_count(), krc_before);
+}
+
+APPARCH_TEST_CASE("HTTP/3 peer SETTINGS blocked-stream limit and cancel_stream") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto server_qopts = make_peer_options(false, c2s, s2c);
+  auto client_qopts = make_peer_options(true, c2s, s2c);
+  server_qopts.max_data = server_qopts.max_stream_data =
+      server_qopts.peer_max_data = server_qopts.peer_max_stream_data = 4194304U;
+  client_qopts.max_data = client_qopts.max_stream_data =
+      client_qopts.peer_max_data = client_qopts.peer_max_stream_data = 4194304U;
+
+  Http3SessionOptions copts;
+  copts.qpack_max_table_capacity = 1024U;
+  copts.qpack_blocked_streams = 0U;  // client forbids server from blocking streams
+  Http3SessionOptions sopts;
+  sopts.qpack_max_table_capacity = 1024U;
+  sopts.qpack_blocked_streams = 16U;
+
+  auto server = Http3ServerSession::create(create_quic_or_throw(server_qopts), sopts);
+  auto client = Http3Session::create(create_quic_or_throw(client_qopts), copts);
+  APPARCH_CHECK(server.ok());
+  APPARCH_CHECK(client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto pump = [&](int rounds, std::int64_t start_ms) {
+    std::int64_t now = start_ms;
+    for (int i = 0; i < rounds; ++i) {
+      auto c_out = client.value().drain(now);
+      if (!c_out.ok()) return false;
+      for (const auto& p : c_out.value()) {
+        if (!server.value().receive_packet(p, now).ok()) return false;
+      }
+      auto s_out = server.value().drain(now);
+      if (!s_out.ok()) return false;
+      for (const auto& p : s_out.value()) {
+        if (!client.value().receive_packet(p, now).ok()) return false;
+      }
+      now += 5;
+    }
+    return true;
+  };
+  APPARCH_CHECK(pump(2, 1000));
+
+  Http3Request req;
+  req.method = "GET";
+  req.scheme = "https";
+  req.authority = "example.com";
+  req.path = "/";
+  auto req_pkts = client.value().submit(req);
+  APPARCH_CHECK(req_pkts.ok());
+  if (!req_pkts.ok()) return;
+  for (const auto& p : req_pkts.value()) {
+    APPARCH_CHECK(server.value().receive_packet(p, 1010).ok());
+  }
+  APPARCH_CHECK(pump(3, 1010));
+  auto pending = server.value().pending_request_streams();
+  APPARCH_CHECK_EQ(pending.size(), 1U);
+
+  // Server's encoder learned client's SETTINGS_QPACK_BLOCKED_STREAMS=0 and
+  // refuses a response that would insert a dynamic entry / block a stream.
+  auto denied =
+      server.value().submit_response(0U, 200, "body", {{"x-dynamic-only", "abcdefghij"}});
+  APPARCH_CHECK(!denied.ok());
+  // Static-only response still works.
+  auto ok = server.value().submit_response(0U, 200, "ok");
+  APPARCH_CHECK(ok.ok());
+  if (!ok.ok()) return;
+  for (const auto& p : ok.value()) {
+    APPARCH_CHECK(client.value().receive_packet(p, 1020).ok());
+  }
+  APPARCH_CHECK(pump(2, 1020));
+  auto resp = client.value().take_response(0U);
+  APPARCH_CHECK(resp.ok() && resp.value().has_value());
+  if (resp.ok() && resp.value().has_value()) {
+    APPARCH_CHECK_EQ(resp.value().value().status, 200);
+    APPARCH_CHECK_EQ(resp.value().value().body, std::string("ok"));
+  }
+
+  // cancel_stream() emits a QPACK Stream Cancellation on the decoder stream.
+  auto client_cancel = client.value().cancel_stream(0U);
+  APPARCH_CHECK(client_cancel.ok());
+  bool saw_client_cancel = false;
+  for (const auto& p : client_cancel.value()) {
+    auto u = quic_unprotect(c2s, p, 11U, 0U);
+    if (!u.ok()) continue;
+    auto qframes = quic_decode_frames(u.value().payload);
+    if (!qframes.ok()) continue;
+    for (const auto& qf : qframes.value()) {
+      if (qf.stream_id != 10U || qf.data.empty() ||
+          static_cast<unsigned char>(qf.data[0]) != kQpackDecoderStreamType) {
+        continue;
+      }
+      auto instr = qpack_decode_decoder_stream_prefix(qf.data.substr(1U), nullptr);
+      if (!instr.ok()) continue;
+      for (const auto& ci : instr.value()) {
+        if (ci.opcode == QpackDecoderOpcode::kStreamCancellation &&
+            ci.value == 0U) {
+          saw_client_cancel = true;
+        }
+      }
+    }
+    APPARCH_CHECK(server.value().receive_packet(p, 1030).ok());
+  }
+  APPARCH_CHECK(saw_client_cancel);
+
+  auto server_cancel = server.value().cancel_stream(4U);
+  APPARCH_CHECK(server_cancel.ok());
+  bool saw_server_cancel = false;
+  for (const auto& p : server_cancel.value()) {
+    auto u = quic_unprotect(s2c, p, 11U, 0U);
+    if (!u.ok()) continue;
+    auto qframes = quic_decode_frames(u.value().payload);
+    if (!qframes.ok()) continue;
+    for (const auto& qf : qframes.value()) {
+      if (qf.stream_id != 11U || qf.data.empty() ||
+          static_cast<unsigned char>(qf.data[0]) != kQpackDecoderStreamType) {
+        continue;
+      }
+      auto instr = qpack_decode_decoder_stream_prefix(qf.data.substr(1U), nullptr);
+      if (!instr.ok()) continue;
+      for (const auto& ci : instr.value()) {
+        if (ci.opcode == QpackDecoderOpcode::kStreamCancellation &&
+            ci.value == 4U) {
+          saw_server_cancel = true;
+        }
+      }
+    }
+    APPARCH_CHECK(client.value().receive_packet(p, 1035).ok());
+  }
+  APPARCH_CHECK(saw_server_cancel);
+}

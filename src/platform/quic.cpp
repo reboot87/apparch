@@ -238,6 +238,15 @@ Result<std::string> quic_encode_frame(const QuicFrame& frame) {
     append_varint(out, frame.sequence_number);
     return out;
   }
+  if (type == static_cast<std::uint64_t>(QuicFrameType::kDatagram) ||
+      type == static_cast<std::uint64_t>(QuicFrameType::kDatagramNoLength)) {
+    append_varint(out, type);
+    if (type == static_cast<std::uint64_t>(QuicFrameType::kDatagram)) {
+      append_varint(out, static_cast<std::uint64_t>(frame.data.size()));
+    }
+    out.append(frame.data);
+    return out;
+  }
   return Error(ErrorCode::kUnsupported, "QUIC: unsupported frame type");
 }
 
@@ -447,6 +456,22 @@ Result<std::vector<QuicFrame>> quic_decode_frames(std::string_view payload) {
       if (!seq) return seq.error();
       frame.sequence_number = seq.value().first;
       pos += seq.value().second;
+    } else if (frame.type ==
+                   static_cast<std::uint64_t>(QuicFrameType::kDatagram) ||
+               frame.type ==
+                   static_cast<std::uint64_t>(QuicFrameType::kDatagramNoLength)) {
+      std::size_t len = payload.size() - pos;
+      if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kDatagram)) {
+        auto decoded_len = read_varint(payload, pos);
+        if (!decoded_len) return decoded_len.error();
+        len = static_cast<std::size_t>(decoded_len.value().first);
+        pos += decoded_len.value().second;
+        if (len > payload.size() - pos) {
+          return Error(ErrorCode::kFormat, "QUIC: DATAGRAM frame truncated");
+        }
+      }
+      frame.data.assign(payload.substr(pos, len));
+      pos += len;
     } else {
       return Error(ErrorCode::kFormat, "QUIC: unknown frame type");
     }
@@ -696,9 +721,13 @@ struct QuicConnection::Impl {
   std::int64_t pacing_last_ms = 0;
   bool pacing_initialized = false;
 
-  // RFC 9000 path validation.
+  // RFC 9000 path validation / NAT rebinding.
   std::string path_challenge;
   bool path_validated = false;
+  bool rebinding_detected_flag = false;
+
+  // RFC 9221 unreliable DATAGRAM payloads received in arrival order.
+  std::deque<std::string> received_datagrams;
 
   // RFC 9000 section 5.1 connection ID pool state.
   struct PeerCid {
@@ -731,6 +760,18 @@ struct QuicConnection::Impl {
     if (explicit_now_ms < 0) return;
     last_activity_ms = explicit_now_ms;
     activity_seen = true;
+  }
+
+  static std::string make_path_challenge() {
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<int> dist(0, 255);
+    std::string challenge;
+    challenge.reserve(8U);
+    for (int i = 0; i < 8; ++i) {
+      challenge.push_back(static_cast<char>(dist(gen)));
+    }
+    return challenge;
   }
 
   explicit Impl(QuicConnectionOptions o) : options(std::move(o)) {
@@ -1407,6 +1448,19 @@ struct QuicConnection::Impl {
         static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId)) {
       return handle_retire_connection_id(frame);
     }
+    if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kDatagram) ||
+        frame.type ==
+            static_cast<std::uint64_t>(QuicFrameType::kDatagramNoLength)) {
+      // RFC 9221 section 4: receiving DATAGRAM without advertising
+      // max_datagram_frame_size is FRAME_UNEXPECTED; exceeding the advertised
+      // limit is FRAME_ENCODING_ERROR.
+      if (options.max_datagram_frame_size == 0U ||
+          frame.data.size() > options.max_datagram_frame_size) {
+        return Error(ErrorCode::kFormat, "QUIC: unexpected DATAGRAM frame");
+      }
+      received_datagrams.push_back(frame.data);
+      return {};
+    }
     if ((frame.type & ~0x07ULL) == kStream) {
       StreamRx& state = rx[frame.stream_id];
       for (std::size_t i = 0U; i < frame.data.size(); ++i) {
@@ -1804,6 +1858,76 @@ Result<std::vector<std::string>> QuicConnection::retransmit(
   return out;
 }
 
+Result<std::vector<std::string>> QuicConnection::send_datagram(
+    std::string_view data) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (s.options.max_datagram_frame_size == 0U ||
+      s.options.peer_max_datagram_frame_size == 0U) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: DATAGRAM not negotiated (max_datagram_frame_size)");
+  }
+  if (data.size() > s.options.max_datagram_frame_size ||
+      data.size() > s.options.peer_max_datagram_frame_size) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: DATAGRAM exceeds max_datagram_frame_size");
+  }
+  // One DATAGRAM frame must fit in a single packet (no fragmentation).
+  const std::size_t pn_len = quic_packet_number_length(s.next_pn, 0U);
+  const std::size_t overhead =
+      1U + s.options.dcid.size() + pn_len + 1U + 2U + kQuicAeadTagSize;
+  if (data.size() + overhead > s.options.max_packet_payload) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: DATAGRAM exceeds packet payload");
+  }
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kDatagram);
+  frame.data.assign(data);
+  return s.emit_frame(frame);
+}
+
+Result<std::vector<std::string>> QuicConnection::take_datagrams() {
+  if (!impl_) {
+    return Error(ErrorCode::kInvalidState, "QUIC: no connection");
+  }
+  std::vector<std::string> out;
+  while (!impl_->received_datagrams.empty()) {
+    out.push_back(std::move(impl_->received_datagrams.front()));
+    impl_->received_datagrams.pop_front();
+  }
+  return out;
+}
+
+Result<std::optional<std::string>> QuicConnection::on_peer_address_change() {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  s.rebinding_detected_flag = true;
+  if (!s.path_challenge.empty()) {
+    return std::optional<std::string>{};
+  }
+  const std::string challenge = Impl::make_path_challenge();
+  s.path_challenge = challenge;
+  s.path_validated = false;
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
+  frame.data = challenge;
+  auto emitted = s.emit_frame(frame);
+  if (!emitted) return emitted.error();
+  return std::optional<std::string>(std::move(emitted.value().front()));
+}
+
+bool QuicConnection::rebinding_detected() const noexcept {
+  return impl_ && impl_->rebinding_detected_flag;
+}
+
+bool QuicConnection::path_validated() const noexcept {
+  return impl_ && impl_->path_validated;
+}
+
 Result<std::string> QuicConnection::migrate_to(std::string new_dcid) {
   if (!impl_ || impl_->is_closed) {
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
@@ -1816,14 +1940,7 @@ Result<std::string> QuicConnection::migrate_to(std::string new_dcid) {
     return Error(ErrorCode::kInvalidArgument,
                  "QUIC: migrated DCID length must be 1..20 bytes");
   }
-  std::random_device rd;
-  std::mt19937 gen(rd());
-  std::uniform_int_distribution<int> dist(0, 255);
-  std::string challenge;
-  challenge.reserve(8U);
-  for (int i = 0; i < 8; ++i) {
-    challenge.push_back(static_cast<char>(dist(gen)));
-  }
+  const std::string challenge = Impl::make_path_challenge();
   s.options.dcid = std::move(new_dcid);
   for (const auto& entry : s.peer_cids) {
     if (entry.cid == s.options.dcid) {

@@ -170,6 +170,12 @@ class Http3Session final {
   foundation::Result<std::optional<Http3Response>> take_response(
       std::uint64_t stream_id);
 
+  // Cancels `stream_id`: drops its response state and emits a QPACK Stream
+  // Cancellation instruction on the decoder stream when dynamic QPACK is
+  // active (RFC 9204 section 4.4.2).
+  foundation::Result<std::vector<std::string>> cancel_stream(
+      std::uint64_t stream_id);
+
   // Takes the peer's SETTINGS parameters once received on its control stream.
   foundation::Result<std::optional<
       std::vector<std::pair<std::uint64_t, std::uint64_t>>>>
@@ -238,6 +244,12 @@ class Http3ServerSession final {
   foundation::Result<std::optional<Http3Request>> take_request(
       std::uint64_t stream_id);
   std::vector<std::uint64_t> pending_request_streams() const noexcept;
+
+  // Cancels `stream_id`: drops its request state and emits a QPACK Stream
+  // Cancellation instruction on the decoder stream when dynamic QPACK is
+  // active (RFC 9204 section 4.4.2).
+  foundation::Result<std::vector<std::string>> cancel_stream(
+      std::uint64_t stream_id);
 
   foundation::Result<std::optional<
       std::vector<std::pair<std::uint64_t, std::uint64_t>>>>

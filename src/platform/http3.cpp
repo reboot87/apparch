@@ -173,6 +173,20 @@ Result<std::vector<HpackHeader>> http3_encode_response_headers(
   return out;
 }
 
+// Applies peer SETTINGS_QPACK_BLOCKED_STREAMS to the local encoder so it never
+// emits a field section that would block more streams than the peer allows.
+Result<void> apply_peer_qpack_settings(
+    QpackEncoder& encoder,
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>>& settings) {
+  for (const auto& setting : settings) {
+    if (setting.first == kHttp3SettingQpackBlockedStreams) {
+      auto applied = encoder.set_max_blocked_streams(setting.second);
+      if (!applied) return applied;
+    }
+  }
+  return {};
+}
+
 // --------------------------- Session -----------------------------------
 
 struct Http3Session::Impl {
@@ -310,6 +324,18 @@ struct Http3Session::Impl {
     return {};
   }
 
+  // RFC 9204 section 4.4.2: emit Stream Cancellation for a request stream that
+  // will not be processed further, and drop its local state.
+  Result<void> queue_cancel_stream(std::uint64_t stream_id) {
+    if (!dynamic_qpack()) return {};
+    auto cancelled = qpack_decoder.cancel_stream(stream_id);
+    if (!cancelled) return cancelled.error();
+    blocked_headers.erase(stream_id);
+    responses.erase(stream_id);
+    response_ready.erase(stream_id);
+    return drain_decoder_instructions();
+  }
+
   Result<void> consume_qpack_encoder_stream(std::uint64_t stream_id) {
     auto& buf = stream_buffers[stream_id];
     std::size_t consumed = 0U;
@@ -413,6 +439,8 @@ struct Http3Session::Impl {
         }
         auto settings = http3_decode_settings(frame.payload);
         if (!settings) return settings.error();
+        auto applied = apply_peer_qpack_settings(qpack_encoder, settings.value());
+        if (!applied) return applied;
         peer_settings = std::move(settings.value());
       } else if (frame.type ==
                  static_cast<std::uint64_t>(Http3FrameType::kGoaway)) {
@@ -596,6 +624,16 @@ Result<std::optional<Http3Response>> Http3Session::take_response(
   impl_->responses.erase(it);
   impl_->response_ready.erase(stream_id);
   return std::optional<Http3Response>(std::move(result));
+}
+
+Result<std::vector<std::string>> Http3Session::cancel_stream(
+    std::uint64_t stream_id) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  auto queued = impl_->queue_cancel_stream(stream_id);
+  if (!queued) return queued.error();
+  std::vector<std::string> out;
+  out.swap(impl_->pending_out);
+  return out;
 }
 
 Result<std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>>
@@ -823,6 +861,19 @@ struct Http3ServerSession::Impl {
     return {};
   }
 
+  // RFC 9204 section 4.4.2: emit Stream Cancellation for a request stream that
+  // is being dropped (e.g. ignored after GOAWAY) and clear its local state.
+  Result<void> queue_cancel_stream(std::uint64_t stream_id) {
+    if (!dynamic_qpack()) return {};
+    auto cancelled = qpack_decoder.cancel_stream(stream_id);
+    if (!cancelled) return cancelled.error();
+    blocked_headers.erase(stream_id);
+    requests.erase(stream_id);
+    request_headers_ready.erase(stream_id);
+    received_requests.erase(stream_id);
+    return drain_decoder_instructions();
+  }
+
   Result<void> apply_request_headers(std::uint64_t stream_id,
                                      const std::vector<HpackHeader>& fields) {
     Http3Request parsed;
@@ -900,6 +951,8 @@ struct Http3ServerSession::Impl {
       }
       auto settings = http3_decode_settings(frame.payload);
       if (!settings) return settings.error();
+      auto applied = apply_peer_qpack_settings(qpack_encoder, settings.value());
+      if (!applied) return applied;
       peer_settings = std::move(settings.value());
       return {};
     }
@@ -929,7 +982,8 @@ struct Http3ServerSession::Impl {
       }
       if (sent_goaway_id.has_value() && stream_id >= sent_goaway_id.value()) {
         ignored_streams.insert(stream_id);
-        requests.erase(stream_id);
+        auto cancelled = queue_cancel_stream(stream_id);
+        if (!cancelled) return cancelled;
         return {};
       }
       if (frame.payload.size() > options.max_field_section_size) {
@@ -1110,22 +1164,26 @@ Result<std::vector<std::string>> Http3ServerSession::submit_response(
   if (!headers) return headers.error();
 
   std::string qpack_section;
-  std::vector<std::string> out;
-  out.insert(out.end(), impl_->pending_out.begin(), impl_->pending_out.end());
-  impl_->pending_out.clear();
+  std::string encoder_stream_delta;
   if (impl_->dynamic_qpack()) {
     auto encoded =
         impl_->qpack_encoder.encode_field_section(headers.value(), stream_id);
     if (!encoded) return encoded.error();
-    impl_->qpack_encoder_stream_out.append(encoded.value().encoder_stream);
+    encoder_stream_delta = std::move(encoded.value().encoder_stream);
     qpack_section = std::move(encoded.value().field_section);
-    auto flushed = impl_->flush_qpack_streams();
-    if (!flushed) return flushed.error();
-    out.insert(out.end(), flushed.value().begin(), flushed.value().end());
   } else {
     auto encoded = qpack_encode_field_section(headers.value());
     if (!encoded) return encoded.error();
     qpack_section = std::move(encoded.value());
+  }
+  std::vector<std::string> out;
+  out.insert(out.end(), impl_->pending_out.begin(), impl_->pending_out.end());
+  impl_->pending_out.clear();
+  if (impl_->dynamic_qpack()) {
+    impl_->qpack_encoder_stream_out.append(encoder_stream_delta);
+    auto flushed = impl_->flush_qpack_streams();
+    if (!flushed) return flushed.error();
+    out.insert(out.end(), flushed.value().begin(), flushed.value().end());
   }
   std::string payload =
       http3_encode_frame({static_cast<std::uint64_t>(Http3FrameType::kHeaders),
@@ -1184,6 +1242,16 @@ std::vector<std::uint64_t> Http3ServerSession::pending_request_streams()
       out.push_back(entry.first);
     }
   }
+  return out;
+}
+
+Result<std::vector<std::string>> Http3ServerSession::cancel_stream(
+    std::uint64_t stream_id) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  auto queued = impl_->queue_cancel_stream(stream_id);
+  if (!queued) return queued.error();
+  std::vector<std::string> out;
+  out.swap(impl_->pending_out);
   return out;
 }
 
