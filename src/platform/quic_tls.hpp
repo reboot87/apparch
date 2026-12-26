@@ -15,6 +15,10 @@
 // headers expose no OpenSSL types. Callers drive the session explicitly with
 // `start()`, `receive()` and `retransmit()` — no background threads or sockets.
 //
+// Supports RFC 9001 section 6 Key Update (`initiate_key_update`) and TLS peer
+// leaf certificate / SPKI public-key pinning (`TlsOptions::pinned_certificate_
+// sha256` and `pinned_public_key_sha256`).
+//
 // Boundaries: TLS_AES_128_GCM_SHA256 only; no Retry / Version Negotiation /
 // 0-RTT / packet coalescing on send (receive handles coalesced long-header
 // packets and a trailing short-header packet); CRYPTO and 1-RTT ACK/loss state
@@ -78,8 +82,9 @@ struct QuicTlsOptions {
   std::string scid;
   // TLS settings: `server_name` (SNI + client hostname check), `verify_peer`,
   // `ca_file`/`ca_certificate_pem`, `cert_file`/`key_file` or PEM equivalents,
-  // `request_client_cert`, and `alpn_protocols` (RFC 9001 requires ALPN; an
-  // empty list defaults to `{"h3"}`).
+  // `request_client_cert`, `pinned_certificate_sha256` /
+  // `pinned_public_key_sha256` (independent of `verify_peer`), and
+  // `alpn_protocols` (RFC 9001 requires ALPN; an empty list defaults to `{"h3"}`).
   TlsOptions tls;
   // Local transport parameters to advertise in the TLS handshake.
   QuicTransportParameters transport_parameters;
@@ -140,6 +145,18 @@ class QuicTlsSession final {
   QuicCongestionStats congestion_stats() const noexcept;
   QuicFlowControlStats flow_stats() const noexcept;
 
+  // RFC 9001 section 6 Key Update over 1-RTT (requires connected() == true).
+  // Derives next-generation write keys via "quic ku" HKDF-Expand-Label, flips
+  // the Key Phase bit and returns immediate protected datagrams (a PING plus
+  // pending ACK/control frames) using the new keys. Consecutive updates are
+  // rejected with kInvalidState until the peer ACKs a packet sent with the
+  // current write keys (and handshake completion is required).
+  foundation::Result<std::vector<std::string>> initiate_key_update(
+      std::int64_t now_ms = -1);
+  bool key_phase() const noexcept;           // current 1-RTT send Key Phase bit
+  bool key_update_pending() const noexcept;  // awaiting ACK of current phase
+  std::uint64_t key_update_count() const noexcept;  // completed KU generations
+
   // RFC 9221 DATAGRAM over 1-RTT (requires max_datagram_frame_size configured
   // on both peers' transport parameters). Never retransmitted.
   foundation::Result<std::vector<std::string>> send_datagram(
@@ -157,6 +174,9 @@ class QuicTlsSession final {
   // Lower-case hex SHA-256 of the peer's leaf DER certificate, or "" when the
   // peer sent no certificate (e.g. unverified server-side client with mTLS off).
   std::string peer_certificate_sha256_hex() const;
+  // Lower-case hex SHA-256 of the peer's leaf SubjectPublicKeyInfo (SPKI) DER,
+  // matching `TlsOptions::pinned_public_key_sha256` pins; "" when unavailable.
+  std::string peer_public_key_sha256_hex() const;
 
   const QuicTransportParameters& local_transport_parameters() const noexcept;
   std::optional<QuicTransportParameters> peer_transport_parameters() const;

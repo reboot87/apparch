@@ -128,6 +128,7 @@ struct QuicHeader {
   std::string scid;
   std::string token;
   std::uint64_t packet_number = 0;
+  bool key_phase = false;  // short-header Key Phase bit (0x04)
 };
 
 // Encodes a plaintext header (including the packet number of `pn_length`
@@ -383,6 +384,27 @@ class QuicConnection final {
   // Per-stream peer-advertised send limit (initial value for unopened streams).
   std::uint64_t stream_peer_max_data(std::uint64_t stream_id) const noexcept;
   QuicFlowControlStats flow_stats() const noexcept;
+
+  // RFC 9001 section 6 Key Update on 1-RTT packets. Enabled by supplying the
+  // current 1-RTT TLS traffic secrets (32 bytes each for SHA-256 cipher suites);
+  // subsequent generations derive via HKDF-Expand-Label("quic ku") keeping the
+  // header protection key unchanged. Incoming packets whose Key Phase bit has
+  // flipped and decrypt with the next-generation read keys automatically advance
+  // read keys and update local send keys to the matching phase before ACKs are
+  // generated. Consecutive local initiations are gated on receiving an ACK for a
+  // packet sent with the current write keys.
+  foundation::Result<void> enable_key_updates(std::string current_read_secret,
+                                             std::string current_write_secret);
+  bool key_updates_enabled() const noexcept;
+  bool key_phase() const noexcept;          // current outgoing Key Phase bit
+  bool key_update_pending() const noexcept; // awaiting ACK of current-phase packet
+  std::uint64_t key_update_count() const noexcept;  // completed KU generations
+  // Switches outgoing write keys to the next generation, flips the Key Phase bit
+  // and immediately emits a short-header PING packet protected with the new keys
+  // so the peer learns the new phase promptly. Retransmissions also use the new
+  // write keys with fresh packet numbers.
+  foundation::Result<std::vector<std::string>> initiate_key_update(
+      std::int64_t now_ms = -1);
 
  private:
   struct Impl;

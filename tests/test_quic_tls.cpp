@@ -175,6 +175,16 @@ APPARCH_TEST_CASE("QuicTlsSession reports kNotConfigured without OpenSSL TLS bac
   auto server = QuicTlsSession::create(make_server_options());
   APPARCH_CHECK(!server.ok());
   APPARCH_CHECK(server.error().code == static_cast<std::uint32_t>(apparch::foundation::ErrorCode::kNotConfigured));
+
+  QuicTlsSession empty_session;
+  APPARCH_CHECK(!empty_session.key_phase());
+  APPARCH_CHECK(!empty_session.key_update_pending());
+  APPARCH_CHECK_EQ(empty_session.key_update_count(), std::uint64_t(0U));
+  APPARCH_CHECK(empty_session.peer_public_key_sha256_hex().empty());
+  auto ku = empty_session.initiate_key_update(1000);
+  APPARCH_CHECK(!ku.ok());
+  APPARCH_CHECK(ku.error().code ==
+                static_cast<std::uint32_t>(apparch::foundation::ErrorCode::kNotConfigured));
 }
 
 APPARCH_TEST_CASE("QuicTlsSession runs real TLS 1.3 handshake, ALPN and 1-RTT streams") {
@@ -652,4 +662,258 @@ APPARCH_TEST_CASE("QuicTlsSession backpressure metrics and window replenishment"
   APPARCH_CHECK(server.flow_stats().pending_stream_bytes == 0U);
   APPARCH_CHECK(client.congestion_stats().cwnd_bytes > 0U);
   APPARCH_CHECK(server.congestion_stats().cwnd_bytes > 0U);
+}
+
+APPARCH_TEST_CASE("QuicTlsSession Key Update converges keys and carries bulk streams") {
+  if (!quic_tls_available()) return;
+
+  auto co = make_client_options();
+  auto so = make_server_options();
+  auto cr = QuicTlsSession::create(co);
+  auto sr = QuicTlsSession::create(so);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+  APPARCH_CHECK(pump_handshake(client, server, 1000));
+  APPARCH_CHECK(!client.key_phase() && !server.key_phase());
+  APPARCH_CHECK_EQ(client.key_update_count(), std::uint64_t(0U));
+
+  auto pump = [&](std::vector<std::string> c2s, std::vector<std::string> s2c,
+                  std::int64_t& now) {
+    for (int round = 0; round < 60; ++round) {
+      now += 3;
+      std::vector<std::string> next_c2s;
+      std::vector<std::string> next_s2c;
+      for (const auto& p : s2c) {
+        auto r = client.receive(p, now);
+        APPARCH_CHECK(r.ok());
+        if (r.ok()) for (auto& q : r.value()) next_c2s.push_back(std::move(q));
+      }
+      for (const auto& p : c2s) {
+        auto r = server.receive(p, now);
+        APPARCH_CHECK(r.ok());
+        if (r.ok()) for (auto& q : r.value()) next_s2c.push_back(std::move(q));
+      }
+      auto c_aux = client.take_aux_datagrams();
+      if (c_aux.ok()) for (auto& q : c_aux.value()) next_c2s.push_back(std::move(q));
+      auto s_aux = server.take_aux_datagrams();
+      if (s_aux.ok()) for (auto& q : s_aux.value()) next_s2c.push_back(std::move(q));
+      c2s = std::move(next_c2s);
+      s2c = std::move(next_s2c);
+      if (c2s.empty() && s2c.empty() && !client.key_update_pending() &&
+          !server.key_update_pending()) {
+        return;
+      }
+    }
+  };
+
+  std::int64_t now = 2000;
+  // 1) Client-initiated Key Update.
+  auto ku_c = client.initiate_key_update(now);
+  APPARCH_CHECK(ku_c.ok());
+  if (!ku_c.ok()) return;
+  APPARCH_CHECK(client.key_phase());
+  APPARCH_CHECK(client.key_update_pending());
+  APPARCH_CHECK(!client.initiate_key_update(now + 1).ok());
+  std::vector<std::string> c2s;
+  for (const auto& p : ku_c.value()) c2s.push_back(p);
+  // Deliver to server so it promotes, then pump until ACK confirmation.
+  pump(std::move(c2s), {}, now);
+  APPARCH_CHECK(!client.key_update_pending());
+  APPARCH_CHECK(client.key_phase() && server.key_phase());
+  APPARCH_CHECK_EQ(client.key_phase(), server.key_phase());
+  APPARCH_CHECK(client.key_update_count() >= 1U && server.key_update_count() >= 1U);
+
+  // 2) Transfer 256 KiB over the updated keys (server -> client stream 4 uni).
+  std::string bulk(256U * 1024U, '\0');
+  for (std::size_t i = 0; i < bulk.size(); ++i) {
+    bulk[i] = static_cast<char>((i * 13U) % 251U);
+  }
+  auto sent = server.send_stream(4U, bulk, true, now);
+  APPARCH_CHECK(sent.ok());
+  if (!sent.ok()) return;
+  c2s.clear();
+  std::vector<std::string> s2c = std::move(sent).take();
+  std::string got;
+  for (int round = 0; round < 4000 && got.size() < bulk.size(); ++round) {
+    now += 3;
+    std::vector<std::string> next_c2s;
+    std::vector<std::string> next_s2c;
+    for (const auto& p : s2c) {
+      auto r = client.receive(p, now);
+      APPARCH_CHECK(r.ok());
+      if (r.ok()) for (auto& q : r.value()) next_c2s.push_back(std::move(q));
+    }
+    for (const auto& p : c2s) {
+      auto r = server.receive(p, now);
+      APPARCH_CHECK(r.ok());
+      if (r.ok()) for (auto& q : r.value()) next_s2c.push_back(std::move(q));
+    }
+    c2s = std::move(next_c2s);
+    s2c = std::move(next_s2c);
+    for (int k = 0; k < 4; ++k) {
+      auto rd = client.read_stream(4U);
+      if (rd.ok()) got.append(rd.value().data);
+    }
+    auto c_aux = client.take_aux_datagrams();
+    if (c_aux.ok()) for (auto& q : c_aux.value()) c2s.push_back(std::move(q));
+    auto c_re = client.retransmit(now);
+    if (c_re.ok()) for (auto& q : c_re.value()) c2s.push_back(std::move(q));
+    auto s_re = server.retransmit(now);
+    if (s_re.ok()) for (auto& q : s_re.value()) s2c.push_back(std::move(q));
+  }
+  APPARCH_CHECK_EQ(got.size(), bulk.size());
+  APPARCH_CHECK(got == bulk);
+
+  // 3) Server-initiated Key Update is the 2nd update overall -> phase false.
+  auto ku_s = server.initiate_key_update(now);
+  APPARCH_CHECK(ku_s.ok());
+  if (ku_s.ok()) pump({}, std::move(ku_s).take(), now);
+  APPARCH_CHECK(!server.key_phase());
+  APPARCH_CHECK_EQ(client.key_phase(), server.key_phase());
+  APPARCH_CHECK(!server.key_update_pending());
+  APPARCH_CHECK_EQ(client.key_update_count(), std::uint64_t(2U));
+  APPARCH_CHECK_EQ(server.key_update_count(), std::uint64_t(2U));
+}
+
+APPARCH_TEST_CASE("QuicTlsSession enforces certificate and public-key pinning") {
+  if (!quic_tls_available()) return;
+
+  using apparch::foundation::ErrorCode;
+  // Probe a baseline handshake to obtain real cert and SPKI digests.
+  std::string cert_pin;
+  std::string spki_pin;
+  {
+    auto cr = QuicTlsSession::create(make_client_options());
+    auto sr = QuicTlsSession::create(make_server_options());
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    APPARCH_CHECK(pump_handshake(client, server, 1000));
+    cert_pin = client.peer_certificate_sha256_hex();
+    spki_pin = client.peer_public_key_sha256_hex();
+  }
+  APPARCH_CHECK_EQ(cert_pin.size(), static_cast<std::size_t>(64U));
+  APPARCH_CHECK_EQ(spki_pin.size(), static_cast<std::size_t>(64U));
+  APPARCH_CHECK(!cert_pin.empty() && spki_pin != cert_pin);
+
+  // Formatted uppercase colon-separated pin normalises and matches; verify_peer
+  // stays false because pins are independent of CA verification.
+  std::string formatted;
+  for (std::size_t i = 0; i < cert_pin.size(); ++i) {
+    if (i > 0 && i % 2U == 0U) formatted.push_back(':');
+    char c = cert_pin[i];
+    formatted.push_back(c >= 'a' && c <= 'f' ? static_cast<char>(c - 'a' + 'A') : c);
+  }
+  {
+    auto co = make_client_options();
+    co.tls.pinned_certificate_sha256 = {formatted};
+    co.tls.pinned_public_key_sha256 = {spki_pin};
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(make_server_options());
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    APPARCH_CHECK(pump_handshake(client, server, 1000));
+    APPARCH_CHECK(client.connected());
+    APPARCH_CHECK_EQ(client.peer_public_key_sha256_hex(), spki_pin);
+  }
+
+  // Wrong certificate pin fails the handshake with kExternal.
+  {
+    auto co = make_client_options();
+    co.tls.pinned_certificate_sha256 = {std::string(64U, '0')};
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(make_server_options());
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+
+    std::vector<std::string> to_server;
+    auto c0 = client.start(1000);
+    APPARCH_CHECK(c0.ok());
+    if (c0.ok()) for (auto& p : c0.value()) to_server.push_back(std::move(p));
+    bool saw_pin_failure = false;
+    std::int64_t now = 1000;
+    for (int round = 0; round < 80 && !saw_pin_failure; ++round) {
+      now += 5;
+      std::vector<std::string> s_replies;
+      for (const auto& p : to_server) {
+        auto r = server.receive(p, now);
+        if (r.ok()) for (auto& q : r.value()) s_replies.push_back(std::move(q));
+      }
+      std::vector<std::string> c_replies;
+      for (const auto& p : s_replies) {
+        auto r = client.receive(p, now);
+        if (!r.ok()) {
+          APPARCH_CHECK(r.error().code == static_cast<std::uint32_t>(ErrorCode::kExternal));
+          saw_pin_failure = true;
+          break;
+        }
+        for (auto& q : r.value()) c_replies.push_back(std::move(q));
+      }
+      to_server = std::move(c_replies);
+    }
+    APPARCH_CHECK(saw_pin_failure);
+    APPARCH_CHECK(!client.connected());
+    APPARCH_CHECK(!client.last_error().empty());
+  }
+
+  // Correct cert pin + wrong SPKI pin also fails.
+  {
+    auto co = make_client_options();
+    co.tls.pinned_certificate_sha256 = {cert_pin};
+    co.tls.pinned_public_key_sha256 = {std::string(64U, 'f')};
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(make_server_options());
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+
+    std::vector<std::string> to_server;
+    auto c0 = client.start(1000);
+    APPARCH_CHECK(c0.ok());
+    if (c0.ok()) for (auto& p : c0.value()) to_server.push_back(std::move(p));
+    bool failed = false;
+    std::int64_t now = 1000;
+    for (int round = 0; round < 80 && !failed; ++round) {
+      now += 5;
+      std::vector<std::string> s_replies;
+      for (const auto& p : to_server) {
+        auto r = server.receive(p, now);
+        if (r.ok()) for (auto& q : r.value()) s_replies.push_back(std::move(q));
+      }
+      std::vector<std::string> c_replies;
+      for (const auto& p : s_replies) {
+        auto r = client.receive(p, now);
+        if (!r.ok()) {
+          failed = true;
+          break;
+        }
+        for (auto& q : r.value()) c_replies.push_back(std::move(q));
+      }
+      to_server = std::move(c_replies);
+    }
+    APPARCH_CHECK(failed);
+    APPARCH_CHECK(!client.connected());
+  }
+
+  // Malformed pins are rejected at create() with kInvalidArgument.
+  {
+    auto co = make_client_options();
+    co.tls.pinned_certificate_sha256 = {"abcd"};
+    APPARCH_CHECK(!QuicTlsSession::create(co).ok());
+    co = make_client_options();
+    co.tls.pinned_public_key_sha256 = {std::string(64U, 'z')};
+    auto r = QuicTlsSession::create(co);
+    APPARCH_CHECK(!r.ok());
+    if (!r.ok()) {
+      APPARCH_CHECK(r.error().code == static_cast<std::uint32_t>(ErrorCode::kInvalidArgument));
+    }
+  }
 }

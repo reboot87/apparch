@@ -106,6 +106,21 @@ std::string QuicTlsSession::alpn() const { return {}; }
 
 std::string QuicTlsSession::peer_certificate_sha256_hex() const { return {}; }
 
+std::string QuicTlsSession::peer_public_key_sha256_hex() const { return {}; }
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::initiate_key_update(
+    std::int64_t now_ms) {
+  (void)now_ms;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+bool QuicTlsSession::key_phase() const noexcept { return false; }
+
+bool QuicTlsSession::key_update_pending() const noexcept { return false; }
+
+std::uint64_t QuicTlsSession::key_update_count() const noexcept { return 0U; }
+
 const QuicTransportParameters& QuicTlsSession::local_transport_parameters()
     const noexcept {
   static const QuicTransportParameters kDefault;

@@ -24,6 +24,7 @@
 #endif
 
 #include <openssl/bio.h>
+#include <openssl/evp.h>
 #include <openssl/err.h>
 #include <openssl/opensslv.h>
 #include <openssl/pem.h>
@@ -45,6 +46,7 @@
 #include <vector>
 
 #include "foundation/text/checksum.hpp"
+#include "platform/detail/tls_policy.hpp"
 
 namespace apparch::platform {
 
@@ -954,6 +956,65 @@ struct QuicTlsEngine {
 
   // ---- TLS state machine ----
 
+  Result<void> verify_peer_pins() {
+    const auto& cert_pins = options.tls.pinned_certificate_sha256;
+    const auto& spki_pins = options.tls.pinned_public_key_sha256;
+    if (cert_pins.empty() && spki_pins.empty()) return {};
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    X509* cert = SSL_get1_peer_certificate(ssl);
+#else
+    X509* cert = SSL_get_peer_certificate(ssl);
+#endif
+    if (cert == nullptr) {
+      fail("certificate/public-key pinning configured but peer sent no certificate");
+      return Error(ErrorCode::kExternal, last_error);
+    }
+    auto fail_pin = [&](const char* msg) {
+      std::string text = msg;
+      text += ": ";
+      text += last_error.empty() ? "pin digest mismatch" : last_error;
+      last_error = text;
+      failed = true;
+      return Result<void>(Error(ErrorCode::kExternal, text));
+    };
+    if (!cert_pins.empty()) {
+      unsigned char* der = nullptr;
+      const int size = i2d_X509(cert, &der);
+      if (size <= 0 || der == nullptr) {
+        if (der != nullptr) OPENSSL_free(der);
+        X509_free(cert);
+        return fail_pin("failed to encode peer certificate for pinning");
+      }
+      const std::string hex = foundation::sha256_hex(std::string_view(
+          reinterpret_cast<const char*>(der), static_cast<std::size_t>(size)));
+      OPENSSL_free(der);
+      if (!detail::pin_matches(hex, cert_pins)) {
+        X509_free(cert);
+        return fail_pin("peer certificate SHA-256 pin mismatch");
+      }
+    }
+    if (!spki_pins.empty()) {
+      EVP_PKEY* pkey = X509_get_pubkey(cert);
+      unsigned char* der = nullptr;
+      const int size = pkey != nullptr ? i2d_PUBKEY(pkey, &der) : -1;
+      if (pkey != nullptr) EVP_PKEY_free(pkey);
+      if (size <= 0 || der == nullptr) {
+        if (der != nullptr) OPENSSL_free(der);
+        X509_free(cert);
+        return fail_pin("failed to encode peer public key for pinning");
+      }
+      const std::string hex = foundation::sha256_hex(std::string_view(
+          reinterpret_cast<const char*>(der), static_cast<std::size_t>(size)));
+      OPENSSL_free(der);
+      if (!detail::pin_matches(hex, spki_pins)) {
+        X509_free(cert);
+        return fail_pin("peer public key (SPKI) SHA-256 pin mismatch");
+      }
+    }
+    X509_free(cert);
+    return {};
+  }
+
   Result<void> drive_tls(std::int64_t now_ms) {
     if (failed) return tls_error(last_error);
     if (options.handshake_timeout_ms > 0 && !connected_flag &&
@@ -983,6 +1044,8 @@ struct QuicTlsEngine {
           fail("ALPN protocol was not negotiated (required for QUIC)");
           return tls_error(last_error);
         }
+        auto pins = verify_peer_pins();
+        if (!pins.ok()) return pins.error();
         connected_flag = true;
         return {};
       }
@@ -1043,6 +1106,8 @@ struct QuicTlsEngine {
     auto conn = QuicConnection::create(std::move(qo));
     if (!conn.ok()) return conn.error();
     one_rtt = std::make_unique<QuicConnection>(std::move(conn).take());
+    auto ku = one_rtt->enable_key_updates(one_rtt_read_secret, one_rtt_write_secret);
+    if (!ku.ok()) return ku.error();
     for (const std::string& early : early_one_rtt) {
       auto rec = one_rtt->receive_packet(early);
       if (!rec.ok()) return rec.error();
@@ -1360,6 +1425,10 @@ foundation::Result<QuicTlsSession> QuicTlsSession::create(QuicTlsOptions options
   if (options.scid.size() > 20U) {
     return invalid_error("scid must be at most 20 bytes");
   }
+  if (!detail::valid_pins(options.tls.pinned_certificate_sha256) ||
+      !detail::valid_pins(options.tls.pinned_public_key_sha256)) {
+    return invalid_error("TLS pins must be 32-byte SHA-256 hex strings");
+  }
   auto session = QuicTlsSession();
   session.impl_ = std::make_unique<Impl>();
   auto& eng = session.impl_->engine;
@@ -1469,6 +1538,45 @@ QuicFlowControlStats QuicTlsSession::flow_stats() const noexcept {
   return impl_->engine.one_rtt->flow_stats();
 }
 
+foundation::Result<std::vector<std::string>> QuicTlsSession::initiate_key_update(
+    std::int64_t now_ms) {
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (!eng.connected_flag) {
+    return Error(ErrorCode::kInvalidState, "QUIC TLS handshake is not complete");
+  }
+  if (eng.closed_flag || eng.failed) {
+    return Error(ErrorCode::kInvalidState, "QUIC TLS session is closed or failed");
+  }
+  if (!eng.one_rtt) {
+    auto r = eng.setup_one_rtt_if_ready();
+    if (!r.ok()) return r.error();
+    if (!eng.one_rtt) {
+      return Error(ErrorCode::kInvalidState, "1-RTT keys are not ready");
+    }
+  }
+  auto out = eng.one_rtt->initiate_key_update(now_ms);
+  if (!out.ok()) return out.error();
+  auto list = std::move(out).take();
+  eng.drain_one_rtt_aux(&list);
+  return list;
+}
+
+bool QuicTlsSession::key_phase() const noexcept {
+  return impl_ && impl_->engine.one_rtt && impl_->engine.one_rtt->key_phase();
+}
+
+bool QuicTlsSession::key_update_pending() const noexcept {
+  return impl_ && impl_->engine.one_rtt &&
+         impl_->engine.one_rtt->key_update_pending();
+}
+
+std::uint64_t QuicTlsSession::key_update_count() const noexcept {
+  return impl_ && impl_->engine.one_rtt
+             ? impl_->engine.one_rtt->key_update_count()
+             : 0U;
+}
+
 foundation::Result<std::vector<std::string>> QuicTlsSession::send_datagram(
     std::string_view data) {
   if (!impl_ || !impl_->engine.one_rtt) {
@@ -1541,6 +1649,32 @@ std::string QuicTlsSession::peer_certificate_sha256_hex() const {
   unsigned char* der = nullptr;
   const int size = i2d_X509(cert, &der);
   X509_free(cert);
+  if (size <= 0 || der == nullptr) {
+    if (der != nullptr) OPENSSL_free(der);
+    return {};
+  }
+  const std::string hex = foundation::sha256_hex(std::string_view(
+      reinterpret_cast<const char*>(der), static_cast<std::size_t>(size)));
+  OPENSSL_free(der);
+  return hex;
+}
+
+std::string QuicTlsSession::peer_public_key_sha256_hex() const {
+  if (!impl_ || impl_->engine.ssl == nullptr || !impl_->engine.connected_flag) {
+    return {};
+  }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+  X509* cert = SSL_get1_peer_certificate(impl_->engine.ssl);
+#else
+  X509* cert = SSL_get_peer_certificate(impl_->engine.ssl);
+#endif
+  if (cert == nullptr) return {};
+  EVP_PKEY* pkey = X509_get_pubkey(cert);
+  X509_free(cert);
+  if (pkey == nullptr) return {};
+  unsigned char* der = nullptr;
+  const int size = i2d_PUBKEY(pkey, &der);
+  EVP_PKEY_free(pkey);
   if (size <= 0 || der == nullptr) {
     if (der != nullptr) OPENSSL_free(der);
     return {};

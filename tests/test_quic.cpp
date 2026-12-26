@@ -1822,3 +1822,148 @@ APPARCH_TEST_CASE(
   APPARCH_CHECK(bad_pkt.ok());
   APPARCH_CHECK(!server.value().receive_packet(bad_pkt.value(), 3000).ok());
 }
+
+APPARCH_TEST_CASE("QUIC Key Update rotates keys, syncs peer and gates rapid updates") {
+  const QuicKeys c2s = make_keys(0x11U);
+  const QuicKeys s2c = make_keys(0x91U);
+  auto client_r = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto server_r = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  // Cannot initiate before enable_key_updates().
+  auto before = client.initiate_key_update(100);
+  APPARCH_CHECK(!before.ok());
+  APPARCH_CHECK(before.error().code ==
+                static_cast<std::uint32_t>(
+                    apparch::foundation::ErrorCode::kNotConfigured));
+
+  std::string wsec(32, '\0');
+  std::string rsec(32, '\0');
+  for (std::size_t i = 0; i < 32; ++i) {
+    wsec[i] = static_cast<char>(0x30U + i);
+    rsec[i] = static_cast<char>(0xa0U + (i % 64U));
+  }
+  APPARCH_CHECK(client.enable_key_updates(wsec, rsec).ok());
+  APPARCH_CHECK(server.enable_key_updates(rsec, wsec).ok());
+  APPARCH_CHECK(client.key_updates_enabled() && server.key_updates_enabled());
+  APPARCH_CHECK(!client.key_phase() && !server.key_phase());
+  APPARCH_CHECK_EQ(client.key_update_count(), std::uint64_t(0U));
+
+  // Helper: exchange ACK/control/retransmit packets until quiescent.
+  auto pump = [&](std::vector<std::string> c2s_q, std::vector<std::string> s2c_q,
+                  std::int64_t& now) {
+    for (int round = 0; round < 40; ++round) {
+      now += 2;
+      std::vector<std::string> next_c2s;
+      std::vector<std::string> next_s2c;
+      for (const auto& p : s2c_q) {
+        auto r = client.receive_packet(p, now);
+        APPARCH_CHECK(r.ok());
+      }
+      for (const auto& p : c2s_q) {
+        auto r = server.receive_packet(p, now);
+        APPARCH_CHECK(r.ok());
+      }
+      auto ca = client.take_ack();
+      if (ca.ok() && ca.value().has_value()) next_c2s.push_back(*ca.value());
+      auto sa = server.take_ack();
+      if (sa.ok() && sa.value().has_value()) next_s2c.push_back(*sa.value());
+      auto cr = client.retransmit(now);
+      if (cr.ok()) {
+        for (auto& p : cr.value()) next_c2s.push_back(std::move(p));
+      }
+      auto sr = server.retransmit(now);
+      if (sr.ok()) {
+        for (auto& p : sr.value()) next_s2c.push_back(std::move(p));
+      }
+      c2s_q = std::move(next_c2s);
+      s2c_q = std::move(next_s2c);
+      if (c2s_q.empty() && s2c_q.empty() && !client.key_update_pending() &&
+          !server.key_update_pending()) {
+        return;
+      }
+    }
+  };
+
+  // Hold back a phase-0 packet (in-flight straggler) across the first flip.
+  auto straggler = client.send_stream(4U, "inflight-old-phase", false, 190);
+  APPARCH_CHECK(straggler.ok());
+  if (!straggler.ok()) return;
+
+  std::int64_t now = 200;
+  auto ku1 = client.initiate_key_update(now);
+  APPARCH_CHECK(ku1.ok());
+  if (!ku1.ok()) return;
+  APPARCH_CHECK(client.key_phase());
+  APPARCH_CHECK(client.key_update_pending());
+
+  // Consecutive update without ACK confirmation is rejected.
+  auto too_soon = client.initiate_key_update(now + 1);
+  APPARCH_CHECK(!too_soon.ok());
+  APPARCH_CHECK(too_soon.error().code ==
+                static_cast<std::uint32_t>(
+                    apparch::foundation::ErrorCode::kInvalidState));
+
+  // Deliver the update PING alone first so the peer flips before seeing the
+  // delayed phase-0 straggler.
+  APPARCH_CHECK(server.receive_packet(ku1.value().front(), now + 2).ok());
+  APPARCH_CHECK(server.key_phase());
+  APPARCH_CHECK_EQ(server.key_update_count(), std::uint64_t(1U));
+
+  // Delayed phase-0 packet protected with the previous generation still
+  // decrypts on the server without rolling its phase back.
+  for (const auto& p : straggler.value()) {
+    APPARCH_CHECK(server.receive_packet(p, now + 3).ok());
+  }
+  auto sr_early = server.read_stream(4U);
+  APPARCH_CHECK(sr_early.ok());
+  if (sr_early.ok()) APPARCH_CHECK_EQ(sr_early.value().data, std::string("inflight-old-phase"));
+  APPARCH_CHECK(server.key_phase());
+
+  auto ack1 = server.take_ack();
+  APPARCH_CHECK(ack1.ok() && ack1.value().has_value());
+  std::vector<std::string> s2c_q;
+  if (ack1.ok() && ack1.value().has_value()) s2c_q.push_back(std::move(*ack1.value()));
+  pump({}, std::move(s2c_q), now);
+  APPARCH_CHECK(!client.key_update_pending());
+  APPARCH_CHECK_EQ(client.key_phase(), server.key_phase());
+
+  // Second client-initiated update now that the first is confirmed.
+  auto ku2 = client.initiate_key_update(now + 5);
+  APPARCH_CHECK(ku2.ok());
+  if (ku2.ok()) pump(std::move(ku2).take(), {}, now);
+  APPARCH_CHECK(!client.key_phase());  // second flip returns to phase 0
+  APPARCH_CHECK_EQ(client.key_phase(), server.key_phase());
+  APPARCH_CHECK(!client.key_update_pending());
+  APPARCH_CHECK(client.key_update_count() >= 2U);
+  APPARCH_CHECK(server.key_update_count() >= 2U);
+
+  // Post-update stream data both ways works on the converged generation.
+  const std::string msg_c = std::string(5000U, 'q');
+  auto sc = client.send_stream(0U, msg_c, false, now + 10);
+  APPARCH_CHECK(sc.ok());
+  if (sc.ok()) {
+    std::vector<std::string> c2s_q = std::move(sc).take();
+    for (const auto& p : c2s_q) APPARCH_CHECK(server.receive_packet(p, now + 12).ok());
+    pump(std::move(c2s_q), {}, now);
+  }
+  std::string got_c;
+  for (int i = 0; i < 4; ++i) {
+    auto r = server.read_stream(0U);
+    if (r.ok()) got_c.append(r.value().data);
+  }
+  APPARCH_CHECK_EQ(got_c, msg_c);
+
+  // Server-initiated key update is the 3rd flip overall -> odd phase 1 on both.
+  auto s_ku = server.initiate_key_update(now + 20);
+  APPARCH_CHECK(s_ku.ok());
+  if (s_ku.ok()) pump({}, std::move(s_ku).take(), now);
+  APPARCH_CHECK(server.key_phase());
+  APPARCH_CHECK_EQ(server.key_phase(), client.key_phase());
+  APPARCH_CHECK_EQ(server.key_update_count(), std::uint64_t(3U));
+  APPARCH_CHECK_EQ(client.key_update_count(), std::uint64_t(3U));
+  APPARCH_CHECK(!server.key_update_pending());
+}

@@ -513,7 +513,8 @@ Result<QuicEncodedHeader> quic_encode_header(const QuicHeader& header,
     }
   } else {
     out.bytes.push_back(static_cast<char>(
-        0x40U | static_cast<std::uint8_t>(pn_length - 1U)));
+        0x40U | (header.key_phase ? 0x04U : 0U) |
+        static_cast<std::uint8_t>(pn_length - 1U)));
     out.bytes.append(header.dcid);
   }
   out.pn_offset = out.bytes.size();
@@ -625,6 +626,7 @@ Result<QuicDecodedPacket> quic_unprotect(
     pos += length.value().second;
   } else {
     result.header.dcid = h.substr(1U, pn_offset.value() - 1U);
+    result.header.key_phase = (first & 0x04U) != 0U;
   }
   result.header.packet_number = result.packet_number;
   (void)pos;
@@ -696,6 +698,77 @@ struct QuicConnection::Impl {
   std::map<std::uint64_t, std::deque<PendingStream>> pending_stream;
   std::map<std::uint64_t, std::uint64_t> last_stream_blocked_sent;
   std::optional<std::uint64_t> last_data_blocked_sent;
+
+  // RFC 9001 section 6 key update state.
+  bool ku_enabled = false;
+  std::string ku_read_secret;
+  std::string ku_write_secret;
+  std::string ku_next_read_secret;
+  QuicKeys next_read_keys;
+  QuicKeys prev_read_keys;
+  bool has_prev_read_keys = false;
+  bool read_phase = false;
+  bool write_phase = false;
+  bool ku_awaiting_confirm = false;
+  std::uint64_t ku_lowest_write_pn = 0U;
+  std::uint64_t ku_read_gen = 0U;
+  std::uint64_t ku_write_gen = 0U;
+
+  static Result<std::string> derive_ku_secret(std::string_view secret) {
+    return quic_hkdf_expand_label(secret, "quic ku", std::string_view{}, 32U);
+  }
+
+  static Result<QuicKeys> derive_ku_keys(std::string_view secret,
+                                         const std::string& hp_key) {
+    auto key = quic_hkdf_expand_label(secret, "quic key", std::string_view{}, 16U);
+    auto iv = quic_hkdf_expand_label(secret, "quic iv", std::string_view{}, 12U);
+    if (!key) return key.error();
+    if (!iv) return iv.error();
+    QuicKeys out;
+    out.key = std::move(key).take();
+    out.iv = std::move(iv).take();
+    out.hp = hp_key;  // RFC 9001 section 6.1: HP key is NOT updated.
+    return out;
+  }
+
+  Result<void> arm_next_read_keys() {
+    auto next_sec = derive_ku_secret(ku_read_secret);
+    if (!next_sec) return next_sec.error();
+    auto nk = derive_ku_keys(next_sec.value(), options.read_keys.hp);
+    if (!nk) return nk.error();
+    ku_next_read_secret = std::move(next_sec).take();
+    next_read_keys = std::move(nk).take();
+    return {};
+  }
+
+  // Peer flipped its Key Phase and we decrypted with next-generation read keys:
+  // advance read keys, and update send keys to the matching phase as well
+  // (RFC 9001 sections 6 and 6.2) so subsequent packets and ACKs use it.
+  Result<void> promote_peer_key_phase(bool new_phase) {
+    prev_read_keys = options.read_keys;
+    has_prev_read_keys = true;
+    options.read_keys = next_read_keys;
+    ku_read_secret = std::move(ku_next_read_secret);
+    ++ku_read_gen;
+    read_phase = new_phase;
+    auto armed = arm_next_read_keys();
+    if (!armed) return armed.error();
+    if (ku_write_gen < ku_read_gen || write_phase != new_phase) {
+      while (ku_write_gen < ku_read_gen) {
+        auto next_wsec = derive_ku_secret(ku_write_secret);
+        if (!next_wsec) return next_wsec.error();
+        auto wk = derive_ku_keys(next_wsec.value(), options.write_keys.hp);
+        if (!wk) return wk.error();
+        ku_write_secret = std::move(next_wsec).take();
+        options.write_keys = std::move(wk).take();
+        ++ku_write_gen;
+      }
+      write_phase = new_phase;
+      ku_lowest_write_pn = next_pn;
+      ku_awaiting_confirm = false;
+    }
+    return {};
+  }
 
   // RFC 9002 loss recovery and congestion control.
   std::int64_t latest_rtt_ms = 0;
@@ -1255,6 +1328,7 @@ struct QuicConnection::Impl {
     QuicHeader header;
     header.long_header = false;
     header.dcid = options.dcid;
+    header.key_phase = write_phase;
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
     const std::size_t pn_len = quic_packet_number_length(pn, 0U);
@@ -1595,6 +1669,18 @@ struct QuicConnection::Impl {
       }
       unacked_control = std::move(kept_ctrl);
     }
+    if (ku_awaiting_confirm && next_pn > ku_lowest_write_pn) {
+      for (const auto& range : frame.ack_ranges) {
+        const std::uint64_t low =
+            range.largest >= range.ack_range_length
+                ? range.largest - range.ack_range_length
+                : 0U;
+        if (ku_lowest_write_pn >= low && ku_lowest_write_pn <= range.largest) {
+          ku_awaiting_confirm = false;
+          break;
+        }
+      }
+    }
     if (!lost.empty()) {
       const bool new_loss = std::any_of(
           lost.begin(), lost.end(), [&](const SentFrame& f) {
@@ -1799,6 +1885,7 @@ struct QuicConnection::Impl {
     QuicHeader header;
     header.long_header = false;
     header.dcid = options.dcid;
+    header.key_phase = write_phase;
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
     const std::size_t pn_len = quic_packet_number_length(pn, 0U);
@@ -1994,30 +2081,53 @@ Result<std::size_t> QuicConnection::receive_packet(std::string_view packet,
   const bool short_header =
       !packet.empty() &&
       (static_cast<unsigned char>(packet[0]) & 0x80U) == 0U;
-  foundation::Result<QuicDecodedPacket> decoded =
-      quic_unprotect(s.options.read_keys, packet, s.options.scid.size(),
-                     s.largest_received_pn);
-  std::size_t matched_dcid_len = s.options.scid.size();
-  if (short_header && !decoded) {
-    // Short headers do not carry DCID length on the wire: try all active
-    // issued local CID lengths (AEAD verification rejects wrong lengths).
-    std::vector<std::size_t> candidates{s.last_rx_dcid_len,
-                                        s.options.scid.size()};
+  std::vector<std::size_t> dcid_candidates{s.options.scid.size()};
+  if (short_header) {
+    dcid_candidates.push_back(s.last_rx_dcid_len);
     for (const auto& entry : s.issued_cids) {
-      if (!entry.second.retired) candidates.push_back(entry.second.cid.size());
+      if (!entry.second.retired) dcid_candidates.push_back(entry.second.cid.size());
     }
-    for (const std::size_t len : candidates) {
-      if (len == 0U || len > 20U || packet.size() <= 1U + len) continue;
-      auto attempt = quic_unprotect(s.options.read_keys, packet, len,
-                                    s.largest_received_pn);
-      if (attempt) {
-        decoded = std::move(attempt);
-        matched_dcid_len = len;
-        break;
-      }
-    }
-    if (!decoded) return decoded.error();
   }
+  auto try_keys = [&](const QuicKeys& keys)
+      -> std::pair<foundation::Result<QuicDecodedPacket>, std::size_t> {
+    foundation::Result<QuicDecodedPacket> first_err = Error(
+        ErrorCode::kIo, "QUIC: packet decryption failed");
+    for (const std::size_t len : dcid_candidates) {
+      if (len > 20U || (short_header && packet.size() <= 1U + len)) continue;
+      auto attempt =
+          quic_unprotect(keys, packet, len, s.largest_received_pn);
+      if (attempt) return {std::move(attempt), len};
+      if (len == s.options.scid.size()) first_err = attempt.error();
+      else if (!short_header) first_err = attempt.error();
+    }
+    return {std::move(first_err), s.options.scid.size()};
+  };
+
+  auto trial = try_keys(s.options.read_keys);
+  foundation::Result<QuicDecodedPacket> decoded = std::move(trial.first);
+  std::size_t matched_dcid_len = trial.second;
+  if (short_header && !decoded && s.ku_enabled) {
+    auto next_trial = try_keys(s.next_read_keys);
+    if (next_trial.first.ok() &&
+        next_trial.first.value().header.key_phase != s.read_phase) {
+      const bool new_phase = next_trial.first.value().header.key_phase;
+      auto promoted = s.promote_peer_key_phase(new_phase);
+      if (!promoted) return promoted.error();
+      decoded = std::move(next_trial.first);
+      matched_dcid_len = next_trial.second;
+    }
+  }
+  if (short_header && !decoded && s.ku_enabled && s.has_prev_read_keys) {
+    // In-flight packets protected with the previous generation may still
+    // arrive after the phase flip; accept them without rolling keys back.
+    auto prev_trial = try_keys(s.prev_read_keys);
+    if (prev_trial.first.ok() &&
+        prev_trial.first.value().header.key_phase != s.read_phase) {
+      decoded = std::move(prev_trial.first);
+      matched_dcid_len = prev_trial.second;
+    }
+  }
+  if (!decoded) return decoded.error();
   if (short_header && packet.size() >= 1U + matched_dcid_len) {
     s.last_rx_dcid_len = matched_dcid_len;
     s.last_rx_dcid.assign(packet.substr(1U, matched_dcid_len));
@@ -2521,6 +2631,89 @@ QuicFlowControlStats QuicConnection::flow_stats() const noexcept {
   stats.max_stream_data_updates_sent = s.max_stream_data_updates_sent;
   stats.flow_control_blocked_events = s.flow_control_blocked_events;
   return stats;
+}
+
+Result<void> QuicConnection::enable_key_updates(
+    std::string current_read_secret, std::string current_write_secret) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "QUIC: no connection");
+  auto& s = *impl_;
+  if (s.is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  if (current_read_secret.size() != 32U || current_write_secret.size() != 32U ||
+      s.options.read_keys.hp.size() != 16U ||
+      s.options.write_keys.hp.size() != 16U) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC key update: require 32-byte SHA-256 traffic secrets and "
+                 "16-byte header protection keys");
+  }
+  s.ku_read_secret = std::move(current_read_secret);
+  s.ku_write_secret = std::move(current_write_secret);
+  s.read_phase = false;
+  s.write_phase = false;
+  s.ku_awaiting_confirm = false;
+  s.ku_lowest_write_pn = 0U;
+  s.ku_read_gen = 0U;
+  s.ku_write_gen = 0U;
+  s.has_prev_read_keys = false;
+  auto armed = s.arm_next_read_keys();
+  if (!armed) return armed.error();
+  s.ku_enabled = true;
+  return {};
+}
+
+bool QuicConnection::key_updates_enabled() const noexcept {
+  return impl_ && impl_->ku_enabled;
+}
+
+bool QuicConnection::key_phase() const noexcept {
+  return impl_ && impl_->write_phase;
+}
+
+bool QuicConnection::key_update_pending() const noexcept {
+  return impl_ && impl_->ku_awaiting_confirm;
+}
+
+std::uint64_t QuicConnection::key_update_count() const noexcept {
+  return impl_ ? std::max(impl_->ku_read_gen, impl_->ku_write_gen) : 0U;
+}
+
+Result<std::vector<std::string>> QuicConnection::initiate_key_update(
+    std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (!s.ku_enabled) {
+    return Error(ErrorCode::kNotConfigured,
+                 "QUIC: key updates not enabled (enable_key_updates first)");
+  }
+  if (s.ku_awaiting_confirm) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: previous key update is not acknowledged yet");
+  }
+  // Before the first update, keys used for handshake-protected traffic are
+  // phase 0; subsequent updates require an ACK of the current write phase.
+  auto next_wsec = Impl::derive_ku_secret(s.ku_write_secret);
+  if (!next_wsec) return next_wsec.error();
+  auto wk = Impl::derive_ku_keys(next_wsec.value(), s.options.write_keys.hp);
+  if (!wk) return wk.error();
+  s.ku_write_secret = std::move(next_wsec).take();
+  s.options.write_keys = std::move(wk).take();
+  ++s.ku_write_gen;
+  s.write_phase = (s.ku_write_gen % 2U) != 0U;
+  s.note_activity(now_ms);
+
+  // Emit a PING immediately protected with the new keys and new phase bit so
+  // the peer observes the flip without waiting for application stream data.
+  QuicFrame ping;
+  ping.type = static_cast<std::uint64_t>(QuicFrameType::kPing);
+  const std::uint64_t first_new_pn = s.next_pn;
+  auto out = s.emit_frame(ping);
+  if (!out) return out.error();
+  s.ku_lowest_write_pn = first_new_pn;
+  s.ku_awaiting_confirm = true;
+  return out.value();
 }
 
 }  // namespace apparch::platform
