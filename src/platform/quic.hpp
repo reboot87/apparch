@@ -14,10 +14,23 @@
 // NEW_CONNECTION_ID/RETIRE_CONNECTION_ID CID provisioning and variable-length
 // short-header DCID receive matching for connection migration.
 //
-// Boundaries: no TLS 1.3 / QUIC handshake integration, no packet coalescing,
-// no Retry/Version Negotiation, no ECN or BBRv2, no DATAGRAM frames, no multi-path scheduling
-// and no NAT rebinding detection; NEW_/RETIRE_CONNECTION_ID control frames are
-// emitted via take_control() without dedicated retransmission tracking.
+// Flow control (RFC 9000 section 4): send-side data is bounded by the peer's
+// MAX_DATA and per-stream MAX_STREAM_DATA (isolated per stream_id, never shared
+// across streams) in addition to the congestion window. Data that cannot be
+// emitted immediately is queued per stream (no cross-stream head-of-line
+// blocking) and flushed by retransmit(now_ms). Receive-side window credit is
+// replenished only as
+// the application consumes bytes via read_stream() (half-window threshold), so
+// unread buffered bytes never inflate the advertised window. MAX_DATA and
+// MAX_STREAM_DATA control packets are tracked for PTO retransmission until
+// acknowledged, and DATA_BLOCKED / STREAM_DATA_BLOCKED trigger fresh credit.
+//
+// Boundaries: `QuicConnection` itself does not run a TLS 1.3 handshake (use
+// `quic_tls.hpp` for TLS 1.3 over QUIC CRYPTO), no packet coalescing, no Retry /
+// Version Negotiation, no ECN or BBRv2, no multi-path scheduling; stream-count
+// limits (MAX_STREAMS) are decoded but not enforced, and
+// NEW_/RETIRE_CONNECTION_ID frames are emitted via take_control() without
+// dedicated retransmission tracking.
 
 #include <cstddef>
 #include <cstdint>
@@ -214,6 +227,35 @@ struct QuicConnectionOptions {
   // (0 disables DATAGRAM transmission).
   std::uint64_t max_datagram_frame_size = 0;
   std::uint64_t peer_max_datagram_frame_size = 0;
+  // Direction-specific initial stream flow-control limits (RFC 9000 section
+  // 18.2). 0 falls back to peer_max_stream_data / max_stream_data respectively.
+  // TX limits govern what we may send on a stream:
+  //   peer_max_stream_data_bidi_local  -> peer-initiated bidi streams
+  //   peer_max_stream_data_bidi_remote -> locally-initiated bidi streams
+  //   peer_max_stream_data_uni         -> locally-initiated unidirectional streams
+  // RX limits govern what the peer may send on a stream:
+  //   max_stream_data_bidi_local       -> locally-initiated bidi streams
+  //   max_stream_data_bidi_remote      -> peer-initiated bidi streams
+  //   max_stream_data_uni              -> peer-initiated unidirectional streams
+  std::uint64_t peer_max_stream_data_bidi_local = 0;
+  std::uint64_t peer_max_stream_data_bidi_remote = 0;
+  std::uint64_t peer_max_stream_data_uni = 0;
+  std::uint64_t max_stream_data_bidi_local = 0;
+  std::uint64_t max_stream_data_bidi_remote = 0;
+  std::uint64_t max_stream_data_uni = 0;
+};
+
+// Read-only snapshot of RFC 9000 section 4 flow-control state.
+struct QuicFlowControlStats {
+  std::uint64_t bytes_sent = 0;             // unique STREAM payload bytes emitted
+  std::uint64_t bytes_received = 0;         // unique STREAM payload bytes received
+  std::uint64_t bytes_consumed = 0;         // bytes returned to callers via read_stream()
+  std::uint64_t pending_stream_bytes = 0;   // queued STREAM bytes not yet emitted
+  std::uint64_t peer_max_data = 0;          // current peer connection-level send limit
+  std::uint64_t local_max_data = 0;         // current advertised connection-level RX limit
+  std::uint64_t max_data_updates_sent = 0;  // MAX_DATA frames queued (incl. retries excluded)
+  std::uint64_t max_stream_data_updates_sent = 0;  // MAX_STREAM_DATA frames queued
+  std::uint64_t flow_control_blocked_events = 0;   // times a send was capped by flow control
 };
 
 struct QuicStreamData {
@@ -247,7 +289,9 @@ class QuicConnection final {
       std::int64_t now_ms = -1);
 
   // Feeds one protected datagram, decrypting it and processing its frames.
-  // Returns the number of frames processed. `now_ms < 0` uses the steady clock.
+  // Returns the number of frames processed. Queued STREAM data unblocked by
+  // incoming ACK or MAX_DATA frames is flushed by `retransmit(now_ms)` (or by
+  // the next `send_stream`). `now_ms < 0` uses the steady clock.
   foundation::Result<std::size_t> receive_packet(std::string_view packet,
                                                   std::int64_t now_ms = -1);
 
@@ -336,6 +380,9 @@ class QuicConnection final {
   bool idle_timed_out(std::int64_t now_ms) const noexcept;
   std::uint64_t peer_max_data() const noexcept;
   std::uint64_t peer_max_stream_data() const noexcept;
+  // Per-stream peer-advertised send limit (initial value for unopened streams).
+  std::uint64_t stream_peer_max_data(std::uint64_t stream_id) const noexcept;
+  QuicFlowControlStats flow_stats() const noexcept;
 
  private:
   struct Impl;

@@ -67,6 +67,20 @@ std::vector<std::uint64_t> QuicTlsSession::inbound_streams() const noexcept {
   return {};
 }
 
+foundation::Result<std::vector<std::string>> QuicTlsSession::take_aux_datagrams() {
+  return std::vector<std::string>{};
+}
+
+QuicCongestionStats QuicTlsSession::congestion_stats() const noexcept {
+  return QuicCongestionStats{};
+}
+
+QuicFlowControlStats QuicTlsSession::flow_stats() const noexcept {
+  return QuicFlowControlStats{};
+}
+
+std::string QuicTlsSession::current_dcid() const { return {}; }
+
 foundation::Result<std::vector<std::string>> QuicTlsSession::send_datagram(
     std::string_view data) {
   (void)data;

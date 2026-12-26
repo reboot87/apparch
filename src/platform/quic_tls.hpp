@@ -129,6 +129,17 @@ class QuicTlsSession final {
   foundation::Result<QuicStreamData> read_stream(std::uint64_t stream_id);
   std::vector<std::uint64_t> inbound_streams() const noexcept;
 
+  // Drains pending 1-RTT ACK, flow-control (MAX_DATA/MAX_STREAM_DATA) and
+  // STREAM packets flushed internally (e.g. queued data unblocked by a received
+  // window update). Call after read_stream() when not immediately calling
+  // receive()/retransmit(), or use it to flush read-triggered credit updates.
+  foundation::Result<std::vector<std::string>> take_aux_datagrams();
+
+  // Read-only metrics from the internal 1-RTT QuicConnection. Returns default
+  // (zero / not validated) values before 1-RTT state is established.
+  QuicCongestionStats congestion_stats() const noexcept;
+  QuicFlowControlStats flow_stats() const noexcept;
+
   // RFC 9221 DATAGRAM over 1-RTT (requires max_datagram_frame_size configured
   // on both peers' transport parameters). Never retransmitted.
   foundation::Result<std::vector<std::string>> send_datagram(
@@ -152,6 +163,7 @@ class QuicTlsSession final {
   std::string initial_dcid() const;  // effective client Initial DCID
   std::string local_scid() const;
   std::string peer_scid() const;     // peer's SCID learned from its packets
+  std::string current_dcid() const;  // active outgoing 1-RTT DCID (peer SCID)
   bool closed() const noexcept;      // close() called or peer CONNECTION_CLOSE
   bool peer_closed() const noexcept;
   std::string last_error() const;    // detailed TLS/TP failure reason

@@ -84,6 +84,12 @@ struct Http3TlsClient::Impl : Http3TlsStreamBridge {
       if (!drained) return drained.error();
       absorb_drained(drained);
     }
+    // poll_streams() reads from TLS streams, which queues consumption-based
+    // MAX_DATA / MAX_STREAM_DATA frames inside the TLS 1-RTT connection. Drain
+    // them immediately so a flow-control-blocked peer never waits for new input.
+    auto aux = tls.take_aux_datagrams();
+    if (!aux) return aux.error();
+    for (auto& packet : aux.value()) out_packets.push_back(std::move(packet));
     return {};
   }
 };
@@ -111,6 +117,12 @@ struct Http3TlsServer::Impl : Http3TlsStreamBridge {
       if (!drained) return drained.error();
       absorb_drained(drained);
     }
+    // poll_streams() reads from TLS streams, which queues consumption-based
+    // MAX_DATA / MAX_STREAM_DATA frames inside the TLS 1-RTT connection. Drain
+    // them immediately so a flow-control-blocked peer never waits for new input.
+    auto aux = tls.take_aux_datagrams();
+    if (!aux) return aux.error();
+    for (auto& packet : aux.value()) out_packets.push_back(std::move(packet));
     return {};
   }
 };

@@ -533,3 +533,123 @@ APPARCH_TEST_CASE("QuicTlsSession rejects wrong hostname, ALPN mismatch and miss
     APPARCH_CHECK(!server.connected());
   }
 }
+
+APPARCH_TEST_CASE("QuicTlsSession backpressure metrics and window replenishment") {
+  if (!quic_tls_available()) {
+    QuicTlsSession s;
+    APPARCH_CHECK_EQ(s.flow_stats().bytes_consumed, std::uint64_t(0U));
+    APPARCH_CHECK(!s.congestion_stats().path_validated);
+    APPARCH_CHECK(s.current_dcid().empty());
+    APPARCH_CHECK(s.take_aux_datagrams().ok());
+    return;
+  }
+
+  auto co = make_client_options();
+  auto so = make_server_options();
+  for (QuicTlsOptions* o : {&co, &so}) {
+    o->transport_parameters.initial_max_data = 32768U;
+    o->transport_parameters.initial_max_stream_data_bidi_local = 16384U;
+    o->transport_parameters.initial_max_stream_data_bidi_remote = 16384U;
+    o->transport_parameters.initial_max_stream_data_uni = 16384U;
+  }
+  auto cr = QuicTlsSession::create(co);
+  auto sr = QuicTlsSession::create(so);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+  APPARCH_CHECK(pump_handshake(client, server, 1000));
+  APPARCH_CHECK(client.current_dcid() == server.local_scid());
+  APPARCH_CHECK(server.current_dcid() == client.local_scid());
+
+  const std::string payload = [&] {
+    std::string s(200U * 1024U, '\0');
+    for (std::size_t i = 0; i < s.size(); ++i) s[i] = static_cast<char>((i * 37U) % 251U);
+    return s;
+  }();
+  auto init_send = client.send_stream(0U, payload, true, 2000);
+  APPARCH_CHECK(init_send.ok());
+  // Stream 0 is locally-initiated bidi on the client: peer's bidi_remote TP
+  // (16 KiB) governs it. Window caps initial burst well below 200 KiB.
+  APPARCH_CHECK(client.flow_stats().bytes_sent <= 16384U);
+  APPARCH_CHECK(client.flow_stats().pending_stream_bytes > 0U);
+
+  std::vector<std::string> c2s = std::move(init_send).take();
+  std::vector<std::string> s2c;
+  // Deliver packets without server reading: pure backpressure must hold the
+  // sender at the initial advertised window.
+  for (int round = 0; round < 12; ++round) {
+    std::vector<std::string> next_c2s;
+    for (const auto& p : c2s) {
+      auto r = server.receive(p, 2010 + round * 5);
+      APPARCH_CHECK(r.ok());
+      if (r.ok()) for (auto& q : r.value()) s2c.push_back(std::move(q));
+    }
+    for (const auto& p : s2c) {
+      auto r = client.receive(p, 2012 + round * 5);
+      APPARCH_CHECK(r.ok());
+      if (r.ok()) for (auto& q : r.value()) next_c2s.push_back(std::move(q));
+    }
+    s2c.clear();
+    c2s = std::move(next_c2s);
+  }
+  APPARCH_CHECK_EQ(server.flow_stats().bytes_consumed, std::uint64_t(0U));
+  APPARCH_CHECK_EQ(server.flow_stats().local_max_data, std::uint64_t(32768U));
+  APPARCH_CHECK(client.flow_stats().bytes_sent <= 16384U);
+  APPARCH_CHECK(client.flow_stats().flow_control_blocked_events > 0U);
+
+  // Start server streaming a 120 KiB reply on peer-initiated bidi stream 0 (its
+  // TX limit on stream 0 uses peer's bidi_local = 16 KiB).
+  const std::string reply = std::string(120U * 1024U, 'r');
+  auto srv_send = server.send_stream(0U, reply, true, 2200);
+  APPARCH_CHECK(srv_send.ok());
+  for (auto& p : srv_send.value()) s2c.push_back(std::move(p));
+
+  std::string c_rx;
+  std::string s_rx;
+  std::int64_t now = 2200;
+  for (int round = 0; round < 4000 &&
+                     (c_rx.size() < payload.size() || s_rx.size() < reply.size());
+       ++round) {
+    now += 3;
+    std::vector<std::string> next_c2s;
+    std::vector<std::string> next_s2c;
+    for (const auto& p : c2s) {
+      auto r = server.receive(p, now);
+      APPARCH_CHECK(r.ok());
+      if (r.ok()) for (auto& q : r.value()) next_s2c.push_back(std::move(q));
+    }
+    for (const auto& p : s2c) {
+      auto r = client.receive(p, now);
+      APPARCH_CHECK(r.ok());
+      if (r.ok()) for (auto& q : r.value()) next_c2s.push_back(std::move(q));
+    }
+    c2s = std::move(next_c2s);
+    s2c = std::move(next_s2c);
+
+    auto rs = server.read_stream(0U);
+    if (rs.ok()) s_rx.append(rs.value().data);
+    auto rc = client.read_stream(0U);
+    if (rc.ok()) c_rx.append(rc.value().data);
+
+    auto s_aux = server.take_aux_datagrams();
+    APPARCH_CHECK(s_aux.ok());
+    for (auto& p : s_aux.value()) s2c.push_back(std::move(p));
+    auto c_aux = client.take_aux_datagrams();
+    APPARCH_CHECK(c_aux.ok());
+    for (auto& p : c_aux.value()) c2s.push_back(std::move(p));
+
+    auto c_re = client.retransmit(now + 1);
+    APPARCH_CHECK(c_re.ok());
+    for (auto& p : c_re.value()) c2s.push_back(std::move(p));
+    auto s_re = server.retransmit(now + 1);
+    APPARCH_CHECK(s_re.ok());
+    for (auto& p : s_re.value()) s2c.push_back(std::move(p));
+  }
+  APPARCH_CHECK_EQ(s_rx, payload);
+  APPARCH_CHECK_EQ(c_rx, reply);
+  APPARCH_CHECK(client.flow_stats().pending_stream_bytes == 0U);
+  APPARCH_CHECK(server.flow_stats().pending_stream_bytes == 0U);
+  APPARCH_CHECK(client.congestion_stats().cwnd_bytes > 0U);
+  APPARCH_CHECK(server.congestion_stats().cwnd_bytes > 0U);
+}

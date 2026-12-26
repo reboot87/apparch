@@ -582,3 +582,139 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 survives dropped Handshake flight vi
   }
   APPARCH_CHECK(got);
 }
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS streams multi-MB bodies across small windows") {
+  if (!quic_tls_available()) return;
+
+  Http3SessionOptions h3_opts;
+  h3_opts.qpack_max_table_capacity = 4096U;
+  h3_opts.qpack_blocked_streams = 16U;
+  h3_opts.max_response_body = 4U << 20;
+  h3_opts.max_request_body = 4U << 20;
+
+  auto co = make_client_options(true);
+  auto so = make_server_options();
+  for (QuicTlsOptions* o : {&co, &so}) {
+    o->transport_parameters.initial_max_data = 32768U;
+    o->transport_parameters.initial_max_stream_data_bidi_local = 16384U;
+    o->transport_parameters.initial_max_stream_data_bidi_remote = 16384U;
+    o->transport_parameters.initial_max_stream_data_uni = 16384U;
+  }
+  auto client_raw = QuicTlsSession::create(co);
+  auto server_raw = QuicTlsSession::create(so);
+  APPARCH_CHECK(client_raw.ok() && server_raw.ok());
+  if (!client_raw.ok() || !server_raw.ok()) return;
+
+  auto client_r = Http3TlsClient::create(std::move(client_raw).take(), h3_opts);
+  auto server_r = Http3TlsServer::create(std::move(server_raw).take(), h3_opts);
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  std::int64_t now = 1000;
+  auto c0 = client.start(now);
+  auto s0 = server.start(now);
+  APPARCH_CHECK(c0.ok() && s0.ok());
+  if (!c0.ok() || !s0.ok()) return;
+  std::vector<std::string> to_server = std::move(c0).take();
+  std::vector<std::string> to_client = std::move(s0).take();
+
+  bool ready = false;
+  bool client_settings = false;
+  bool server_settings = false;
+  for (int round = 0; round < 80 && !ready; ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+    auto cs = client.take_peer_settings();
+    auto ss = server.take_peer_settings();
+    if (cs.ok() && cs.value().has_value()) client_settings = true;
+    if (ss.ok() && ss.value().has_value()) server_settings = true;
+    if (client.transport().connected() && server.transport().connected() &&
+        client_settings && server_settings) {
+      ready = true;
+    }
+  }
+  APPARCH_CHECK(ready);
+  if (!ready) return;
+
+  Http3Request req_a;
+  req_a.method = "POST";
+  req_a.authority = "localhost";
+  req_a.path = "/big-a";
+  req_a.body = make_pattern(1200000U, 3U);
+  auto sub_a = client.submit(req_a, now);
+  APPARCH_CHECK(sub_a.ok());
+  for (auto& p : sub_a.value()) to_server.push_back(std::move(p));
+
+  Http3Request req_b;
+  req_b.method = "POST";
+  req_b.authority = "localhost";
+  req_b.path = "/big-b";
+  req_b.body = make_pattern(90000U, 5U);
+  auto sub_b = client.submit(req_b, now + 1);
+  APPARCH_CHECK(sub_b.ok());
+  for (auto& p : sub_b.value()) to_server.push_back(std::move(p));
+
+  const std::string resp_a_body = make_pattern(1500000U, 7U);
+  const std::string resp_b_body = make_pattern(900000U, 11U);
+  bool sent_resp_a = false;
+  bool sent_resp_b = false;
+  std::map<std::uint64_t, std::string> done_bodies;
+
+  for (int round = 0; round < 25000 && done_bodies.size() < 2U; ++round) {
+    now += 4;
+    exchange_once(client, server, now, to_server, to_client);
+    if (round % 3 == 0 || (to_server.empty() && to_client.empty())) {
+      auto cr = client.retransmit(now);
+      APPARCH_CHECK(cr.ok());
+      if (cr.ok()) for (auto& p : cr.value()) to_server.push_back(std::move(p));
+      auto sr = server.retransmit(now);
+      APPARCH_CHECK(sr.ok());
+      if (sr.ok()) for (auto& p : sr.value()) to_client.push_back(std::move(p));
+    }
+
+    for (std::uint64_t stream_id : server.pending_request_streams()) {
+      auto req = server.take_request(stream_id);
+      APPARCH_CHECK(req.ok());
+      if (!req.ok() || !req.value().has_value()) continue;
+      const auto& r = req.value().value();
+      if (r.path == "/big-a") {
+        APPARCH_CHECK_EQ(r.body, make_pattern(1200000U, 3U));
+        APPARCH_CHECK(!sent_resp_a);
+        sent_resp_a = true;
+        auto resp = server.submit_response(stream_id, 200,
+                                           resp_a_body, {}, now);
+        APPARCH_CHECK(resp.ok());
+        if (resp.ok()) for (auto& p : resp.value()) to_client.push_back(std::move(p));
+      } else if (r.path == "/big-b") {
+        APPARCH_CHECK_EQ(r.body, make_pattern(90000U, 5U));
+        APPARCH_CHECK(!sent_resp_b);
+        sent_resp_b = true;
+        auto resp = server.submit_response(stream_id, 201,
+                                           resp_b_body, {}, now);
+        APPARCH_CHECK(resp.ok());
+        if (resp.ok()) for (auto& p : resp.value()) to_client.push_back(std::move(p));
+      }
+    }
+
+    for (std::uint64_t stream_id : {std::uint64_t(0), std::uint64_t(4)}) {
+      auto resp = client.take_response(stream_id);
+      if (resp.ok() && resp.value().has_value()) {
+        done_bodies[stream_id] = std::move(resp.value().value().body);
+      }
+    }
+  }
+
+  APPARCH_CHECK(sent_resp_a && sent_resp_b);
+  APPARCH_CHECK_EQ(done_bodies.size(), std::size_t(2U));
+  for (const auto& kv : done_bodies) {
+    if (kv.second.size() == resp_a_body.size()) {
+      APPARCH_CHECK_EQ(kv.second, resp_a_body);
+    } else {
+      APPARCH_CHECK_EQ(kv.second, resp_b_body);
+    }
+  }
+  APPARCH_CHECK(client.transport().flow_stats().bytes_consumed > 2000000U);
+  APPARCH_CHECK(client.transport().congestion_stats().cwnd_bytes > 0U);
+}

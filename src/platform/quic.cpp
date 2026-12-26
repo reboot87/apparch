@@ -378,8 +378,10 @@ Result<std::vector<QuicFrame>> quic_decode_frames(std::string_view payload) {
       pos += static_cast<std::size_t>(len.value().first);
     } else if (frame.type == kMaxData ||
                frame.type == static_cast<std::uint64_t>(QuicFrameType::kDataBlocked) ||
-               (frame.type >= static_cast<std::uint64_t>(QuicFrameType::kMaxStreams) &&
-                frame.type <= static_cast<std::uint64_t>(QuicFrameType::kStreamsBlocked) + 1U)) {
+               frame.type == static_cast<std::uint64_t>(QuicFrameType::kMaxStreams) ||
+               frame.type == static_cast<std::uint64_t>(QuicFrameType::kMaxStreams) + 1U ||
+               frame.type == static_cast<std::uint64_t>(QuicFrameType::kStreamsBlocked) ||
+               frame.type == static_cast<std::uint64_t>(QuicFrameType::kStreamsBlocked) + 1U) {
       auto value = read_varint(payload, pos);
       if (!value) return value.error();
       frame.value = value.value().first;
@@ -654,12 +656,21 @@ struct QuicConnection::Impl {
     std::map<std::uint64_t, char> bytes;
     std::uint64_t read_cursor = 0;
     std::uint64_t received = 0;
+    std::uint64_t consumed = 0;
+    std::uint64_t rx_limit = 0;
+    bool rx_limit_set = false;
     bool fin = false;
   };
   struct PendingStream {
     std::uint64_t stream_id = 0;
     std::string data;
     bool fin = false;
+  };
+  struct SentControl {
+    std::uint64_t packet_number = 0;
+    std::vector<QuicFrame> frames;
+    std::int64_t sent_at_ms = 0;
+    int retries = 0;
   };
 
   QuicConnectionOptions options;
@@ -669,14 +680,22 @@ struct QuicConnection::Impl {
   std::uint64_t largest_received_pn = 0U;
   std::uint64_t bytes_sent = 0U;
   std::uint64_t bytes_received = 0U;
-  std::uint64_t ack_credit_sent = 0U;
+  std::uint64_t bytes_consumed = 0U;
+  std::uint64_t rx_max_data = 0U;
+  std::uint64_t max_data_updates_sent = 0U;
+  std::uint64_t max_stream_data_updates_sent = 0U;
+  std::uint64_t flow_control_blocked_events = 0U;
   std::map<std::uint64_t, StreamTx> tx;
+  std::map<std::uint64_t, std::uint64_t> tx_stream_limits;
   std::map<std::uint64_t, StreamRx> rx;
   std::vector<SentFrame> unacked;
   std::vector<SentFrame> pending_loss_retransmit;
+  std::vector<SentControl> unacked_control;
   std::map<std::uint64_t, std::uint64_t> pending_ack_pns;
   std::vector<QuicFrame> pending_control;
-  std::deque<PendingStream> pending_stream;
+  std::map<std::uint64_t, std::deque<PendingStream>> pending_stream;
+  std::map<std::uint64_t, std::uint64_t> last_stream_blocked_sent;
+  std::optional<std::uint64_t> last_data_blocked_sent;
 
   // RFC 9002 loss recovery and congestion control.
   std::int64_t latest_rtt_ms = 0;
@@ -774,7 +793,65 @@ struct QuicConnection::Impl {
     return challenge;
   }
 
-  explicit Impl(QuicConnectionOptions o) : options(std::move(o)) {
+  bool is_bidi_local_initiated(std::uint64_t sid) const {
+    return (sid % 4U) == (options.is_server ? 1U : 0U);
+  }
+  bool is_uni_local_initiated(std::uint64_t sid) const {
+    return (sid % 4U) == (options.is_server ? 3U : 2U);
+  }
+  std::uint64_t tx_initial_stream_limit(std::uint64_t sid) const {
+    if ((sid & 0x02U) != 0U) {
+      return options.peer_max_stream_data_uni != 0U
+                 ? options.peer_max_stream_data_uni
+                 : options.peer_max_stream_data;
+    }
+    if (is_bidi_local_initiated(sid)) {
+      return options.peer_max_stream_data_bidi_remote != 0U
+                 ? options.peer_max_stream_data_bidi_remote
+                 : options.peer_max_stream_data;
+    }
+    return options.peer_max_stream_data_bidi_local != 0U
+               ? options.peer_max_stream_data_bidi_local
+               : options.peer_max_stream_data;
+  }
+  std::uint64_t rx_initial_stream_limit(std::uint64_t sid) const {
+    if ((sid & 0x02U) != 0U) {
+      return options.max_stream_data_uni != 0U ? options.max_stream_data_uni
+                                               : options.max_stream_data;
+    }
+    if (is_bidi_local_initiated(sid)) {
+      return options.max_stream_data_bidi_local != 0U
+                 ? options.max_stream_data_bidi_local
+                 : options.max_stream_data;
+    }
+    return options.max_stream_data_bidi_remote != 0U
+               ? options.max_stream_data_bidi_remote
+               : options.max_stream_data;
+  }
+  std::uint64_t tx_stream_limit(std::uint64_t sid) {
+    auto it = tx_stream_limits.find(sid);
+    if (it == tx_stream_limits.end()) {
+      const std::uint64_t lim = tx_initial_stream_limit(sid);
+      it = tx_stream_limits.emplace(sid, lim).first;
+    }
+    return it->second;
+  }
+  std::uint64_t tx_stream_limit_existing(std::uint64_t sid) const {
+    auto it = tx_stream_limits.find(sid);
+    return it != tx_stream_limits.end() ? it->second
+                                        : tx_initial_stream_limit(sid);
+  }
+  StreamRx& get_rx(std::uint64_t sid) {
+    auto& s = rx[sid];
+    if (!s.rx_limit_set) {
+      s.rx_limit = rx_initial_stream_limit(sid);
+      s.rx_limit_set = true;
+    }
+    return s;
+  }
+
+  explicit Impl(QuicConnectionOptions o)
+      : options(std::move(o)), rx_max_data(options.max_data) {
     init_congestion();
     issued_cids.emplace(0U, IssuedCid{options.scid, false});
     peer_cids.push_back(PeerCid{0U, options.dcid, {}});
@@ -1225,16 +1302,23 @@ struct QuicConnection::Impl {
     bytes_sent += static_cast<std::uint64_t>(frame.data.size());
   }
 
-  // Emits STREAM frames up to the congestion window. Returns bytes consumed
-  // from `data`; when `data` is empty and `fin` is true it emits an empty FIN.
+  // Emits STREAM frames up to the congestion window and peer flow-control
+  // credit. Returns bytes consumed from `data`; when `data` is empty and `fin`
+  // is true it emits an empty FIN (if credit/cwnd allow).
   Result<std::size_t> emit_stream_data(std::uint64_t stream_id,
                                        std::string_view data, bool fin,
                                        std::int64_t now_ms,
                                        std::vector<std::string>& out) {
     const std::size_t max_chunk = options.max_packet_payload - 64U;
+    const std::uint64_t stream_lim = tx_stream_limit(stream_id);
     std::size_t pos = 0U;
     if (data.empty()) {
       if (!fin) return 0U;
+      // A 0-byte FIN at offset <= limit is legal (final size does not exceed it).
+      if (tx[stream_id].offset > stream_lim) {
+        ++flow_control_blocked_events;
+        return 0U;
+      }
       QuicFrame frame;
       frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
                    kQuicStreamBitOff | kQuicStreamBitLen | kQuicStreamBitFin;
@@ -1255,8 +1339,47 @@ struct QuicConnection::Impl {
       out.insert(out.end(), emitted.value().begin(), emitted.value().end());
       return 0U;
     }
-    do {
-      const std::size_t chunk = std::min(max_chunk, data.size() - pos);
+    while (pos < data.size()) {
+      const std::uint64_t stream_rem =
+          stream_lim > tx[stream_id].offset
+              ? stream_lim - tx[stream_id].offset
+              : 0U;
+      const std::uint64_t conn_rem =
+          options.peer_max_data > bytes_sent
+              ? options.peer_max_data - bytes_sent
+              : 0U;
+      const std::uint64_t flow_rem = std::min(stream_rem, conn_rem);
+      if (flow_rem == 0U) {
+        // Signal blockage once per limit value so peers that lost a credit
+        // frame can re-advertise MAX_DATA / MAX_STREAM_DATA (RFC 9000 4.6).
+        if (stream_rem <= conn_rem) {
+          auto it = last_stream_blocked_sent.find(stream_id);
+          if (it == last_stream_blocked_sent.end() || it->second != stream_lim) {
+            last_stream_blocked_sent[stream_id] = stream_lim;
+            QuicFrame blocked;
+            blocked.type =
+                static_cast<std::uint64_t>(QuicFrameType::kStreamDataBlocked);
+            blocked.stream_id = stream_id;
+            blocked.value = stream_lim;
+            queue_control_frame(std::move(blocked));
+          }
+        } else if (!last_data_blocked_sent.has_value() ||
+                   last_data_blocked_sent.value() != options.peer_max_data) {
+          last_data_blocked_sent = options.peer_max_data;
+          QuicFrame blocked;
+          blocked.type = static_cast<std::uint64_t>(QuicFrameType::kDataBlocked);
+          blocked.value = options.peer_max_data;
+          queue_control_frame(std::move(blocked));
+        }
+        ++flow_control_blocked_events;
+        break;
+      }
+      const std::size_t flow_chunk =
+          flow_rem < static_cast<std::uint64_t>(max_chunk)
+              ? static_cast<std::size_t>(flow_rem)
+              : max_chunk;
+      const std::size_t chunk =
+          std::min(flow_chunk, data.size() - pos);
       const bool last = pos + chunk == data.size();
       QuicFrame frame;
       frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
@@ -1279,8 +1402,105 @@ struct QuicConnection::Impl {
       record_sent(emitted.value().front(), frame, now_ms, false);
       out.insert(out.end(), emitted.value().begin(), emitted.value().end());
       pos += chunk;
-    } while (pos < data.size());
+    }
     return pos;
+  }
+
+  // Queues a control frame, coalescing superseded flow-control window updates
+  // so stale smaller limits never overwrite fresher ones on the wire.
+  void queue_control_frame(QuicFrame frame) {
+    const auto kMaxData = static_cast<std::uint64_t>(QuicFrameType::kMaxData);
+    const auto kMaxStreamData =
+        static_cast<std::uint64_t>(QuicFrameType::kMaxStreamData);
+    if (frame.type == kMaxData || frame.type == kMaxStreamData) {
+      std::vector<QuicFrame> kept;
+      kept.reserve(pending_control.size());
+      for (auto& existing : pending_control) {
+        const bool superseded =
+            existing.type == frame.type &&
+            (frame.type == kMaxData || existing.stream_id == frame.stream_id) &&
+            existing.value <= frame.value;
+        if (!superseded) kept.push_back(std::move(existing));
+      }
+      pending_control = std::move(kept);
+      if (frame.type == kMaxData) {
+        ++max_data_updates_sent;
+      } else {
+        ++max_stream_data_updates_sent;
+      }
+    }
+    pending_control.push_back(std::move(frame));
+  }
+
+  // Advertises new RX window limits based on bytes consumed by the application
+  // (read_stream), never on unread buffered bytes. Keeps at least half of the
+  // initial window available before granting credit.
+  void update_flow_credit(std::uint64_t stream_id, StreamRx* state) {
+    const std::uint64_t stream_window = rx_initial_stream_limit(stream_id);
+    if (state != nullptr && stream_window > 0U) {
+      if (state->rx_limit - std::min(state->rx_limit, state->consumed) <
+          stream_window / 2U) {
+        const std::uint64_t new_limit = state->consumed + stream_window;
+        if (new_limit > state->rx_limit) {
+          state->rx_limit = new_limit;
+          QuicFrame credit;
+          credit.type =
+              static_cast<std::uint64_t>(QuicFrameType::kMaxStreamData);
+          credit.stream_id = stream_id;
+          credit.value = new_limit;
+          queue_control_frame(std::move(credit));
+        }
+      }
+    }
+    if (options.max_data > 0U &&
+        (rx_max_data > bytes_consumed
+             ? rx_max_data - bytes_consumed
+             : 0U) < options.max_data / 2U) {
+      const std::uint64_t new_limit = bytes_consumed + options.max_data;
+      if (new_limit > rx_max_data) {
+        rx_max_data = new_limit;
+        QuicFrame credit;
+        credit.type = static_cast<std::uint64_t>(QuicFrameType::kMaxData);
+        credit.value = new_limit;
+        queue_control_frame(std::move(credit));
+      }
+    }
+  }
+
+  // Flushes queued STREAM data per stream, skipping streams that are blocked
+  // on their own flow-control credit or cwnd so they never stall other streams.
+  Result<void> flush_pending_streams(std::int64_t now_ms,
+                                     std::vector<std::string>& out) {
+    for (auto it = pending_stream.begin(); it != pending_stream.end();) {
+      auto& q = it->second;
+      while (!q.empty()) {
+        PendingStream& pending = q.front();
+        const bool was_empty_fin = pending.data.empty() && pending.fin;
+        const std::size_t before = out.size();
+        auto consumed =
+            emit_stream_data(it->first, pending.data, pending.fin, now_ms, out);
+        if (!consumed) return consumed.error();
+        if (was_empty_fin) {
+          if (out.size() > before) {
+            q.pop_front();
+            continue;
+          }
+          break;
+        }
+        if (consumed.value() >= pending.data.size()) {
+          q.pop_front();
+          continue;
+        }
+        pending.data.erase(0U, consumed.value());
+        break;
+      }
+      if (q.empty()) {
+        it = pending_stream.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    return {};
   }
 
   // RFC 9002 sections 5.3, 6.1 and 7.3.2: ACK processing, RTT sampling,
@@ -1355,6 +1575,26 @@ struct QuicConnection::Impl {
                  frame.largest_ack);
     }
     unacked = std::move(remaining);
+    if (!unacked_control.empty()) {
+      std::vector<SentControl> kept_ctrl;
+      kept_ctrl.reserve(unacked_control.size());
+      for (const auto& ctrl : unacked_control) {
+        bool acked = false;
+        for (const auto& range : frame.ack_ranges) {
+          const std::uint64_t low =
+              range.largest >= range.ack_range_length
+                  ? range.largest - range.ack_range_length
+                  : 0U;
+          if (ctrl.packet_number >= low &&
+              ctrl.packet_number <= range.largest) {
+            acked = true;
+            break;
+          }
+        }
+        if (!acked) kept_ctrl.push_back(ctrl);
+      }
+      unacked_control = std::move(kept_ctrl);
+    }
     if (!lost.empty()) {
       const bool new_loss = std::any_of(
           lost.begin(), lost.end(), [&](const SentFrame& f) {
@@ -1462,7 +1702,28 @@ struct QuicConnection::Impl {
       return {};
     }
     if ((frame.type & ~0x07ULL) == kStream) {
-      StreamRx& state = rx[frame.stream_id];
+      if (frame.data.size() > 0U && frame.offset > (1ULL << 62)) {
+        return Error(ErrorCode::kFormat, "QUIC: STREAM offset out of range");
+      }
+      StreamRx& state = get_rx(frame.stream_id);
+      const std::uint64_t end_offset =
+          frame.offset + static_cast<std::uint64_t>(frame.data.size());
+      // RFC 9000 section 4.5: stream data beyond MAX_STREAM_DATA or connection
+      // MAX_DATA is a FLOW_CONTROL_ERROR.
+      if (end_offset > state.rx_limit) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: FLOW_CONTROL_ERROR on stream");
+      }
+      std::uint64_t new_unique = 0U;
+      for (std::size_t i = 0U; i < frame.data.size(); ++i) {
+        const std::uint64_t offset = frame.offset + static_cast<std::uint64_t>(i);
+        if (state.bytes.count(offset) == 0U) ++new_unique;
+      }
+      if (new_unique > rx_max_data ||
+          bytes_received > rx_max_data - new_unique) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: FLOW_CONTROL_ERROR on connection");
+      }
       for (std::size_t i = 0U; i < frame.data.size(); ++i) {
         const std::uint64_t offset = frame.offset + static_cast<std::uint64_t>(i);
         if (state.bytes.count(offset) == 0U) {
@@ -1472,30 +1733,44 @@ struct QuicConnection::Impl {
         }
       }
       if (frame.fin) state.fin = true;
-      // Advertise fresh flow-control credit when half the window is consumed.
-      if (max_data_credit() >= options.max_data / 2U) {
-        QuicFrame credit;
-        credit.type = kMaxData;
-        credit.value = options.max_data + bytes_received;
-        pending_control.push_back(std::move(credit));
-        ack_credit_sent = bytes_received;
-      }
-      if (state.received >= options.max_stream_data / 2U) {
-        QuicFrame credit;
-        credit.type = kMaxStreamData;
-        credit.stream_id = frame.stream_id;
-        credit.value = options.max_stream_data + state.received;
-        pending_control.push_back(std::move(credit));
-      }
       return {};
     }
     if (frame.type == kMaxData) {
-      options.peer_max_data = std::max(options.peer_max_data, frame.value);
+      if (frame.value > options.peer_max_data) {
+        options.peer_max_data = frame.value;
+        last_data_blocked_sent.reset();
+      }
       return {};
     }
     if (frame.type == kMaxStreamData) {
-      options.peer_max_stream_data =
-          std::max(options.peer_max_stream_data, frame.value);
+      if (frame.value > tx_stream_limit(frame.stream_id)) {
+        tx_stream_limits[frame.stream_id] = frame.value;
+        last_stream_blocked_sent.erase(frame.stream_id);
+      }
+      return {};
+    }
+    if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kDataBlocked)) {
+      // Peer reports hitting our MAX_DATA: re-advertise current credit (and
+      // grant any consumption-based credit already earned).
+      update_flow_credit(frame.stream_id, nullptr);
+      QuicFrame credit;
+      credit.type = kMaxData;
+      credit.value = rx_max_data;
+      queue_control_frame(std::move(credit));
+      return {};
+    }
+    if (frame.type ==
+        static_cast<std::uint64_t>(QuicFrameType::kStreamDataBlocked)) {
+      auto it = rx.find(frame.stream_id);
+      if (it != rx.end()) {
+        StreamRx& state = get_rx(frame.stream_id);
+        update_flow_credit(frame.stream_id, &state);
+        QuicFrame credit;
+        credit.type = kMaxStreamData;
+        credit.stream_id = frame.stream_id;
+        credit.value = state.rx_limit;
+        queue_control_frame(std::move(credit));
+      }
       return {};
     }
     if (frame.type == kClose || frame.type == kClose + 1U) {
@@ -1508,9 +1783,36 @@ struct QuicConnection::Impl {
     return {};
   }
 
-  std::uint64_t max_data_credit() const {
-    return bytes_received >= ack_credit_sent ? bytes_received - ack_credit_sent
-                                             : 0U;
+  // Builds and protects one short-header control packet from `frames`.
+  Result<std::pair<std::string, std::uint64_t>> emit_control_packet(
+      const std::vector<QuicFrame>& frames) {
+    std::string payload;
+    for (const auto& frame : frames) {
+      auto encoded = quic_encode_frame(frame);
+      if (!encoded) return encoded.error();
+      if (payload.size() + encoded.value().size() >
+          options.max_packet_payload - 64U) {
+        break;
+      }
+      payload.append(encoded.value());
+    }
+    QuicHeader header;
+    header.long_header = false;
+    header.dcid = options.dcid;
+    const std::uint64_t pn = next_pn++;
+    header.packet_number = pn;
+    const std::size_t pn_len = quic_packet_number_length(pn, 0U);
+    if (pn_len + payload.size() < 4U) {
+      payload.append(4U - pn_len - payload.size(), '\0');
+    }
+    auto encoded_header =
+        quic_encode_header(header, pn_len, payload.size());
+    if (!encoded_header) return encoded_header.error();
+    auto packet = quic_protect_packet(
+        options.write_keys, false, encoded_header.value().bytes,
+        encoded_header.value().pn_offset, pn_len, pn, payload);
+    if (!packet) return packet.error();
+    return std::make_pair(std::move(packet.value()), pn);
   }
 
   void queue_retire_frame(std::uint64_t seq) {
@@ -1655,23 +1957,30 @@ Result<std::vector<std::string>> QuicConnection::send_stream(
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
   auto& s = *impl_;
-  if (s.bytes_sent + data.size() > s.options.peer_max_data ||
-      s.tx[stream_id].offset + data.size() >
-          s.options.peer_max_stream_data) {
-    return Error(ErrorCode::kInvalidState, "QUIC: flow control blocked");
-  }
   const std::int64_t ts = s.effective_now(now_ms);
   s.note_activity(now_ms);
   std::vector<std::string> out;
-  auto consumed = s.emit_stream_data(stream_id, data, fin, ts, out);
-  if (!consumed) return consumed.error();
-  if (consumed.value() < data.size() ||
-      (data.empty() && fin && out.empty())) {
+  auto& queue = s.pending_stream[stream_id];
+  if (queue.empty()) {
+    auto consumed = s.emit_stream_data(stream_id, data, fin, ts, out);
+    if (!consumed) return consumed.error();
+    if (consumed.value() < data.size() ||
+        (data.empty() && fin && out.empty())) {
+      Impl::PendingStream pending;
+      pending.stream_id = stream_id;
+      pending.data.assign(data.substr(consumed.value()));
+      pending.fin = fin;
+      queue.push_back(std::move(pending));
+    }
+    if (queue.empty()) s.pending_stream.erase(stream_id);
+  } else {
     Impl::PendingStream pending;
     pending.stream_id = stream_id;
-    pending.data.assign(data.substr(consumed.value()));
+    pending.data.assign(data);
     pending.fin = fin;
-    s.pending_stream.push_back(std::move(pending));
+    queue.push_back(std::move(pending));
+    auto flushed = s.flush_pending_streams(ts, out);
+    if (!flushed) return flushed.error();
   }
   return out;
 }
@@ -1745,7 +2054,12 @@ Result<QuicStreamData> QuicConnection::read_stream(std::uint64_t stream_id) {
     state.bytes.erase(state.read_cursor);
     ++state.read_cursor;
   }
-  if (state.fin && state.bytes.empty()) impl_->rx.erase(it);
+  const std::size_t n = result.data.size();
+  state.consumed += n;
+  impl_->bytes_consumed += n;
+  const bool stream_complete = state.fin && state.bytes.empty();
+  impl_->update_flow_credit(stream_id, stream_complete ? nullptr : &state);
+  if (stream_complete) impl_->rx.erase(it);
   return result;
 }
 
@@ -1783,78 +2097,86 @@ Result<std::optional<std::string>> QuicConnection::take_control() {
     return std::optional<std::string>{};
   }
   auto& s = *impl_;
-  std::string payload;
-  std::size_t consumed = 0U;
+  std::vector<QuicFrame> batch;
+  std::vector<QuicFrame> credit_frames;
+  const auto kMaxData = static_cast<std::uint64_t>(QuicFrameType::kMaxData);
+  const auto kMaxStreamData =
+      static_cast<std::uint64_t>(QuicFrameType::kMaxStreamData);
+  std::string encoded_so_far;
   for (const auto& frame : s.pending_control) {
     auto encoded = quic_encode_frame(frame);
     if (!encoded) return encoded.error();
-    if (payload.size() + encoded.value().size() > s.options.max_packet_payload - 64U) {
+    if (!batch.empty() &&
+        encoded_so_far.size() + encoded.value().size() >
+            s.options.max_packet_payload - 64U) {
       break;
     }
-    payload.append(encoded.value());
-    ++consumed;
+    encoded_so_far.append(encoded.value());
+    batch.push_back(frame);
+    if (frame.type == kMaxData || frame.type == kMaxStreamData) {
+      credit_frames.push_back(frame);
+    }
   }
-  s.pending_control.erase(s.pending_control.begin(),
-                          s.pending_control.begin() +
-                              static_cast<std::ptrdiff_t>(consumed));
-  QuicHeader header;
-  header.long_header = false;
-  header.dcid = s.options.dcid;
-  const std::uint64_t pn = s.next_pn++;
-  header.packet_number = pn;
-  const std::size_t pn_len = quic_packet_number_length(pn, 0U);
-  // RFC 9001 section 5.4 header protection sample needs pn_len+payload >= 4.
-  if (pn_len + payload.size() < 4U) {
-    payload.append(4U - pn_len - payload.size(), '\0');
+  s.pending_control.erase(
+      s.pending_control.begin(),
+      s.pending_control.begin() + static_cast<std::ptrdiff_t>(batch.size()));
+  auto emitted = s.emit_control_packet(batch);
+  if (!emitted) return emitted.error();
+  if (!credit_frames.empty()) {
+    Impl::SentControl sent;
+    sent.packet_number = emitted.value().second;
+    sent.frames = std::move(credit_frames);
+    sent.sent_at_ms = s.effective_now(
+        s.activity_seen ? s.last_activity_ms : -1);
+    s.unacked_control.push_back(std::move(sent));
   }
-  auto encoded_header = quic_encode_header(header, pn_len, payload.size());
-  if (!encoded_header) return encoded_header.error();
-  auto packet = quic_protect_packet(
-      s.options.write_keys, false, encoded_header.value().bytes,
-      encoded_header.value().pn_offset, pn_len, pn, payload);
-  if (!packet) return packet.error();
-  return std::optional<std::string>(std::move(packet.value()));
+  return std::optional<std::string>(std::move(emitted.value().first));
 }
+
 
 Result<std::vector<std::string>> QuicConnection::retransmit(
     std::int64_t now_ms) {
   if (!impl_ || impl_->is_closed) return std::vector<std::string>{};
   auto& s = *impl_;
+  const std::int64_t ts = s.effective_now(now_ms);
   std::vector<std::string> out;
   std::vector<Impl::SentFrame> fast_retransmit;
   fast_retransmit.swap(s.pending_loss_retransmit);
   for (const auto& lost : fast_retransmit) {
-    auto emitted = s.retransmit_record(lost, now_ms, out, true);
+    auto emitted = s.retransmit_record(lost, ts, out, true);
     if (!emitted) return emitted.error();
   }
   for (auto& sent : s.unacked) {
     const std::int64_t backoff =
         s.pto_ms * (1LL << std::min(sent.retries, 4));
-    if (now_ms - sent.sent_at_ms < backoff) continue;
-    auto emitted = s.retransmit_record(sent, now_ms, out, false);
+    if (ts - sent.sent_at_ms < backoff) continue;
+    auto emitted = s.retransmit_record(sent, ts, out, false);
     if (!emitted) return emitted.error();
     sent.packet_number = s.next_pn - 1U;
-    sent.sent_at_ms = now_ms;
+    sent.sent_at_ms = ts;
     sent.packet_size = out.back().size();
     sent.is_retransmission = true;
     ++sent.retries;
     s.largest_sent_pn = std::max(s.largest_sent_pn, sent.packet_number);
   }
-  while (!s.pending_stream.empty()) {
-    auto& pending = s.pending_stream.front();
-    const bool was_empty_fin = pending.data.empty() && pending.fin;
-    const std::size_t before = out.size();
-    auto consumed = s.emit_stream_data(pending.stream_id, pending.data,
-                                       pending.fin, now_ms, out);
-    if (!consumed) return consumed.error();
-    if (was_empty_fin && out.size() == before) break;
-    if (consumed.value() >= pending.data.size()) {
-      s.pending_stream.pop_front();
-    } else {
-      pending.data.erase(0U, consumed.value());
-      break;
-    }
+  // Retransmit unacknowledged flow-control credit packets until ACKed; receiver
+  // applies MAX_DATA / MAX_STREAM_DATA monotonically so duplicates are harmless.
+  std::size_t ctrl_retransmitted = 0U;
+  for (auto& ctrl : s.unacked_control) {
+    if (ctrl_retransmitted >= 8U) break;
+    const std::int64_t backoff =
+        s.pto_ms * (1LL << std::min(ctrl.retries, 4));
+    if (ts - ctrl.sent_at_ms < backoff) continue;
+    auto emitted = s.emit_control_packet(ctrl.frames);
+    if (!emitted) return emitted.error();
+    ctrl.packet_number = emitted.value().second;
+    ctrl.sent_at_ms = ts;
+    ++ctrl.retries;
+    out.push_back(std::move(emitted.value().first));
+    ++ctrl_retransmitted;
   }
+  auto flushed = s.flush_pending_streams(ts, out);
+  if (!flushed) return flushed.error();
   return out;
 }
 
@@ -2176,6 +2498,29 @@ std::uint64_t QuicConnection::peer_max_data() const noexcept {
 }
 std::uint64_t QuicConnection::peer_max_stream_data() const noexcept {
   return impl_ ? impl_->options.peer_max_stream_data : 0U;
+}
+std::uint64_t QuicConnection::stream_peer_max_data(
+    std::uint64_t stream_id) const noexcept {
+  return impl_ ? impl_->tx_stream_limit_existing(stream_id) : 0U;
+}
+QuicFlowControlStats QuicConnection::flow_stats() const noexcept {
+  QuicFlowControlStats stats;
+  if (!impl_) return stats;
+  const auto& s = *impl_;
+  stats.bytes_sent = s.bytes_sent;
+  stats.bytes_received = s.bytes_received;
+  stats.bytes_consumed = s.bytes_consumed;
+  for (const auto& entry : s.pending_stream) {
+    for (const auto& pending : entry.second) {
+      stats.pending_stream_bytes += pending.data.size();
+    }
+  }
+  stats.peer_max_data = s.options.peer_max_data;
+  stats.local_max_data = s.rx_max_data;
+  stats.max_data_updates_sent = s.max_data_updates_sent;
+  stats.max_stream_data_updates_sent = s.max_stream_data_updates_sent;
+  stats.flow_control_blocked_events = s.flow_control_blocked_events;
+  return stats;
 }
 
 }  // namespace apparch::platform

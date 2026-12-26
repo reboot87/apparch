@@ -623,13 +623,23 @@ APPARCH_TEST_CASE("QUIC connection flow control and control frames") {
   auto server = QuicConnection::create(server_opts);
   APPARCH_CHECK(server.ok());
 
+  // Exceeding peer_max_data queues the excess instead of failing; nothing is
+  // emitted for the overflow until MAX_DATA arrives.
   auto blocked = client.value().send_stream(0U, std::string(17, 'x'));
-  APPARCH_CHECK(!blocked.ok());
-  auto ok = client.value().send_stream(0U, "0123456789abcdef");
+  APPARCH_CHECK(blocked.ok());
+  APPARCH_CHECK(!blocked.value().empty());
+  APPARCH_CHECK_EQ(client.value().flow_stats().bytes_sent, std::uint64_t(16U));
+  APPARCH_CHECK(client.value().flow_stats().pending_stream_bytes >= 1U);
+  // STREAM_DATA_BLOCKED is emitted once for the saturated limit.
+  auto blocked_ctrl = client.value().take_control();
+  APPARCH_CHECK(blocked_ctrl.ok() && blocked_ctrl.value().has_value());
+  auto ok = client.value().send_stream(4U, "0123456789");
   APPARCH_CHECK(ok.ok());
-  APPARCH_CHECK_EQ(client.value().send_stream(0U, "more").ok(), false);
+  // Connection window (16) is already consumed by stream 0, so stream 4 is
+  // queued rather than sent.
+  APPARCH_CHECK_EQ(client.value().flow_stats().bytes_sent, std::uint64_t(16U));
 
-  // MAX_DATA from peer lifts the connection-level limit.
+  // MAX_DATA from peer lifts the connection-level limit and flushes queued data.
   QuicFrame max_data;
   max_data.type = static_cast<std::uint64_t>(QuicFrameType::kMaxData);
   max_data.value = 4096U;
@@ -650,9 +660,24 @@ APPARCH_TEST_CASE("QUIC connection flow control and control frames") {
   APPARCH_CHECK(
       client.value().receive_packet(packet(s2c, max_data, 0U)).ok());
   APPARCH_CHECK_EQ(client.value().peer_max_data(), 4096U);
-  APPARCH_CHECK(client.value().send_stream(4U, "extra").ok());
+  auto flushed_partial = client.value().retransmit(1000);
+  APPARCH_CHECK(flushed_partial.ok());
+  APPARCH_CHECK_EQ(client.value().flow_stats().pending_stream_bytes,
+                   std::uint64_t(1U));
+  QuicFrame max_stream_data;
+  max_stream_data.type =
+      static_cast<std::uint64_t>(QuicFrameType::kMaxStreamData);
+  max_stream_data.stream_id = 0U;
+  max_stream_data.value = 4096U;
+  APPARCH_CHECK(
+      client.value().receive_packet(packet(s2c, max_stream_data, 1U)).ok());
+  auto flushed_all = client.value().retransmit(1010);
+  APPARCH_CHECK(flushed_all.ok());
+  APPARCH_CHECK_EQ(client.value().flow_stats().pending_stream_bytes,
+                   std::uint64_t(0U));
 
-  // Receiving half the window triggers MAX_DATA / MAX_STREAM_DATA credit.
+  // Merely receiving data without application reads does NOT inflate the
+  // receive window; consuming via read_stream() replenishes credit.
   std::string big(12, 'z');
   APPARCH_CHECK(server.value().receive_packet(packet(c2s, [&] {
                   QuicFrame f;
@@ -663,6 +688,12 @@ APPARCH_TEST_CASE("QUIC connection flow control and control frames") {
                   return f;
                 }(), 0U))
                     .ok());
+  auto no_credit = server.value().take_control();
+  APPARCH_CHECK(no_credit.ok());
+  APPARCH_CHECK(!no_credit.value().has_value());
+
+  auto read = server.value().read_stream(0U);
+  APPARCH_CHECK(read.ok() && read.value().data.size() == 12U);
   auto control = server.value().take_control();
   APPARCH_CHECK(control.ok());
   APPARCH_CHECK(control.value().has_value());
@@ -672,8 +703,19 @@ APPARCH_TEST_CASE("QUIC connection flow control and control frames") {
   auto decoded_control = quic_decode_frames(control_frames.value().payload);
   APPARCH_CHECK(decoded_control.ok());
   APPARCH_CHECK(!decoded_control.value().empty());
-  APPARCH_CHECK_EQ(decoded_control.value().front().type,
-                   static_cast<std::uint64_t>(QuicFrameType::kMaxData));
+  bool saw_max_data = false;
+  bool saw_max_stream_data = false;
+  for (const auto& f : decoded_control.value()) {
+    if (f.type == static_cast<std::uint64_t>(QuicFrameType::kMaxData)) {
+      saw_max_data = true;
+      APPARCH_CHECK_EQ(f.value, std::uint64_t(12U + 20U));
+    } else if (f.type ==
+               static_cast<std::uint64_t>(QuicFrameType::kMaxStreamData)) {
+      saw_max_stream_data = true;
+      APPARCH_CHECK_EQ(f.value, std::uint64_t(12U + 20U));
+    }
+  }
+  APPARCH_CHECK(saw_max_data && saw_max_stream_data);
 }
 
 APPARCH_TEST_CASE("QUIC connection close rejects further sends") {
@@ -1647,4 +1689,136 @@ APPARCH_TEST_CASE("QUIC RFC 9000 NAT rebinding triggers PATH_CHALLENGE and valid
   APPARCH_CHECK(again.ok());
   APPARCH_CHECK(again.value().has_value());
   APPARCH_CHECK(!client.value().path_validated());
+}
+
+APPARCH_TEST_CASE(
+    "QUIC flow control backpressure, per-stream isolation and credit loss recovery") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client_opts = make_peer_options(true, c2s, s2c);
+  client_opts.peer_max_data = 200U;
+  client_opts.peer_max_stream_data = 100U;
+  auto server_opts = make_peer_options(false, c2s, s2c);
+  server_opts.max_data = 200U;
+  server_opts.max_stream_data = 100U;
+  auto client = QuicConnection::create(client_opts);
+  auto server = QuicConnection::create(server_opts);
+  APPARCH_CHECK(client.ok() && server.ok());
+
+  std::vector<std::string> wire;
+  auto s0 = client.value().send_stream(0U, std::string(150, 'a'), true, 1000);
+  APPARCH_CHECK(s0.ok());
+  wire.insert(wire.end(), s0.value().begin(), s0.value().end());
+  // Second stream can still send its own 100B window on a fresh stream_id,
+  // bounded only by the remaining 100B of connection MAX_DATA.
+  auto s4 = client.value().send_stream(4U, std::string(100, 'b'), false, 1010);
+  APPARCH_CHECK(s4.ok());
+  wire.insert(wire.end(), s4.value().begin(), s4.value().end());
+  // Further stream 4 data is queued rather than failing or exceeding limits.
+  auto s4_more = client.value().send_stream(4U, std::string(30, 'c'), false, 1020);
+  APPARCH_CHECK(s4_more.ok());
+
+  APPARCH_CHECK_EQ(client.value().flow_stats().bytes_sent, std::uint64_t(200U));
+  APPARCH_CHECK_EQ(client.value().flow_stats().pending_stream_bytes,
+                   std::uint64_t(80U));
+  APPARCH_CHECK(client.value().flow_stats().flow_control_blocked_events > 0U);
+  APPARCH_CHECK_EQ(client.value().stream_peer_max_data(0U), std::uint64_t(100U));
+  APPARCH_CHECK_EQ(client.value().stream_peer_max_data(4U), std::uint64_t(100U));
+
+  // Deliver everything sent so far to server; receiver holds all 200 bytes
+  // without advertising a single byte of new credit until application reads.
+  for (const auto& pkt : wire) {
+    APPARCH_CHECK(server.value().receive_packet(pkt, 1030).ok());
+  }
+  // Flush DATA_BLOCKED / STREAM_DATA_BLOCKED from client and feed to server.
+  auto blk = client.value().take_control();
+  APPARCH_CHECK(blk.ok());
+  if (blk.value().has_value()) {
+    APPARCH_CHECK(server.value().receive_packet(*blk.value(), 1031).ok());
+  }
+  auto unsolicited = server.value().take_control();
+  APPARCH_CHECK(unsolicited.ok());
+  // Server may re-advertise current MAX_STREAM_DATA in response to blocked
+  // frames, but limits must never exceed initial 200/100 before reads.
+  for (int i = 0; i < 4; ++i) {
+    auto extra = server.value().take_control();
+    APPARCH_CHECK(extra.ok());
+    if (!extra.value().has_value()) break;
+  }
+  APPARCH_CHECK_EQ(server.value().flow_stats().local_max_data,
+                   std::uint64_t(200U));
+  APPARCH_CHECK_EQ(server.value().flow_stats().bytes_consumed,
+                   std::uint64_t(0U));
+  (void)unsolicited;
+
+  // Application consumes only stream 0: MAX_STREAM_DATA(0) is queued, but
+  // connection MAX_DATA is still saturated (200/200), so stream 0's 50-byte
+  // tail cannot be emitted until MAX_DATA is replenished too.
+  auto r0 = server.value().read_stream(0U);
+  APPARCH_CHECK(r0.ok() && r0.value().data.size() == 100U);
+  auto ctrl1 = server.value().take_control();
+  APPARCH_CHECK(ctrl1.ok() && ctrl1.value().has_value());
+  // Drop ctrl1 intentionally: unacknowledged MAX_STREAM_DATA is retransmitted
+  // by server.retransmit() once its PTO timer expires.
+  auto retrans_ctrl = server.value().retransmit(5000);
+  APPARCH_CHECK(retrans_ctrl.ok());
+  APPARCH_CHECK(!retrans_ctrl.value().empty());
+  for (const auto& p : retrans_ctrl.value()) {
+    APPARCH_CHECK(client.value().receive_packet(p, 5010).ok());
+  }
+  APPARCH_CHECK_EQ(client.value().stream_peer_max_data(0U), std::uint64_t(200U));
+  APPARCH_CHECK_EQ(client.value().stream_peer_max_data(4U), std::uint64_t(100U));
+  APPARCH_CHECK_EQ(client.value().peer_max_data(), std::uint64_t(200U));
+  auto still_blocked = client.value().retransmit(5020);
+  APPARCH_CHECK(still_blocked.ok());
+  APPARCH_CHECK_EQ(client.value().flow_stats().pending_stream_bytes,
+                   std::uint64_t(80U));
+
+  // Now consume stream 4 on server: total consumed = 200 lifts connection
+  // MAX_DATA to 400 and stream 4 window to 200, releasing both queued tails.
+  auto r4 = server.value().read_stream(4U);
+  APPARCH_CHECK(r4.ok() && r4.value().data.size() == 100U);
+  for (int k = 0; k < 4; ++k) {
+    auto ctrl = server.value().take_control();
+    APPARCH_CHECK(ctrl.ok());
+    if (!ctrl.value().has_value()) break;
+    APPARCH_CHECK(client.value().receive_packet(*ctrl.value(), 5040 + k).ok());
+  }
+  APPARCH_CHECK(client.value().peer_max_data() >= 300U);
+  auto tails = client.value().retransmit(5050);
+  APPARCH_CHECK(tails.ok());
+  APPARCH_CHECK_EQ(client.value().flow_stats().pending_stream_bytes,
+                   std::uint64_t(0U));
+  for (const auto& p : tails.value()) {
+    APPARCH_CHECK(server.value().receive_packet(p, 5060).ok());
+  }
+  std::string s0_tail;
+  std::string s4_tail;
+  for (int i = 0; i < 4; ++i) {
+    auto a = server.value().read_stream(0U);
+    if (a.ok()) s0_tail.append(a.value().data);
+    auto b = server.value().read_stream(4U);
+    if (b.ok()) s4_tail.append(b.value().data);
+  }
+  APPARCH_CHECK_EQ(s0_tail, std::string(50, 'a'));
+  APPARCH_CHECK_EQ(s4_tail, std::string(30, 'c'));
+
+  // Inbound STREAM frame exceeding the advertised per-stream window is rejected.
+  QuicFrame over;
+  over.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
+              kQuicStreamBitOff | kQuicStreamBitLen;
+  over.stream_id = 8U;
+  over.offset = 99U;
+  over.data = std::string(5, 'z');  // end offset 104 > initial 100
+  auto payload = quic_encode_frame(over);
+  APPARCH_CHECK(payload.ok());
+  QuicHeader hdr;
+  hdr.long_header = false;
+  hdr.dcid = "server-scid";
+  hdr.packet_number = 77U;
+  auto enc = quic_encode_header(hdr, 1U, payload.value().size());
+  auto bad_pkt = quic_protect_packet(c2s, false, enc.value().bytes,
+                                     enc.value().pn_offset, 1U, 77U, payload.value());
+  APPARCH_CHECK(bad_pkt.ok());
+  APPARCH_CHECK(!server.value().receive_packet(bad_pkt.value(), 3000).ok());
 }

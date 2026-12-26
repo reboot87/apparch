@@ -941,8 +941,15 @@ struct QuicTlsEngine {
     if (!one_rtt) return;
     auto a = one_rtt->take_ack();
     if (a.ok() && a.value().has_value()) out->push_back(std::move(*a.value()));
-    auto c = one_rtt->take_control();
-    if (c.ok() && c.value().has_value()) out->push_back(std::move(*c.value()));
+    // Drain multiple control packets if >max_packet_payload frames queued.
+    for (int i = 0; i < 8; ++i) {
+      auto c = one_rtt->take_control();
+      if (c.ok() && c.value().has_value()) {
+        out->push_back(std::move(*c.value()));
+      } else {
+        break;
+      }
+    }
   }
 
   // ---- TLS state machine ----
@@ -1017,10 +1024,22 @@ struct QuicTlsEngine {
     qo.peer_max_stream_data = peer_tp->initial_max_stream_data_bidi_remote;
     qo.max_data = options.transport_parameters.initial_max_data;
     qo.max_stream_data = options.transport_parameters.initial_max_stream_data_bidi_remote;
+    qo.peer_max_stream_data_bidi_local =
+        peer_tp->initial_max_stream_data_bidi_local;
+    qo.peer_max_stream_data_bidi_remote =
+        peer_tp->initial_max_stream_data_bidi_remote;
+    qo.peer_max_stream_data_uni = peer_tp->initial_max_stream_data_uni;
+    qo.max_stream_data_bidi_local =
+        options.transport_parameters.initial_max_stream_data_bidi_local;
+    qo.max_stream_data_bidi_remote =
+        options.transport_parameters.initial_max_stream_data_bidi_remote;
+    qo.max_stream_data_uni =
+        options.transport_parameters.initial_max_stream_data_uni;
     qo.max_packet_payload = options.max_packet_payload;
     qo.max_datagram_frame_size = options.transport_parameters.max_datagram_frame_size;
     qo.peer_max_datagram_frame_size = peer_tp->max_datagram_frame_size;
-    qo.active_connection_id_limit = 2U;
+    qo.active_connection_id_limit =
+        std::max<std::uint64_t>(2U, peer_tp->active_connection_id_limit);
     auto conn = QuicConnection::create(std::move(qo));
     if (!conn.ok()) return conn.error();
     one_rtt = std::make_unique<QuicConnection>(std::move(conn).take());
@@ -1269,6 +1288,13 @@ struct QuicTlsEngine {
 
     auto so = setup_one_rtt_if_ready();
     if (!so.ok()) return so.error();
+    if (one_rtt) {
+      // Flush STREAM data unblocked by incoming ACKs or MAX_DATA/MAX_STREAM_DATA
+      // immediately in the receive() return value (never via a hidden buffer).
+      auto rr = one_rtt->retransmit(effective_now(now_arg));
+      if (!rr.ok()) return rr.error();
+      for (auto& pkt : rr.value()) out.push_back(std::move(pkt));
+    }
     drain_one_rtt_aux(&out);
     return out;
   }
@@ -1426,6 +1452,23 @@ std::vector<std::uint64_t> QuicTlsSession::inbound_streams() const noexcept {
   return impl_->engine.one_rtt->inbound_streams();
 }
 
+foundation::Result<std::vector<std::string>> QuicTlsSession::take_aux_datagrams() {
+  if (!impl_) return std::vector<std::string>{};
+  std::vector<std::string> out;
+  impl_->engine.drain_one_rtt_aux(&out);
+  return out;
+}
+
+QuicCongestionStats QuicTlsSession::congestion_stats() const noexcept {
+  if (!impl_ || !impl_->engine.one_rtt) return QuicCongestionStats{};
+  return impl_->engine.one_rtt->congestion_stats();
+}
+
+QuicFlowControlStats QuicTlsSession::flow_stats() const noexcept {
+  if (!impl_ || !impl_->engine.one_rtt) return QuicFlowControlStats{};
+  return impl_->engine.one_rtt->flow_stats();
+}
+
 foundation::Result<std::vector<std::string>> QuicTlsSession::send_datagram(
     std::string_view data) {
   if (!impl_ || !impl_->engine.one_rtt) {
@@ -1528,6 +1571,13 @@ std::string QuicTlsSession::initial_dcid() const {
 std::string QuicTlsSession::local_scid() const {
   if (!impl_) return {};
   return impl_->engine.local_scid;
+}
+
+std::string QuicTlsSession::current_dcid() const {
+  if (!impl_) return {};
+  if (impl_->engine.one_rtt) return impl_->engine.one_rtt->current_dcid();
+  return impl_->engine.peer_scid.empty() ? impl_->engine.initial_dcid
+                                         : impl_->engine.peer_scid;
 }
 
 std::string QuicTlsSession::peer_scid() const {
