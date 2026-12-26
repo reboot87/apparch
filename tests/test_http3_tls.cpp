@@ -122,7 +122,9 @@ bool is_short_header_packet(const std::string& p) {
   return !p.empty() && (static_cast<unsigned char>(p[0]) & 0x80U) == 0U;
 }
 
-void deliver_into(Http3TlsClient& client, const std::vector<std::string>& packets,
+// Takes `packets` by value so callers passing the same vector as input and
+// output never invalidate iterators during push_back reallocation.
+void deliver_into(Http3TlsClient& client, std::vector<std::string> packets,
                   std::int64_t now_ms, std::vector<std::string>* to_server) {
   for (const auto& p : packets) {
     auto r = client.receive(p, now_ms);
@@ -132,7 +134,7 @@ void deliver_into(Http3TlsClient& client, const std::vector<std::string>& packet
   }
 }
 
-void deliver_into(Http3TlsServer& server, const std::vector<std::string>& packets,
+void deliver_into(Http3TlsServer& server, std::vector<std::string> packets,
                   std::int64_t now_ms, std::vector<std::string>* to_client) {
   for (const auto& p : packets) {
     auto r = server.receive(p, now_ms);
@@ -534,12 +536,10 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 survives dropped Handshake flight vi
     auto s_ret = server.retransmit(now);
     APPARCH_CHECK(c_ret.ok() && s_ret.ok());
     if (!c_ret.ok() || !s_ret.ok()) return;
-    std::vector<std::string> tmp;
-    deliver_into(server, c_ret.value(), now + 1, &tmp);
-    deliver_into(client, tmp, now + 2, &tmp);
-    tmp.clear();
-    deliver_into(client, s_ret.value(), now + 3, &tmp);
-    deliver_into(server, tmp, now + 4, &tmp);
+    std::vector<std::string> c2s = c_ret.value();
+    std::vector<std::string> s2c = s_ret.value();
+    exchange_once(client, server, now + 1, c2s, s2c);
+    exchange_once(client, server, now + 2, c2s, s2c);
     recovered = client.connected() && server.connected();
   }
   APPARCH_CHECK(recovered);
