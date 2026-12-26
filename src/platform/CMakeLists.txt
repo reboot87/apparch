@@ -67,6 +67,7 @@ add_library(apparch_platform STATIC
   ${APPARCH_QUIC_TLS_SOURCE}
   qpack.cpp
   http3.cpp
+  http3_tls.cpp
   network_watch.cpp
   net_media.cpp
   rtp.cpp

@@ -1,0 +1,146 @@
+#pragma once
+
+// End-to-end HTTP/3 (RFC 9114) over QUIC TLS 1.3 (`QuicTlsSession`).
+//
+// Bridges the caller-driven HTTP/3 + QPACK sessions (`Http3Session` and
+// `Http3ServerSession`) onto the 1-RTT streams of a TLS 1.3-secured
+// `QuicTlsSession` through `Http3StreamTransport`. Packet protection, ACKs,
+// loss recovery, flow control and ALPN belong to `QuicTlsSession`; this layer
+// owns stream framing, control streams (2/3), QPACK unidirectional streams
+// (6/10 or 7/11) and request/response state.
+//
+// Like `QuicTlsSession`, these wrappers are caller-driven with no background
+// threads or sockets. Drive `start()` on the client, then exchange datagrams
+// with `receive()` and call `retransmit(now_ms)` periodically for PTO / loss
+// recovery. Once TLS is connected, the HTTP/3 control and QPACK streams are
+// opened automatically and `submit()` / `submit_response()` become available.
+//
+// Public headers expose no OpenSSL types and compile under every TLS backend.
+// When `QuicTlsSession` is a non-OpenSSL stub, `start()`/`receive()` fail with
+// the transport's `kNotConfigured` error.
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "foundation/core/result.hpp"
+#include "platform/http3.hpp"
+#include "platform/quic_tls.hpp"
+
+namespace apparch::platform {
+
+// Caller-driven encrypted HTTP/3 client over QuicTlsSession.
+class Http3TlsClient final {
+ public:
+  Http3TlsClient();
+  ~Http3TlsClient();
+
+  Http3TlsClient(const Http3TlsClient&) = delete;
+  Http3TlsClient& operator=(const Http3TlsClient&) = delete;
+  Http3TlsClient(Http3TlsClient&&) noexcept;
+  Http3TlsClient& operator=(Http3TlsClient&&) noexcept;
+
+  static foundation::Result<Http3TlsClient> create(
+      QuicTlsSession tls, Http3SessionOptions http3_options = {});
+
+  // Starts the TLS 1.3 handshake and returns initial datagrams (ClientHello).
+  foundation::Result<std::vector<std::string>> start(std::int64_t now_ms = -1);
+
+  // Feeds one protected UDP datagram (or empty string_view to pump local
+  // state / flush ACKs). Returns protected datagrams to write to the peer.
+  foundation::Result<std::vector<std::string>> receive(
+      std::string_view datagram = {}, std::int64_t now_ms = -1);
+
+  // Drives handshake CRYPTO PTO and 1-RTT loss recovery / retransmission.
+  foundation::Result<std::vector<std::string>> retransmit(std::int64_t now_ms);
+
+  // Submits an HTTP/3 request (HEADERS + optional DATA, FIN) on the next
+  // client bidirectional stream. Requires connected() == true.
+  foundation::Result<std::vector<std::string>> submit(
+      const Http3Request& request, std::int64_t now_ms = -1);
+
+  foundation::Result<std::optional<Http3Response>> take_response(
+      std::uint64_t stream_id);
+  std::uint64_t next_stream_id() const noexcept;
+  foundation::Result<std::vector<std::string>> cancel_stream(
+      std::uint64_t stream_id);
+  foundation::Result<std::optional<
+      std::vector<std::pair<std::uint64_t, std::uint64_t>>>>
+  take_peer_settings();
+  std::optional<std::uint64_t> peer_goaway() const noexcept;
+
+  // Sends application CONNECTION_CLOSE carrying the HTTP/3 error code on 1-RTT
+  // (or transport close on handshake levels when not yet connected).
+  foundation::Result<std::vector<std::string>> close(
+      std::uint64_t error_code = kHttp3NoError, std::string_view reason = {});
+
+  bool connected() const noexcept;  // TLS 1.3 handshake finished locally
+  bool closed() const noexcept;
+  bool peer_closed() const noexcept;
+
+  // Direct access to the underlying TLS / QUIC session (ALPN, peer certificate
+  // fingerprint, transport parameters, congestion stats via 1-RTT options).
+  QuicTlsSession& transport() noexcept;
+  const QuicTlsSession& transport() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Caller-driven encrypted HTTP/3 server over QuicTlsSession.
+class Http3TlsServer final {
+ public:
+  Http3TlsServer();
+  ~Http3TlsServer();
+
+  Http3TlsServer(const Http3TlsServer&) = delete;
+  Http3TlsServer& operator=(const Http3TlsServer&) = delete;
+  Http3TlsServer(Http3TlsServer&&) noexcept;
+  Http3TlsServer& operator=(Http3TlsServer&&) noexcept;
+
+  static foundation::Result<Http3TlsServer> create(
+      QuicTlsSession tls, Http3SessionOptions http3_options = {});
+
+  // Server TLS start prepares state; returns empty until first client Initial.
+  foundation::Result<std::vector<std::string>> start(std::int64_t now_ms = -1);
+  foundation::Result<std::vector<std::string>> receive(
+      std::string_view datagram = {}, std::int64_t now_ms = -1);
+  foundation::Result<std::vector<std::string>> retransmit(std::int64_t now_ms);
+
+  foundation::Result<std::vector<std::string>> submit_response(
+      std::uint64_t stream_id, int status, std::string_view body = {},
+      const std::vector<HpackHeader>& fields = {},
+      std::int64_t now_ms = -1);
+
+  foundation::Result<std::optional<Http3Request>> take_request(
+      std::uint64_t stream_id);
+  std::vector<std::uint64_t> pending_request_streams() const noexcept;
+  foundation::Result<std::vector<std::string>> cancel_stream(
+      std::uint64_t stream_id);
+  foundation::Result<std::optional<
+      std::vector<std::pair<std::uint64_t, std::uint64_t>>>>
+  take_peer_settings();
+  foundation::Result<std::vector<std::string>> goaway(
+      std::uint64_t max_stream_id, std::int64_t now_ms = -1);
+
+  foundation::Result<std::vector<std::string>> close(
+      std::uint64_t error_code = kHttp3NoError, std::string_view reason = {});
+
+  bool connected() const noexcept;
+  bool closed() const noexcept;
+  bool peer_closed() const noexcept;
+
+  QuicTlsSession& transport() noexcept;
+  const QuicTlsSession& transport() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace apparch::platform

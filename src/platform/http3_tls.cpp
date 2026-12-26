@@ -1,0 +1,350 @@
+#include "platform/http3_tls.hpp"
+
+#include <utility>
+
+namespace apparch::platform {
+
+namespace {
+
+using foundation::Error;
+using foundation::ErrorCode;
+using foundation::Result;
+
+// Shared bridge between QuicTlsSession 1-RTT streams and Http3StreamTransport.
+// Heap-allocated inside a unique_ptr so raw `this` captured by stream callbacks
+// remains at a stable address even when the wrapper class is moved.
+struct Http3TlsStreamBridge {
+  QuicTlsSession tls;
+  std::vector<std::string> out_packets;
+  std::int64_t current_now_ms = -1;
+
+  explicit Http3TlsStreamBridge(QuicTlsSession t) : tls(std::move(t)) {}
+
+  Http3StreamTransport make_transport() {
+    Http3StreamTransport transport;
+    transport.write_stream =
+        [this](std::uint64_t stream_id, std::string_view data,
+               bool fin) -> Result<void> {
+      auto sent =
+          tls.send_stream(stream_id, data, fin, current_now_ms);
+      if (!sent) return sent.error();
+      for (auto& packet : sent.value()) {
+        out_packets.push_back(std::move(packet));
+      }
+      return {};
+    };
+    transport.read_stream = [this](std::uint64_t stream_id) {
+      return tls.read_stream(stream_id);
+    };
+    transport.inbound_streams = [this]() { return tls.inbound_streams(); };
+    transport.is_closed = [this]() { return tls.closed(); };
+    return transport;
+  }
+
+  void append_out(std::vector<std::string>* dst) {
+    for (auto& packet : out_packets) dst->push_back(std::move(packet));
+    out_packets.clear();
+  }
+
+  void absorb_drained(
+      foundation::Result<std::vector<std::string>>& drained) {
+    for (auto& packet : drained.value()) out_packets.push_back(std::move(packet));
+  }
+
+  static Result<void> require_http3(const void* http3_ptr) {
+    if (http3_ptr == nullptr) {
+      return Error(ErrorCode::kInvalidState,
+                   "HTTP/3 over TLS: TLS 1.3 handshake is not complete");
+    }
+    return {};
+  }
+};
+
+}  // namespace
+
+struct Http3TlsClient::Impl : Http3TlsStreamBridge {
+  Http3SessionOptions http3_options;
+  std::unique_ptr<Http3Session> http3;
+
+  Impl(QuicTlsSession t, Http3SessionOptions o)
+      : Http3TlsStreamBridge(std::move(t)), http3_options(std::move(o)) {}
+
+  Result<void> sync(std::int64_t now_ms) {
+    current_now_ms = now_ms;
+    if (!http3 && tls.connected()) {
+      auto created =
+          Http3Session::create_with_transport(make_transport(), http3_options);
+      if (!created) return created.error();
+      http3 = std::make_unique<Http3Session>(std::move(created).take());
+    }
+    if (http3) {
+      auto polled = http3->poll_streams();
+      if (!polled) return polled.error();
+      auto drained = http3->drain(now_ms);
+      if (!drained) return drained.error();
+      absorb_drained(drained);
+    }
+    return {};
+  }
+};
+
+struct Http3TlsServer::Impl : Http3TlsStreamBridge {
+  Http3SessionOptions http3_options;
+  std::unique_ptr<Http3ServerSession> http3;
+
+  Impl(QuicTlsSession t, Http3SessionOptions o)
+      : Http3TlsStreamBridge(std::move(t)), http3_options(std::move(o)) {}
+
+  Result<void> sync(std::int64_t now_ms) {
+    current_now_ms = now_ms;
+    if (!http3 && tls.connected()) {
+      auto created = Http3ServerSession::create_with_transport(make_transport(),
+                                                               http3_options);
+      if (!created) return created.error();
+      http3 =
+          std::make_unique<Http3ServerSession>(std::move(created).take());
+    }
+    if (http3) {
+      auto polled = http3->poll_streams();
+      if (!polled) return polled.error();
+      auto drained = http3->drain(now_ms);
+      if (!drained) return drained.error();
+      absorb_drained(drained);
+    }
+    return {};
+  }
+};
+
+// ------------------------------ Client -------------------------------------
+
+Http3TlsClient::Http3TlsClient() = default;
+Http3TlsClient::~Http3TlsClient() = default;
+Http3TlsClient::Http3TlsClient(Http3TlsClient&&) noexcept = default;
+Http3TlsClient& Http3TlsClient::operator=(Http3TlsClient&&) noexcept = default;
+
+Result<Http3TlsClient> Http3TlsClient::create(
+    QuicTlsSession tls, Http3SessionOptions http3_options) {
+  Http3TlsClient client;
+  client.impl_ = std::make_unique<Impl>(std::move(tls), std::move(http3_options));
+  return client;
+}
+
+Result<std::vector<std::string>> Http3TlsClient::start(std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.start(now_ms);
+}
+
+Result<std::vector<std::string>> Http3TlsClient::receive(
+    std::string_view datagram, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto out = impl_->tls.receive(datagram, now_ms);
+  if (!out) return out.error();
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  impl_->append_out(&out.value());
+  return std::move(out).take();
+}
+
+Result<std::vector<std::string>> Http3TlsClient::retransmit(std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto out = impl_->tls.retransmit(now_ms);
+  if (!out) return out.error();
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  impl_->append_out(&out.value());
+  return std::move(out).take();
+}
+
+Result<std::vector<std::string>> Http3TlsClient::submit(
+    const Http3Request& request, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto sent = impl_->http3->submit(request);
+  if (!sent) return sent.error();
+  std::vector<std::string> out = std::move(sent).take();
+  impl_->append_out(&out);
+  return out;
+}
+
+Result<std::optional<Http3Response>> Http3TlsClient::take_response(
+    std::uint64_t stream_id) {
+  if (!impl_ || !impl_->http3) return std::optional<Http3Response>{};
+  return impl_->http3->take_response(stream_id);
+}
+
+std::uint64_t Http3TlsClient::next_stream_id() const noexcept {
+  return (impl_ && impl_->http3) ? impl_->http3->next_stream_id() : 0U;
+}
+
+Result<std::vector<std::string>> Http3TlsClient::cancel_stream(
+    std::uint64_t stream_id) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto out = impl_->http3->cancel_stream(stream_id);
+  if (!out) return out.error();
+  impl_->append_out(&out.value());
+  return std::move(out).take();
+}
+
+Result<std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>>
+Http3TlsClient::take_peer_settings() {
+  if (!impl_ || !impl_->http3) {
+    return std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>{};
+  }
+  return impl_->http3->take_peer_settings();
+}
+
+std::optional<std::uint64_t> Http3TlsClient::peer_goaway() const noexcept {
+  return (impl_ && impl_->http3) ? impl_->http3->peer_goaway()
+                                 : std::optional<std::uint64_t>{};
+}
+
+Result<std::vector<std::string>> Http3TlsClient::close(
+    std::uint64_t error_code, std::string_view reason) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.close(error_code, reason, true);
+}
+
+bool Http3TlsClient::connected() const noexcept {
+  return impl_ && impl_->tls.connected();
+}
+
+bool Http3TlsClient::closed() const noexcept {
+  return !impl_ || impl_->tls.closed();
+}
+
+bool Http3TlsClient::peer_closed() const noexcept {
+  return impl_ && impl_->tls.peer_closed();
+}
+
+QuicTlsSession& Http3TlsClient::transport() noexcept { return impl_->tls; }
+const QuicTlsSession& Http3TlsClient::transport() const noexcept {
+  return impl_->tls;
+}
+
+// ------------------------------ Server -------------------------------------
+
+Http3TlsServer::Http3TlsServer() = default;
+Http3TlsServer::~Http3TlsServer() = default;
+Http3TlsServer::Http3TlsServer(Http3TlsServer&&) noexcept = default;
+Http3TlsServer& Http3TlsServer::operator=(Http3TlsServer&&) noexcept = default;
+
+Result<Http3TlsServer> Http3TlsServer::create(
+    QuicTlsSession tls, Http3SessionOptions http3_options) {
+  Http3TlsServer server;
+  server.impl_ = std::make_unique<Impl>(std::move(tls), std::move(http3_options));
+  return server;
+}
+
+Result<std::vector<std::string>> Http3TlsServer::start(std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.start(now_ms);
+}
+
+Result<std::vector<std::string>> Http3TlsServer::receive(
+    std::string_view datagram, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto out = impl_->tls.receive(datagram, now_ms);
+  if (!out) return out.error();
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  impl_->append_out(&out.value());
+  return std::move(out).take();
+}
+
+Result<std::vector<std::string>> Http3TlsServer::retransmit(std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto out = impl_->tls.retransmit(now_ms);
+  if (!out) return out.error();
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  impl_->append_out(&out.value());
+  return std::move(out).take();
+}
+
+Result<std::vector<std::string>> Http3TlsServer::submit_response(
+    std::uint64_t stream_id, int status, std::string_view body,
+    const std::vector<HpackHeader>& fields, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto sent = impl_->http3->submit_response(stream_id, status, body, fields, now_ms);
+  if (!sent) return sent.error();
+  std::vector<std::string> out = std::move(sent).take();
+  impl_->append_out(&out);
+  return out;
+}
+
+Result<std::optional<Http3Request>> Http3TlsServer::take_request(
+    std::uint64_t stream_id) {
+  if (!impl_ || !impl_->http3) return std::optional<Http3Request>{};
+  return impl_->http3->take_request(stream_id);
+}
+
+std::vector<std::uint64_t> Http3TlsServer::pending_request_streams() const noexcept {
+  return (impl_ && impl_->http3) ? impl_->http3->pending_request_streams()
+                                 : std::vector<std::uint64_t>{};
+}
+
+Result<std::vector<std::string>> Http3TlsServer::cancel_stream(
+    std::uint64_t stream_id) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto out = impl_->http3->cancel_stream(stream_id);
+  if (!out) return out.error();
+  impl_->append_out(&out.value());
+  return std::move(out).take();
+}
+
+Result<std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>>
+Http3TlsServer::take_peer_settings() {
+  if (!impl_ || !impl_->http3) {
+    return std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>{};
+  }
+  return impl_->http3->take_peer_settings();
+}
+
+Result<std::vector<std::string>> Http3TlsServer::goaway(
+    std::uint64_t max_stream_id, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto out = impl_->http3->goaway(max_stream_id, now_ms);
+  if (!out) return out.error();
+  impl_->append_out(&out.value());
+  return std::move(out).take();
+}
+
+Result<std::vector<std::string>> Http3TlsServer::close(
+    std::uint64_t error_code, std::string_view reason) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.close(error_code, reason, true);
+}
+
+bool Http3TlsServer::connected() const noexcept {
+  return impl_ && impl_->tls.connected();
+}
+
+bool Http3TlsServer::closed() const noexcept {
+  return !impl_ || impl_->tls.closed();
+}
+
+bool Http3TlsServer::peer_closed() const noexcept {
+  return impl_ && impl_->tls.peer_closed();
+}
+
+QuicTlsSession& Http3TlsServer::transport() noexcept { return impl_->tls; }
+const QuicTlsSession& Http3TlsServer::transport() const noexcept {
+  return impl_->tls;
+}
+
+}  // namespace apparch::platform

@@ -1,0 +1,584 @@
+// HTTP/3 over TLS 1.3 QUIC streams tests. The in-memory external stream
+// transport test and non-TLS stub check run on every backend; live encrypted
+// HTTP/3 exchanges run whenever OpenSSL provides QuicTlsSession.
+
+#include "support/test_helpers.hpp"
+#include "support/tls_fixture.hpp"
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "foundation/core/result.hpp"
+#include "foundation/diagnostics/test.hpp"
+#include "platform/http3.hpp"
+#include "platform/http3_tls.hpp"
+#include "platform/quic_tls.hpp"
+
+namespace {
+
+using apparch::foundation::ErrorCode;
+using namespace apparch::platform;
+
+constexpr std::uint32_t kInvalidArgumentCode =
+    static_cast<std::uint32_t>(ErrorCode::kInvalidArgument);
+constexpr std::uint32_t kNotConfiguredCode =
+    static_cast<std::uint32_t>(ErrorCode::kNotConfigured);
+
+QuicTlsOptions make_client_options(bool verify_peer) {
+  QuicTlsOptions opts;
+  opts.is_server = false;
+  opts.dcid = "H3InitDc";
+  opts.scid = "H3CliScid";
+  opts.tls.verify_peer = verify_peer;
+  opts.tls.ca_certificate_pem =
+      verify_peer ? apparch::test_support::kTlsTestCertificate : std::string{};
+  opts.tls.server_name = "localhost";
+  opts.tls.alpn_protocols = {"h3"};
+  opts.handshake_timeout_ms = 20000;
+  opts.initial_pto_ms = 200;
+  return opts;
+}
+
+QuicTlsOptions make_server_options() {
+  QuicTlsOptions opts;
+  opts.is_server = true;
+  opts.scid = "H3SrvScid";
+  opts.tls.verify_peer = false;
+  opts.tls.certificate_pem = apparch::test_support::kTlsTestCertificate;
+  opts.tls.private_key_pem = apparch::test_support::kTlsTestPrivateKey;
+  opts.tls.alpn_protocols = {"h3"};
+  opts.handshake_timeout_ms = 20000;
+  opts.initial_pto_ms = 200;
+  return opts;
+}
+
+std::string make_pattern(std::size_t size, std::uint32_t seed) {
+  std::string out;
+  out.reserve(size);
+  std::uint32_t x = seed * 2654435761U + 12345U;
+  for (std::size_t i = 0U; i < size; ++i) {
+    x = x * 1664525U + 1013904223U;
+    out.push_back(static_cast<char>((x >> 24U) & 0xFFU));
+  }
+  return out;
+}
+
+// In-memory reliable stream pipe emulating QuicConnection's stream reader
+// semantics (chunked reads, FIN reported only with the final contiguous byte).
+struct MemoryStreamEndpoint {
+  struct RxStream {
+    std::string bytes;
+    std::size_t cursor = 0U;
+    bool fin = false;
+  };
+  std::map<std::uint64_t, RxStream> rx;
+
+  void deliver(std::uint64_t stream_id, std::string_view data, bool fin) {
+    auto& s = rx[stream_id];
+    s.bytes.append(data);
+    s.fin = s.fin || fin;
+  }
+
+  std::vector<std::uint64_t> inbound() const {
+    std::vector<std::uint64_t> ids;
+    for (const auto& entry : rx) {
+      if (entry.second.cursor < entry.second.bytes.size() ||
+          (entry.second.fin && entry.second.cursor == entry.second.bytes.size())) {
+        ids.push_back(entry.first);
+      }
+    }
+    return ids;
+  }
+
+  apparch::foundation::Result<QuicStreamData> read(std::uint64_t stream_id) {
+    auto it = rx.find(stream_id);
+    if (it == rx.end()) {
+      return apparch::foundation::Error(ErrorCode::kNotFound, "no stream");
+    }
+    auto& s = it->second;
+    QuicStreamData out;
+    out.stream_id = stream_id;
+    const std::size_t remain = s.bytes.size() - s.cursor;
+    const std::size_t n = remain < 2048U ? remain : 2048U;  // fragment deliveries
+    out.data.assign(s.bytes.substr(s.cursor, n));
+    s.cursor += n;
+    out.fin = s.fin && s.cursor == s.bytes.size();
+    if (s.fin && s.cursor == s.bytes.size()) rx.erase(it);
+    return out;
+  }
+};
+
+bool is_handshake_packet(const std::string& p) {
+  if (p.empty()) return false;
+  const auto first = static_cast<unsigned char>(p[0]);
+  return (first & 0x80U) != 0U && ((first >> 4U) & 0x03U) == 2U;
+}
+
+bool is_short_header_packet(const std::string& p) {
+  return !p.empty() && (static_cast<unsigned char>(p[0]) & 0x80U) == 0U;
+}
+
+void deliver_into(Http3TlsClient& client, const std::vector<std::string>& packets,
+                  std::int64_t now_ms, std::vector<std::string>* to_server) {
+  for (const auto& p : packets) {
+    auto r = client.receive(p, now_ms);
+    APPARCH_CHECK(r.ok());
+    if (!r.ok()) return;
+    for (auto& q : r.value()) to_server->push_back(std::move(q));
+  }
+}
+
+void deliver_into(Http3TlsServer& server, const std::vector<std::string>& packets,
+                  std::int64_t now_ms, std::vector<std::string>* to_client) {
+  for (const auto& p : packets) {
+    auto r = server.receive(p, now_ms);
+    APPARCH_CHECK(r.ok());
+    if (!r.ok()) return;
+    for (auto& q : r.value()) to_client->push_back(std::move(q));
+  }
+}
+
+void exchange_once(Http3TlsClient& client, Http3TlsServer& server,
+                   std::int64_t now, std::vector<std::string>& c2s,
+                   std::vector<std::string>& s2c) {
+  std::vector<std::string> reply_c2s;
+  std::vector<std::string> reply_s2c;
+  deliver_into(server, c2s, now, &reply_s2c);
+  deliver_into(client, s2c, now, &reply_c2s);
+  c2s = std::move(reply_c2s);
+  s2c = std::move(reply_s2c);
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("HTTP/3 external stream transport runs over in-memory streams") {
+  Http3StreamTransport incomplete;
+  auto bad_client = Http3Session::create_with_transport(incomplete);
+  APPARCH_CHECK(!bad_client.ok());
+  if (!bad_client.ok()) {
+    APPARCH_CHECK_EQ(bad_client.error().code, kInvalidArgumentCode);
+  }
+  auto bad_server = Http3ServerSession::create_with_transport(incomplete);
+  APPARCH_CHECK(!bad_server.ok());
+
+  MemoryStreamEndpoint client_rx;
+  MemoryStreamEndpoint server_rx;
+
+  Http3SessionOptions h3_opts;
+  h3_opts.qpack_max_table_capacity = 4096U;
+  h3_opts.qpack_blocked_streams = 16U;
+
+  auto client_t = Http3StreamTransport{
+      [&server_rx](std::uint64_t id, std::string_view data, bool fin) {
+        server_rx.deliver(id, data, fin);
+        return apparch::foundation::Result<void>();
+      },
+      [&client_rx](std::uint64_t id) { return client_rx.read(id); },
+      [&client_rx]() { return client_rx.inbound(); }, nullptr};
+
+  auto server_t = Http3StreamTransport{
+      [&client_rx](std::uint64_t id, std::string_view data, bool fin) {
+        client_rx.deliver(id, data, fin);
+        return apparch::foundation::Result<void>();
+      },
+      [&server_rx](std::uint64_t id) { return server_rx.read(id); },
+      [&server_rx]() { return server_rx.inbound(); }, nullptr};
+
+  auto client_r = Http3Session::create_with_transport(std::move(client_t), h3_opts);
+  auto server_r =
+      Http3ServerSession::create_with_transport(std::move(server_t), h3_opts);
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  APPARCH_CHECK(client.poll_streams().ok());
+  APPARCH_CHECK(server.poll_streams().ok());
+
+  bool got_server_settings = false;
+  for (int i = 0; i < 20 && !got_server_settings; ++i) {
+    auto cs = client.take_peer_settings();
+    APPARCH_CHECK(cs.ok());
+    if (cs.ok() && cs.value().has_value()) got_server_settings = true;
+    client.poll_streams();
+    server.poll_streams();
+  }
+  APPARCH_CHECK(got_server_settings);
+
+  const std::string request_body = make_pattern(9000U, 7U);
+  Http3Request req;
+  req.method = "POST";
+  req.authority = "localhost";
+  req.path = "/upload";
+  req.fields.push_back({"content-type", "application/octet-stream"});
+  req.fields.push_back({"x-repeat-header", "value-1234567890"});
+  req.body = request_body;
+  auto submitted = client.submit(req);
+  APPARCH_CHECK(submitted.ok());
+  APPARCH_CHECK(client.next_stream_id() == 4U);
+
+  bool got_request = false;
+  for (int i = 0; i < 200 && !got_request; ++i) {
+    server.poll_streams();
+    client.poll_streams();
+    auto pending = server.pending_request_streams();
+    if (!pending.empty()) {
+      auto taken = server.take_request(pending.front());
+      APPARCH_CHECK(taken.ok() && taken.value().has_value());
+      if (!taken.ok() || !taken.value().has_value()) return;
+      APPARCH_CHECK_EQ(taken.value().value().method, std::string("POST"));
+      APPARCH_CHECK_EQ(taken.value().value().path, std::string("/upload"));
+      APPARCH_CHECK(taken.value().value().body == request_body);
+      const std::string large_response = make_pattern(48000U, 99U);
+      auto resp = server.submit_response(
+          pending.front(), 201, large_response,
+          {{"x-response-tag", "h3-stream-mode"}});
+      APPARCH_CHECK(resp.ok());
+      got_request = true;
+    }
+  }
+  APPARCH_CHECK(got_request);
+
+  bool got_response = false;
+  for (int i = 0; i < 200 && !got_response; ++i) {
+    client.poll_streams();
+    server.poll_streams();
+    auto resp = client.take_response(0U);
+    APPARCH_CHECK(resp.ok());
+    if (resp.ok() && resp.value().has_value()) {
+      APPARCH_CHECK_EQ(resp.value().value().status, 201);
+      APPARCH_CHECK_EQ(resp.value().value().body.size(), std::size_t(48000U));
+      bool tag_ok = false;
+      for (const auto& f : resp.value().value().fields) {
+        if (f.name == "x-response-tag" && f.value == "h3-stream-mode") tag_ok = true;
+      }
+      APPARCH_CHECK(tag_ok);
+      got_response = true;
+    }
+  }
+  APPARCH_CHECK(got_response);
+  APPARCH_CHECK(!client.connection_closed());
+  APPARCH_CHECK(client.close().ok());
+}
+
+APPARCH_TEST_CASE("HTTP/3 over TLS wrappers surface non-TLS stub failures") {
+  if (quic_tls_available()) return;
+  // On SChannel / no-TLS builds QuicTlsSession::create() fails with
+  // kNotConfigured; a default-constructed stub transport fails start().
+  auto raw = QuicTlsSession::create(make_client_options(false));
+  APPARCH_CHECK(!raw.ok());
+  if (!raw.ok()) APPARCH_CHECK_EQ(raw.error().code, kNotConfiguredCode);
+
+  auto client = Http3TlsClient::create(QuicTlsSession{});
+  APPARCH_CHECK(client.ok());
+  if (client.ok()) {
+    APPARCH_CHECK(!client.value().start(1000).ok());
+    APPARCH_CHECK(!client.value().connected());
+  }
+  auto server = Http3TlsServer::create(QuicTlsSession{});
+  APPARCH_CHECK(server.ok());
+  if (server.ok()) {
+    APPARCH_CHECK(!server.value().receive({}, 1000).ok());
+  }
+}
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 exchanges requests with QPACK and GOAWAY") {
+  if (!quic_tls_available()) return;
+
+  Http3SessionOptions h3_opts;
+  h3_opts.qpack_max_table_capacity = 4096U;
+  h3_opts.qpack_blocked_streams = 16U;
+
+  auto client_raw = QuicTlsSession::create(make_client_options(true));
+  auto server_raw = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(client_raw.ok() && server_raw.ok());
+  if (!client_raw.ok() || !server_raw.ok()) return;
+
+  auto client_r = Http3TlsClient::create(std::move(client_raw).take(), h3_opts);
+  auto server_r = Http3TlsServer::create(std::move(server_raw).take(), h3_opts);
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  // submit() before handshake completion must be rejected cleanly.
+  {
+    Http3Request early;
+    early.authority = "localhost";
+    auto early_r = client.submit(early, 1000);
+    APPARCH_CHECK(!early_r.ok());
+  }
+
+  std::int64_t now = 1000;
+  auto c0 = client.start(now);
+  auto s0 = server.start(now);
+  APPARCH_CHECK(c0.ok() && s0.ok());
+  if (!c0.ok() || !s0.ok()) return;
+
+  std::vector<std::string> to_server = std::move(c0).take();
+  std::vector<std::string> to_client = std::move(s0).take();
+  bool client_settings = false;
+  bool server_settings = false;
+  for (int round = 0; round < 80; ++round) {
+    now += 5;
+    std::vector<std::string> next_to_server;
+    std::vector<std::string> next_to_client;
+    deliver_into(client, to_client, now, &next_to_server);
+    deliver_into(server, to_server, now, &next_to_client);
+
+    auto cs = client.take_peer_settings();
+    auto ss = server.take_peer_settings();
+    if (cs.ok() && cs.value().has_value()) client_settings = true;
+    if (ss.ok() && ss.value().has_value()) server_settings = true;
+
+    if (next_to_client.empty() && next_to_server.empty()) {
+      auto ca = client.receive({}, now);
+      auto sa = server.receive({}, now);
+      APPARCH_CHECK(ca.ok() && sa.ok());
+      if (ca.ok()) {
+        for (auto& p : ca.value()) next_to_server.push_back(std::move(p));
+      }
+      if (sa.ok()) {
+        for (auto& p : sa.value()) next_to_client.push_back(std::move(p));
+      }
+    }
+    to_client = std::move(next_to_client);
+    to_server = std::move(next_to_server);
+    if (client.connected() && server.connected() && client_settings &&
+        server_settings && to_client.empty() && to_server.empty()) {
+      break;
+    }
+  }
+  APPARCH_CHECK(client.connected() && server.connected());
+  APPARCH_CHECK(client_settings && server_settings);
+  APPARCH_CHECK_EQ(client.transport().alpn(), std::string("h3"));
+  APPARCH_CHECK(client.transport().peer_certificate_sha256_hex().size() == 64U);
+
+  // Submit three concurrent requests on streams 0, 4, 8 (one with 64KB body).
+  const std::string post_body = make_pattern(65536U, 42U);
+  Http3Request r0;
+  r0.authority = "localhost";
+  r0.path = "/alpha";
+  Http3Request r1;
+  r1.method = "POST";
+  r1.authority = "localhost";
+  r1.path = "/upload";
+  r1.body = post_body;
+  Http3Request r2;
+  r2.authority = "localhost";
+  r2.path = "/large";
+
+  auto s0_out = client.submit(r0, now);
+  auto s4_out = client.submit(r1, now);
+  auto s8_out = client.submit(r2, now);
+  APPARCH_CHECK(s0_out.ok() && s4_out.ok() && s8_out.ok());
+  if (!s0_out.ok() || !s4_out.ok() || !s8_out.ok()) return;
+  APPARCH_CHECK_EQ(client.next_stream_id(), std::uint64_t(12U));
+
+  // Verify 1-RTT application traffic is protected short-header QUIC packets.
+  for (const auto& p : s0_out.value()) {
+    APPARCH_CHECK(is_short_header_packet(p));
+  }
+
+  std::vector<std::string> pending_c2s = std::move(s0_out).take();
+  std::vector<std::string> pending_s2c;
+  for (const auto& extra : s4_out.value()) pending_c2s.push_back(extra);
+  for (const auto& extra : s8_out.value()) pending_c2s.push_back(extra);
+
+  const std::string large_response_body = make_pattern(98304U, 77U);
+  std::map<std::uint64_t, Http3Response> responses;
+  int served = 0;
+
+  for (int round = 0; round < 400 && responses.size() < 3U; ++round) {
+    now += 4;
+    auto c_ret = client.retransmit(now);
+    auto s_ret = server.retransmit(now);
+    APPARCH_CHECK(c_ret.ok() && s_ret.ok());
+    if (c_ret.ok()) {
+      for (const auto& p : c_ret.value()) pending_c2s.push_back(p);
+    }
+    if (s_ret.ok()) {
+      for (const auto& p : s_ret.value()) pending_s2c.push_back(p);
+    }
+    exchange_once(client, server, now, pending_c2s, pending_s2c);
+
+    for (std::uint64_t stream_id : server.pending_request_streams()) {
+      auto req = server.take_request(stream_id);
+      APPARCH_CHECK(req.ok() && req.value().has_value());
+      if (!req.ok() || !req.value().has_value()) continue;
+      const Http3Request& r = req.value().value();
+      if (r.path == "/alpha") {
+        APPARCH_CHECK_EQ(r.method, std::string("GET"));
+        APPARCH_CHECK(server.submit_response(
+                          stream_id, 200, "{\"ok\":true}",
+                          {{"content-type", "application/json"}}, now)
+                          .ok());
+      } else if (r.path == "/upload") {
+        APPARCH_CHECK_EQ(r.body, post_body);
+        APPARCH_CHECK(server.submit_response(
+                          stream_id, 201, std::to_string(r.body.size()), {}, now)
+                          .ok());
+      } else if (r.path == "/large") {
+        APPARCH_CHECK(server.submit_response(stream_id, 200,
+                                              large_response_body, {}, now)
+                          .ok());
+      }
+      ++served;
+    }
+
+    for (std::uint64_t sid : {std::uint64_t(0U), std::uint64_t(4U),
+                              std::uint64_t(8U)}) {
+      auto resp = client.take_response(sid);
+      APPARCH_CHECK(resp.ok());
+      if (resp.ok() && resp.value().has_value()) {
+        responses.emplace(sid, std::move(resp.value().value()));
+      }
+    }
+  }
+
+  APPARCH_CHECK_EQ(served, 3);
+  APPARCH_CHECK_EQ(responses.size(), std::size_t(3U));
+  if (responses.count(0U) != 0U) {
+    APPARCH_CHECK_EQ(responses[0U].status, 200);
+    APPARCH_CHECK_EQ(responses[0U].body, std::string("{\"ok\":true}"));
+  }
+  if (responses.count(4U) != 0U) {
+    APPARCH_CHECK_EQ(responses[4U].status, 201);
+    APPARCH_CHECK_EQ(responses[4U].body, std::string("65536"));
+  }
+  if (responses.count(8U) != 0U) {
+    APPARCH_CHECK_EQ(responses[8U].status, 200);
+    APPARCH_CHECK(responses[8U].body == large_response_body);
+  }
+
+  // GOAWAY on server control stream blocks new client requests above ID.
+  auto go = server.goaway(12U, now);
+  APPARCH_CHECK(go.ok());
+  if (go.ok()) {
+    deliver_into(client, go.value(), now + 2, &pending_c2s);
+  }
+  for (int i = 0; i < 10 && !client.peer_goaway().has_value(); ++i) {
+    now += 2;
+    auto flush = client.retransmit(now);
+    APPARCH_CHECK(flush.ok());
+    if (flush.ok()) deliver_into(server, flush.value(), now, &pending_c2s);
+  }
+  APPARCH_CHECK(client.peer_goaway().has_value());
+  if (client.peer_goaway().has_value()) {
+    const auto goaway_id = client.peer_goaway().value();
+    APPARCH_CHECK_EQ(goaway_id, std::uint64_t(12U));
+  }
+
+  // Client local GOAWAY guard rejects new requests on stream 12 and beyond.
+  Http3Request extra;
+  extra.authority = "localhost";
+  extra.path = "/blocked";
+  APPARCH_CHECK(!client.submit(extra, now).ok());
+
+  // Cancel an existing request stream (emits QPACK Stream Cancellation on 10).
+  APPARCH_CHECK(client.cancel_stream(0U).ok());
+
+  // Application close propagates as peer_closed to the peer.
+  auto cl = client.close(kHttp3NoError, "done");
+  APPARCH_CHECK(cl.ok());
+  if (cl.ok()) {
+    std::vector<std::string> sink;
+    deliver_into(server, cl.value(), now + 2, &sink);
+  }
+  APPARCH_CHECK(server.peer_closed() || server.closed());
+}
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 survives dropped Handshake flight via PTO") {
+  if (!quic_tls_available()) return;
+
+  auto client_raw = QuicTlsSession::create(make_client_options(true));
+  auto server_raw = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(client_raw.ok() && server_raw.ok());
+  if (!client_raw.ok() || !server_raw.ok()) return;
+
+  auto client_r = Http3TlsClient::create(std::move(client_raw).take());
+  auto server_r = Http3TlsServer::create(std::move(server_raw).take());
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  std::int64_t now = 5000;
+  auto s0 = server.start(now);
+  auto c0 = client.start(now);
+  APPARCH_CHECK(s0.ok() && c0.ok());
+  if (!s0.ok() || !c0.ok()) return;
+
+  // Deliver CH; deliver only server's Initial (ServerHello) and drop all
+  // server Handshake packets plus the client's initial Finished flight.
+  auto sr = server.receive(c0.value().front(), now + 2);
+  APPARCH_CHECK(sr.ok());
+  if (!sr.ok()) return;
+  for (const auto& p : sr.value()) {
+    if (!is_handshake_packet(p)) {
+      auto cr = client.receive(p, now + 4);
+      APPARCH_CHECK(cr.ok());
+      // Intentionally drop cr.value() (client Handshake Finished).
+    }
+  }
+  APPARCH_CHECK(!client.connected() && !server.connected());
+
+  bool recovered = false;
+  for (int step = 1; step <= 60 && !recovered; ++step) {
+    now = 5000 + static_cast<std::int64_t>(step) * 200;
+    auto c_ret = client.retransmit(now);
+    auto s_ret = server.retransmit(now);
+    APPARCH_CHECK(c_ret.ok() && s_ret.ok());
+    if (!c_ret.ok() || !s_ret.ok()) return;
+    std::vector<std::string> tmp;
+    deliver_into(server, c_ret.value(), now + 1, &tmp);
+    deliver_into(client, tmp, now + 2, &tmp);
+    tmp.clear();
+    deliver_into(client, s_ret.value(), now + 3, &tmp);
+    deliver_into(server, tmp, now + 4, &tmp);
+    recovered = client.connected() && server.connected();
+  }
+  APPARCH_CHECK(recovered);
+
+  Http3Request req;
+  req.authority = "localhost";
+  req.path = "/after-loss";
+  auto sub = client.submit(req, now);
+  APPARCH_CHECK(sub.ok());
+  if (!sub.ok()) return;
+
+  bool got = false;
+  std::vector<std::string> c2s = std::move(sub).take();
+  std::vector<std::string> s2c;
+  for (int i = 0; i < 150 && !got; ++i) {
+    now += 5;
+    if (i % 5 == 4) {
+      auto r1 = client.retransmit(now);
+      APPARCH_CHECK(r1.ok());
+      if (r1.ok()) for (const auto& p : r1.value()) c2s.push_back(p);
+      auto r2 = server.retransmit(now);
+      APPARCH_CHECK(r2.ok());
+      if (r2.ok()) for (const auto& p : r2.value()) s2c.push_back(p);
+    }
+    exchange_once(client, server, now, c2s, s2c);
+    for (std::uint64_t stream_id : server.pending_request_streams()) {
+      auto r = server.take_request(stream_id);
+      if (r.ok() && r.value().has_value()) {
+        APPARCH_CHECK_EQ(r.value().value().path, std::string("/after-loss"));
+        auto resp_sent = server.submit_response(stream_id, 204, {}, {}, now);
+        APPARCH_CHECK(resp_sent.ok());
+        if (resp_sent.ok()) for (const auto& p : resp_sent.value()) s2c.push_back(p);
+      }
+    }
+    auto resp = client.take_response(0U);
+    if (resp.ok() && resp.value().has_value()) {
+      APPARCH_CHECK_EQ(resp.value().value().status, 204);
+      got = true;
+    }
+  }
+  APPARCH_CHECK(got);
+}

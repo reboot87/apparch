@@ -4,8 +4,9 @@
 //
 // Built on the RFC 9000 QUIC framing (quic.hpp) and the RFC 9204 QPACK codec
 // (qpack.hpp). Frames are encoded with QUIC variable-length integers; field
-// sections are QPACK-encoded. Traffic keys are supplied explicitly through
-// QuicConnectionOptions (no TLS 1.3 / QUIC handshake integration here).
+// sections are QPACK-encoded. Sessions run either over an explicit-key
+// QuicConnection or over any external stream transport via
+// Http3StreamTransport (see http3_tls.hpp for TLS 1.3 over QUIC).
 // When Http3SessionOptions::qpack_max_table_capacity is non-zero, dedicated
 // QPACK encoder/decoder unidirectional streams carry dynamic-table instructions
 // and field sections use dynamic references with blocked decoding, Section
@@ -18,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -135,6 +137,26 @@ struct Http3SessionOptions {
   std::uint64_t max_request_body = 1U << 20;
 };
 
+// External stream transport adapter (RFC 9114 section 3: HTTP/3 runs over
+// reliable ordered QUIC streams). Supplying this to create_with_transport()
+// runs the HTTP/3 + QPACK state machine over an external stream transport
+// (e.g. QuicTlsSession 1-RTT streams) instead of owning a QuicConnection.
+// Packet protection, ACKs and retransmission belong to that transport.
+struct Http3StreamTransport {
+  // Writes stream bytes / FIN. Must deliver in stream order.
+  std::function<foundation::Result<void>(std::uint64_t stream_id,
+                                         std::string_view data, bool fin)>
+      write_stream;
+  // Reads and consumes newly arrived contiguous bytes on a stream. `fin` is
+  // set once FIN has been observed. Missing stream -> kNotFound error.
+  std::function<foundation::Result<QuicStreamData>(std::uint64_t stream_id)>
+      read_stream;
+  // Stream IDs with unread contiguous data.
+  std::function<std::vector<std::uint64_t>()> inbound_streams;
+  // Optional: transport-level closed state (default false when null).
+  std::function<bool()> is_closed;
+};
+
 // Caller-driven HTTP/3 client session over one QuicConnection. Sends a
 // request on a client-initiated bidirectional QUIC stream (0, 4, 8, ...)
 // using HEADERS + DATA frames; responses are collected by feeding incoming
@@ -155,6 +177,18 @@ class Http3Session final {
 
   static foundation::Result<Http3Session> create(
       QuicConnection connection, Http3SessionOptions options = {});
+
+  // Creates a client session over an external stream transport. Control and
+  // QPACK streams are written immediately through `transport.write_stream`;
+  // submit()/submit_response()/goaway() write streams directly and return an
+  // empty datagram list. Feed inbound data by calling poll_streams() after the
+  // external transport has received packets.
+  static foundation::Result<Http3Session> create_with_transport(
+      Http3StreamTransport transport, Http3SessionOptions options = {});
+  // Polls inbound_streams/read_stream and feeds the HTTP/3 + QPACK state
+  // machine. Returns the number of streams consumed. In external transport
+  // mode receive_packet() delegates to poll_streams() and ignores packet bytes.
+  foundation::Result<std::size_t> poll_streams();
 
   // Sends the request HEADERS (+ DATA if body is non-empty) and returns the
   // QUIC datagrams to write. The request stream is finished (FIN) with the
@@ -231,6 +265,11 @@ class Http3ServerSession final {
 
   static foundation::Result<Http3ServerSession> create(
       QuicConnection connection, Http3SessionOptions options = {});
+
+  // Same external-stream-transport mode as Http3Session::create_with_transport.
+  static foundation::Result<Http3ServerSession> create_with_transport(
+      Http3StreamTransport transport, Http3SessionOptions options = {});
+  foundation::Result<std::size_t> poll_streams();
 
   // Sends response HEADERS (+ DATA if body non-empty) with FIN on `stream_id`.
   foundation::Result<std::vector<std::string>> submit_response(
