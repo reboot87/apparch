@@ -98,6 +98,41 @@ bool pump_handshake(QuicTlsSession& client, QuicTlsSession& server,
   return false;
 }
 
+// Drives two sessions to completion starting from explicit in-flight packets
+// (used when the client already emitted its first Initial before pumping).
+bool pump_connected(QuicTlsSession& client, QuicTlsSession& server,
+                    std::vector<std::string> to_server,
+                    std::vector<std::string> to_client,
+                    std::int64_t start_now_ms, int max_rounds = 120) {
+  std::int64_t now = start_now_ms;
+  for (int round = 0; round < max_rounds; ++round) {
+    now += 5;
+    bool ok = true;
+    std::vector<std::string> next_to_client;
+    std::vector<std::string> next_to_server;
+    deliver_all(client, to_client, now, &next_to_server, &ok);
+    deliver_all(server, to_server, now, &next_to_client, &ok);
+    if (!ok) return false;
+    to_client = std::move(next_to_client);
+    to_server = std::move(next_to_server);
+    if (client.connected() && server.connected() && to_client.empty() &&
+        to_server.empty()) {
+      return true;
+    }
+    if (to_client.empty() && to_server.empty()) {
+      auto ca = client.receive({}, now);
+      auto sa = server.receive({}, now);
+      if (!ca.ok() || !sa.ok()) return false;
+      for (auto& p : ca.value()) to_server.push_back(std::move(p));
+      for (auto& p : sa.value()) to_client.push_back(std::move(p));
+      if (to_client.empty() && to_server.empty()) {
+        return client.connected() && server.connected();
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 APPARCH_TEST_CASE("QUIC transport parameters roundtrip and reject invalid encodings") {
@@ -914,6 +949,331 @@ APPARCH_TEST_CASE("QuicTlsSession enforces certificate and public-key pinning") 
     APPARCH_CHECK(!r.ok());
     if (!r.ok()) {
       APPARCH_CHECK(r.error().code == static_cast<std::uint32_t>(ErrorCode::kInvalidArgument));
+    }
+  }
+}
+
+APPARCH_TEST_CASE("QuicTlsSession Version Negotiation server reply and client handling") {
+  if (!quic_tls_available()) return;
+  using apparch::foundation::ErrorCode;
+
+  // Server: an unsupported version in a >= 1200-byte datagram gets one Version
+  // Negotiation reply echoing the client CIDs swapped.
+  {
+    auto sr = QuicTlsSession::create(make_server_options());
+    APPARCH_CHECK(sr.ok());
+    if (!sr.ok()) return;
+    auto server = std::move(sr).take();
+    auto build_unknown = [](const std::string& dcid, const std::string& scid,
+                            std::size_t total_size) {
+      std::string pkt;
+      pkt.push_back(static_cast<char>(0xC0U));  // long header, type Initial
+      pkt.push_back(static_cast<char>(0x6b));   // unsupported 0x6b3343cf
+      pkt.push_back(static_cast<char>(0x33));
+      pkt.push_back(static_cast<char>(0x43));
+      pkt.push_back(static_cast<char>(0xcf));
+      pkt.push_back(static_cast<char>(dcid.size()));
+      pkt.append(dcid);
+      pkt.push_back(static_cast<char>(scid.size()));
+      pkt.append(scid);
+      pkt.push_back('\0');  // token length 0
+      pkt.push_back(static_cast<char>(64));  // Length varint
+      if (pkt.size() < total_size) pkt.append(total_size - pkt.size(), '\0');
+      return pkt;
+    };
+    auto big = build_unknown("VnDcid01", "VnScid01", 1200U);
+    auto r = server.receive(big, 1000);
+    APPARCH_CHECK(r.ok());
+    if (!r.ok()) return;
+    APPARCH_CHECK_EQ(r.value().size(), std::size_t(1U));
+    auto vn = quic_decode_version_negotiation(r.value().front());
+    APPARCH_CHECK(vn.ok());
+    if (vn.ok()) {
+      APPARCH_CHECK_EQ(vn.value().dcid, std::string("VnScid01"));
+      APPARCH_CHECK_EQ(vn.value().scid, std::string("VnDcid01"));
+      APPARCH_CHECK_EQ(vn.value().versions.size(), std::size_t(1U));
+      if (!vn.value().versions.empty()) {
+        APPARCH_CHECK_EQ(vn.value().versions[0], kQuicVersion1);
+      }
+    }
+    APPARCH_CHECK(!server.connected());
+    APPARCH_CHECK(!server.closed());
+
+    // Small datagram for an unsupported version is discarded (no VN reply).
+    auto small = build_unknown("VnDcid01", "VnScid01", 64U);
+    auto rs = server.receive(small, 1005);
+    APPARCH_CHECK(rs.ok());
+    if (rs.ok()) APPARCH_CHECK(rs.value().empty());
+
+    // A Version Negotiation packet received by a server is ignored.
+    auto vn_pkt = quic_encode_version_negotiation("VnScid01", "VnDcid01",
+                                                  {kQuicVersion1});
+    APPARCH_CHECK(vn_pkt.ok());
+    if (vn_pkt.ok()) {
+      auto rv = server.receive(vn_pkt.value(), 1010);
+      APPARCH_CHECK(rv.ok());
+      if (rv.ok()) APPARCH_CHECK(rv.value().empty());
+    }
+  }
+
+  // Client: a valid VN that does not list QUIC v1 aborts with kUnsupported.
+  {
+    auto cr = QuicTlsSession::create(make_client_options());
+    APPARCH_CHECK(cr.ok());
+    if (!cr.ok()) return;
+    auto client = std::move(cr).take();
+    auto c0 = client.start(1000);
+    APPARCH_CHECK(c0.ok());
+    auto vn_pkt =
+        quic_encode_version_negotiation("Cscid123", "Initial1", {0x6b3343cfU});
+    APPARCH_CHECK(vn_pkt.ok());
+    auto r = client.receive(vn_pkt.value(), 1010);
+    APPARCH_CHECK(!r.ok());
+    if (!r.ok()) {
+      APPARCH_CHECK(r.error().code ==
+                    static_cast<std::uint32_t>(ErrorCode::kUnsupported));
+    }
+    APPARCH_CHECK(!client.connected());
+    APPARCH_CHECK(!client.last_error().empty());
+  }
+
+  // Client: a VN listing QUIC v1 (downgrade attempt) or mismatching the echoed
+  // CIDs is discarded; the handshake then completes normally.
+  {
+    auto cr = QuicTlsSession::create(make_client_options());
+    auto sr = QuicTlsSession::create(make_server_options());
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    auto c0 = client.start(1000);
+    APPARCH_CHECK(c0.ok());
+    if (!c0.ok()) return;
+    auto bad_vn = quic_encode_version_negotiation(
+        "Cscid123", "Initial1", {0x6b3343cfU, kQuicVersion1});
+    APPARCH_CHECK(bad_vn.ok());
+    auto r1 = client.receive(bad_vn.value(), 1005);
+    APPARCH_CHECK(r1.ok());
+    if (r1.ok()) APPARCH_CHECK(r1.value().empty());
+    APPARCH_CHECK(client.last_error().empty());
+    auto wrong_cid =
+        quic_encode_version_negotiation("OtherCid", "Initial1", {0x6b3343cfU});
+    APPARCH_CHECK(wrong_cid.ok());
+    auto r2 = client.receive(wrong_cid.value(), 1006);
+    APPARCH_CHECK(r2.ok());
+    if (r2.ok()) APPARCH_CHECK(r2.value().empty());
+    APPARCH_CHECK(client.last_error().empty());
+    APPARCH_CHECK(pump_connected(client, server, c0.value(), {}, 1010));
+    APPARCH_CHECK(client.connected() && server.connected());
+    APPARCH_CHECK(!client.retry_used() && !server.retry_used());
+  }
+}
+
+APPARCH_TEST_CASE("QuicTlsSession Retry address validation end-to-end") {
+  if (!quic_tls_available()) return;
+
+  auto so = make_server_options();
+  so.require_address_validation = true;
+  auto cr = QuicTlsSession::create(make_client_options());
+  auto sr = QuicTlsSession::create(so);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+
+  auto c0 = client.start(1000);
+  APPARCH_CHECK(c0.ok());
+  if (!c0.ok()) return;
+  APPARCH_CHECK_EQ(c0.value().size(), std::size_t(1U));
+
+  // First Initial carries no token -> server answers with a Retry packet.
+  auto r1 = server.receive(c0.value().front(), 1005);
+  APPARCH_CHECK(r1.ok());
+  if (!r1.ok()) return;
+  APPARCH_CHECK_EQ(r1.value().size(), std::size_t(1U));
+  const std::string retry_bytes = r1.value().front();
+  auto retry = quic_decode_retry_packet(retry_bytes);
+  APPARCH_CHECK(retry.ok());
+  if (!retry.ok()) return;
+  APPARCH_CHECK_EQ(retry.value().version, std::uint32_t(kQuicVersion1));
+  APPARCH_CHECK_EQ(retry.value().dcid, std::string("Cscid123"));
+  APPARCH_CHECK(!retry.value().scid.empty());
+  APPARCH_CHECK(retry.value().scid != std::string("Initial1"));
+  APPARCH_CHECK(!retry.value().token.empty());
+  auto tag_ok = quic_verify_retry_integrity_tag("Initial1", retry_bytes);
+  APPARCH_CHECK(tag_ok.ok() && tag_ok.value());
+  APPARCH_CHECK(server.retry_used());
+  APPARCH_CHECK(!server.connected());
+  APPARCH_CHECK_EQ(server.local_scid(), retry.value().scid);
+  const std::string retry_scid = retry.value().scid;
+  const std::string retry_token = retry.value().token;
+
+  // A retransmitted empty-token Initial receives the same valid Retry again.
+  auto r1b = server.receive(c0.value().front(), 1006);
+  APPARCH_CHECK(r1b.ok());
+  if (r1b.ok()) {
+    APPARCH_CHECK_EQ(r1b.value().size(), std::size_t(1U));
+    auto again = quic_decode_retry_packet(r1b.value().front());
+    APPARCH_CHECK(again.ok());
+    if (again.ok()) {
+      APPARCH_CHECK_EQ(again.value().scid, retry_scid);
+      APPARCH_CHECK_EQ(again.value().token, retry_token);
+      auto t2 = quic_verify_retry_integrity_tag("Initial1", r1b.value().front());
+      APPARCH_CHECK(t2.ok() && t2.value());
+    }
+  }
+
+  // Tampered Retry (bad integrity tag) is discarded by the client.
+  {
+    std::string tampered = retry_bytes;
+    tampered[tampered.size() - 1U] =
+        static_cast<char>(tampered.back() ^ 0x01);
+    auto bad = client.receive(tampered, 1008);
+    APPARCH_CHECK(bad.ok());
+    if (bad.ok()) APPARCH_CHECK(bad.value().empty());
+    APPARCH_CHECK(!client.retry_used());
+    APPARCH_CHECK_EQ(client.current_dcid(), std::string("Initial1"));
+  }
+
+  // Valid Retry -> client re-emits ClientHello Initial with the token and the
+  // Retry SCID as Destination Connection ID.
+  auto cr2 = client.receive(retry_bytes, 1010);
+  APPARCH_CHECK(cr2.ok());
+  if (!cr2.ok()) return;
+  APPARCH_CHECK_EQ(cr2.value().size(), std::size_t(1U));
+  APPARCH_CHECK(client.retry_used());
+  APPARCH_CHECK_EQ(client.initial_dcid(), std::string("Initial1"));
+  APPARCH_CHECK_EQ(client.current_dcid(), retry_scid);
+  APPARCH_CHECK_EQ(client.peer_scid(), retry_scid);
+  const std::string new_initial = cr2.value().front();
+  APPARCH_CHECK(new_initial.size() >= 1200U);
+  APPARCH_CHECK_EQ(static_cast<unsigned char>(new_initial[5]), 8U);
+  APPARCH_CHECK_EQ(new_initial.substr(6U, 8U), retry_scid);
+  const std::size_t token_len_off = 6U + retry_scid.size() + 1U +
+                                    std::string("Cscid123").size();
+  APPARCH_CHECK_EQ(static_cast<unsigned char>(new_initial[token_len_off]),
+                   static_cast<unsigned char>(retry_token.size()));
+  APPARCH_CHECK_EQ(
+      new_initial.substr(token_len_off + 1U, retry_token.size()), retry_token);
+
+  // A second Retry after acceptance is ignored.
+  auto cr3 = client.receive(retry_bytes, 1012);
+  APPARCH_CHECK(cr3.ok());
+  if (cr3.ok()) APPARCH_CHECK(cr3.value().empty());
+
+  // Complete the handshake using the token-carrying Initial.
+  APPARCH_CHECK(pump_connected(client, server, {new_initial}, {}, 1020));
+  APPARCH_CHECK(client.connected() && server.connected());
+  APPARCH_CHECK_EQ(client.alpn(), std::string("h3"));
+  APPARCH_CHECK_EQ(client.initial_dcid(), std::string("Initial1"));
+  APPARCH_CHECK_EQ(server.initial_dcid(), std::string("Initial1"));
+  APPARCH_CHECK_EQ(server.local_scid(), retry_scid);
+  APPARCH_CHECK_EQ(client.current_dcid(), retry_scid);
+
+  auto c_tp = client.peer_transport_parameters();
+  APPARCH_CHECK(c_tp.has_value());
+  if (c_tp.has_value()) {
+    APPARCH_CHECK(c_tp->original_destination_connection_id.has_value());
+    if (c_tp->original_destination_connection_id.has_value()) {
+      APPARCH_CHECK_EQ(*c_tp->original_destination_connection_id,
+                       std::string("Initial1"));
+    }
+    APPARCH_CHECK(c_tp->retry_source_connection_id.has_value());
+    if (c_tp->retry_source_connection_id.has_value()) {
+      APPARCH_CHECK_EQ(*c_tp->retry_source_connection_id, retry_scid);
+    }
+    APPARCH_CHECK(c_tp->initial_source_connection_id.has_value());
+    if (c_tp->initial_source_connection_id.has_value()) {
+      APPARCH_CHECK_EQ(*c_tp->initial_source_connection_id, retry_scid);
+    }
+  }
+  const auto& s_tp = server.local_transport_parameters();
+  APPARCH_CHECK(s_tp.original_destination_connection_id.has_value());
+  if (s_tp.original_destination_connection_id.has_value()) {
+    APPARCH_CHECK_EQ(*s_tp.original_destination_connection_id,
+                     std::string("Initial1"));
+  }
+  APPARCH_CHECK(s_tp.retry_source_connection_id.has_value());
+  if (s_tp.retry_source_connection_id.has_value()) {
+    APPARCH_CHECK_EQ(*s_tp.retry_source_connection_id, retry_scid);
+  }
+
+  // 1-RTT stream data flows after the Retried handshake.
+  auto sent = client.send_stream(0U, "after-retry", true, 5000);
+  APPARCH_CHECK(sent.ok());
+  if (sent.ok()) {
+    for (const auto& p : sent.value()) {
+      auto rr = server.receive(p, 5005);
+      APPARCH_CHECK(rr.ok());
+    }
+    std::string got;
+    for (int i = 0; i < 4; ++i) {
+      auto rd = server.read_stream(0U);
+      if (rd.ok()) got.append(rd.value().data);
+    }
+    APPARCH_CHECK_EQ(got, std::string("after-retry"));
+  }
+
+  // An Initial with a corrupted token cannot trigger another Retry and is
+  // closed with INVALID_TOKEN (0x0B).
+  {
+    auto so2 = make_server_options();
+    so2.require_address_validation = true;
+    auto sr2 = QuicTlsSession::create(so2);
+    auto cr2b = QuicTlsSession::create(make_client_options());
+    APPARCH_CHECK(sr2.ok() && cr2b.ok());
+    if (!sr2.ok() || !cr2b.ok()) return;
+    auto srv2 = std::move(sr2).take();
+    auto cli2 = std::move(cr2b).take();
+    auto ci = cli2.start(1000);
+    APPARCH_CHECK(ci.ok());
+    if (!ci.ok()) return;
+    auto rp = srv2.receive(ci.value().front(), 1005);
+    APPARCH_CHECK(rp.ok());
+    if (!rp.ok()) return;
+    auto rt = quic_decode_retry_packet(rp.value().front());
+    APPARCH_CHECK(rt.ok());
+    if (!rt.ok()) return;
+    auto ni = cli2.receive(rp.value().front(), 1010);
+    APPARCH_CHECK(ni.ok());
+    if (!ni.ok()) return;
+    std::string tampered_initial = ni.value().front();
+    const std::size_t tok_len_off = 6U + rt.value().scid.size() + 1U +
+                                    std::string("Cscid123").size();
+    const std::size_t tok_off = tok_len_off + 1U;
+    APPARCH_CHECK(tampered_initial.size() > tok_off);
+    tampered_initial[tok_off] =
+        static_cast<char>(tampered_initial[tok_off] ^ 0xFF);
+    auto bad = srv2.receive(tampered_initial, 1020);
+    APPARCH_CHECK(bad.ok());
+    if (bad.ok()) {
+      APPARCH_CHECK_EQ(bad.value().size(), std::size_t(1U));
+      APPARCH_CHECK(srv2.closed());
+      APPARCH_CHECK(!srv2.last_error().empty());
+      auto keys = quic_initial_keys(rt.value().scid, kQuicVersion1);
+      APPARCH_CHECK(keys.ok());
+      if (keys.ok()) {
+        auto decoded =
+            quic_unprotect(keys.value().server, bad.value().front(), 0U, 0U);
+        APPARCH_CHECK(decoded.ok());
+        if (decoded.ok()) {
+          APPARCH_CHECK(decoded.value().header.long_type ==
+                        QuicLongPacketType::kInitial);
+          auto frames = quic_decode_frames(decoded.value().payload);
+          APPARCH_CHECK(frames.ok());
+          bool saw_close = false;
+          if (frames.ok()) {
+            for (const auto& f : frames.value()) {
+              if (f.type ==
+                  static_cast<std::uint64_t>(QuicFrameType::kConnectionClose)) {
+                APPARCH_CHECK_EQ(f.error_code, std::uint64_t(0x0BU));
+                saw_close = true;
+              }
+            }
+          }
+          APPARCH_CHECK(saw_close);
+        }
+      }
     }
   }
 }

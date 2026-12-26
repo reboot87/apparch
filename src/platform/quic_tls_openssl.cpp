@@ -243,9 +243,14 @@ struct QuicTlsEngine {
   };
 
   QuicTlsOptions options;
-  std::string initial_dcid;
+  std::string initial_dcid;   // DCID used to derive Initial keys (changes after Retry)
+  std::string original_dcid;  // ODCID: first client Initial DCID (Retry tag/TP)
   std::string local_scid;
   std::string peer_scid;
+  std::string retry_scid;     // server Retry SCID / client's expected retry_source_connection_id
+  std::string retry_token;    // address validation token (server issued / client echoed)
+  bool retry_used = false;    // Retry exchanged on this session
+  bool server_packet_seen = false;  // client processed a server Initial/Handshake
 
   SSL_CTX* ctx = nullptr;
   SSL* ssl = nullptr;
@@ -364,7 +369,10 @@ struct QuicTlsEngine {
     QuicTransportParameters params = eng->options.transport_parameters;
     params.initial_source_connection_id = eng->local_scid;
     if (eng->options.is_server) {
-      params.original_destination_connection_id = eng->initial_dcid;
+      params.original_destination_connection_id = eng->original_dcid;
+      if (eng->retry_used) {
+        params.retry_source_connection_id = eng->retry_scid;
+      }
     }
     auto encoded = quic_encode_transport_parameters(params);
     if (!encoded.ok()) {
@@ -411,14 +419,21 @@ struct QuicTlsEngine {
     }
     if (!eng->options.is_server) {
       if (!tp.original_destination_connection_id.has_value() ||
-          *tp.original_destination_connection_id != eng->initial_dcid) {
+          *tp.original_destination_connection_id != eng->original_dcid) {
         eng->tp_error =
             "original_destination_connection_id does not match Initial DCID";
         if (al != nullptr) *al = 47;
         return 0;
       }
-      if (tp.retry_source_connection_id.has_value() &&
-          !tp.retry_source_connection_id->empty()) {
+      if (eng->retry_used) {
+        if (!tp.retry_source_connection_id.has_value() ||
+            *tp.retry_source_connection_id != eng->retry_scid) {
+          eng->tp_error = "retry_source_connection_id does not match Retry SCID";
+          if (al != nullptr) *al = 47;
+          return 0;
+        }
+      } else if (tp.retry_source_connection_id.has_value() &&
+                 !tp.retry_source_connection_id->empty()) {
         eng->tp_error = "unexpected retry_source_connection_id (no Retry)";
         if (al != nullptr) *al = 47;
         return 0;
@@ -816,6 +831,7 @@ struct QuicTlsEngine {
     if (!options.is_server) {
       if (!valid_cid_length(options.dcid, true)) return invalid_error("bad dcid");
       initial_dcid = options.dcid.empty() ? random_cid(8U) : options.dcid;
+      original_dcid = initial_dcid;
       auto init_keys = quic_initial_keys(initial_dcid, kQuicVersion1);
       if (!init_keys.ok()) return init_keys.error();
       levels[0].write_keys = init_keys.value().client;
@@ -825,6 +841,7 @@ struct QuicTlsEngine {
   }
 
   void adopt_initial_dcid_for_server(const std::string& dcid) {
+    if (original_dcid.empty()) original_dcid = dcid;
     if (initial_dcid == dcid && levels[0].read_keys.key.size() == 16U) return;
     initial_dcid = dcid;
     auto init_keys = quic_initial_keys(initial_dcid, kQuicVersion1);
@@ -855,7 +872,8 @@ struct QuicTlsEngine {
                       : current_long_dcid();
     header.scid = local_scid;
     header.packet_number = pn;
-    header.token.clear();
+    header.token = (level_idx == 0U && !options.is_server) ? retry_token
+                                                            : std::string();
 
     const std::size_t pn_len = quic_packet_number_length(pn, 0U);
     std::string payload = frames_plain;
@@ -1164,6 +1182,7 @@ struct QuicTlsEngine {
     QuicLongPacketType long_type = QuicLongPacketType::kInitial;
     std::string dcid;
     std::string scid;
+    std::string token;  // Initial only
     std::size_t pn_offset = 0U;
     std::size_t packet_end = 0U;
   };
@@ -1208,6 +1227,8 @@ struct QuicTlsEngine {
       if (token_len.value().first > datagram.size() - p) {
         return format_error("Initial token exceeds packet");
       }
+      e.token.assign(datagram.substr(
+          p, static_cast<std::size_t>(token_len.value().first)));
       p += static_cast<std::size_t>(token_len.value().first);
     }
     auto length = quic_decode_varint(datagram.substr(p));
@@ -1228,7 +1249,7 @@ struct QuicTlsEngine {
       return format_error("0-RTT packets are not supported");
     }
     if (env.long_type == QuicLongPacketType::kRetry) {
-      return format_error("Retry packets are not supported");
+      return format_error("Retry packets are only processed by clients");
     }
     if (env.dcid.size() > 20U || env.scid.empty()) {
       return format_error("invalid connection IDs in long header");
@@ -1275,6 +1296,7 @@ struct QuicTlsEngine {
       ls.received_pns.insert(pn);
       if (ls.received_pns.size() > 2048U) ls.received_pns.erase(ls.received_pns.begin());
     }
+    if (!options.is_server) server_packet_seen = true;
     return {};
   }
 
@@ -1291,6 +1313,116 @@ struct QuicTlsEngine {
     return {};
   }
 
+  // ---- Retry (RFC 9000 section 8.1.2 / 17.2.5) ----
+
+  // Server: answer an Initial that has no address validation token with a
+  // Retry packet and remember the ODCID/token/Retry SCID for the follow-up
+  // Initial. Initial keys are dropped so the next Initial adopts keys derived
+  // from the Retry SCID (RFC 9001 section 5.2).
+  Result<void> send_retry_for_initial(const Envelope& env,
+                                      std::vector<std::string>* out) {
+    if (env.scid.empty()) {
+      return format_error("client Initial missing Source Connection ID");
+    }
+    original_dcid = env.dcid;
+    retry_used = true;
+    peer_scid = env.scid;
+    retry_scid = random_cid(8U);
+    for (int i = 0; i < 4 && retry_scid == original_dcid; ++i) {
+      retry_scid = random_cid(8U);
+    }
+    if (retry_scid == original_dcid) {
+      retry_scid[0] = static_cast<char>(retry_scid[0] ^ 0x01);
+    }
+    retry_token = random_cid(16U);
+    local_scid = retry_scid;
+    local_tp.initial_source_connection_id = retry_scid;
+    local_tp.original_destination_connection_id = original_dcid;
+    local_tp.retry_source_connection_id = retry_scid;
+    initial_dcid.clear();
+    levels[0] = LevelState{};
+    auto pkt = quic_encode_retry_packet(original_dcid, peer_scid, retry_scid,
+                                        retry_token);
+    if (!pkt.ok()) return pkt.error();
+    out->push_back(std::move(pkt).take());
+    return {};
+  }
+
+  // Server: an Initial carrying an invalid token cannot trigger another Retry
+  // (RFC 9000 section 8.1.2); close with INVALID_TOKEN (0x0B).
+  Result<void> emit_initial_invalid_token_close(const Envelope& env,
+                                                std::vector<std::string>* out) {
+    if (levels[0].write_keys.key.size() != 16U) {
+      adopt_initial_dcid_for_server(env.dcid);
+    }
+    QuicFrame cf;
+    cf.type = static_cast<std::uint64_t>(QuicFrameType::kConnectionClose);
+    cf.error_code = 0x0BU;  // INVALID_TOKEN (RFC 9000 section 20.1)
+    cf.data = "invalid address validation token";
+    auto encoded = quic_encode_frame(cf);
+    if (!encoded.ok()) return encoded.error();
+    const std::uint64_t pn = levels[0].next_pn++;
+    auto pkt = protect_level_packet(0U, encoded.value(), pn);
+    if (!pkt.ok()) return pkt.error();
+    out->push_back(std::move(pkt).take());
+    closed_flag = true;
+    failed = true;
+    last_error =
+        "QUIC TLS: invalid address validation token (INVALID_TOKEN)";
+    return {};
+  }
+
+  // Client: validate and apply a Retry packet. Returns true when accepted (new
+  // Initial carrying the token emitted into `out`), false when discarded per
+  // RFC 9000 section 17.2.5.2 / RFC 9001 section 5.8.
+  Result<bool> handle_client_retry(const QuicRetryPacket& retry,
+                                   std::string_view raw_packet,
+                                   std::int64_t now_ms,
+                                   std::vector<std::string>* out) {
+    if (options.is_server) return false;
+    if (retry_used || server_packet_seen) return false;
+    if (retry.token.empty()) return false;
+    if (retry.dcid != local_scid) return false;
+    if (retry.scid.size() > 20U || retry.scid == original_dcid) return false;
+    auto tag_ok = quic_verify_retry_integrity_tag(original_dcid, raw_packet);
+    if (!tag_ok.ok()) return tag_ok.error();
+    if (!tag_ok.value()) return false;
+
+    retry_used = true;
+    retry_scid = retry.scid;
+    retry_token = retry.token;
+    peer_scid = retry.scid;
+    // RFC 9001 section 5.2: after Retry, Initial packet protection keys are
+    // derived from the Retry SCID (the new Destination Connection ID).
+    initial_dcid = retry.scid;
+    auto keys = quic_initial_keys(initial_dcid, kQuicVersion1);
+    if (!keys.ok()) return keys.error();
+    levels[0].write_keys = keys.value().client;
+    levels[0].read_keys = keys.value().server;
+    // Re-queue the ClientHello CRYPTO bytes for retransmission with the token
+    // while keeping the packet number space running (RFC 9000 section 17.2.5.3).
+    std::string restored;
+    std::uint64_t first_offset = levels[0].crypto_tx_offset;
+    if (!levels[0].unacked.empty()) {
+      std::sort(levels[0].unacked.begin(), levels[0].unacked.end(),
+                [](const SentCrypto& a, const SentCrypto& b) {
+                  return a.offset < b.offset;
+                });
+      first_offset = levels[0].unacked.front().offset;
+      for (const SentCrypto& s : levels[0].unacked) restored.append(s.data);
+    }
+    restored.append(levels[0].crypto_tx);
+    levels[0].crypto_tx = std::move(restored);
+    levels[0].crypto_tx_offset = first_offset;
+    levels[0].unacked.clear();
+    levels[0].received_pns.clear();
+    levels[0].largest_rx_pn = 0U;
+    levels[0].has_rx_pn = false;
+    auto emitted = emit_level(0U, out, now_ms);
+    if (!emitted.ok()) return emitted.error();
+    return true;
+  }
+
   Result<std::vector<std::string>> receive_impl(std::string_view datagram,
                                                 std::int64_t now_arg) {
     const std::int64_t now_ms = effective_now(now_arg);
@@ -1300,6 +1432,86 @@ struct QuicTlsEngine {
     std::vector<std::string> out;
     std::size_t pos = 0U;
     while (pos < datagram.size()) {
+      const std::size_t remain = datagram.size() - pos;
+      const auto first = static_cast<unsigned char>(datagram[pos]);
+      if ((first & 0x80U) != 0U && remain >= 5U) {
+        const std::uint32_t version =
+            (static_cast<std::uint32_t>(
+                 static_cast<unsigned char>(datagram[pos + 1U])) << 24) |
+            (static_cast<std::uint32_t>(
+                 static_cast<unsigned char>(datagram[pos + 2U])) << 16) |
+            (static_cast<std::uint32_t>(
+                 static_cast<unsigned char>(datagram[pos + 3U])) << 8) |
+            static_cast<std::uint32_t>(
+                static_cast<unsigned char>(datagram[pos + 4U]));
+        if (version == 0U) {
+          // RFC 9000 section 6 / 17.2.1 Version Negotiation (consumes the
+          // datagram). Servers must never answer a VN packet with another VN.
+          if (options.is_server) break;
+          auto vn = quic_decode_version_negotiation(datagram.substr(pos));
+          if (!vn.ok()) return vn.error();
+          bool discard = retry_used || server_packet_seen ||
+                         vn.value().dcid != local_scid ||
+                         vn.value().scid != original_dcid;
+          for (const std::uint32_t offered : vn.value().versions) {
+            if (offered == kQuicVersion1) discard = true;
+          }
+          if (discard) break;
+          failed = true;
+          last_error =
+              "QUIC TLS: server does not support QUIC version 1 (Version "
+              "Negotiation)";
+          return Error(ErrorCode::kUnsupported, last_error);
+        }
+        if (version != kQuicVersion1) {
+          // Unsupported version: a server answers a sufficiently large
+          // datagram (>= 1200 bytes) with one Version Negotiation packet
+          // echoing the client's CIDs swapped; clients discard it.
+          if (options.is_server && remain >= 1200U) {
+            std::size_t p = pos + 5U;
+            bool parsed = false;
+            std::string dcid;
+            std::string scid;
+            if (p < datagram.size()) {
+              const std::size_t dcid_len =
+                  static_cast<unsigned char>(datagram[p++]);
+              if (dcid_len <= 20U &&
+                  datagram.size() - p >= dcid_len + 1U) {
+                dcid.assign(datagram.substr(p, dcid_len));
+                p += dcid_len;
+                const std::size_t scid_len =
+                    static_cast<unsigned char>(datagram[p++]);
+                if (scid_len <= 20U &&
+                    datagram.size() - p >= scid_len) {
+                  scid.assign(datagram.substr(p, scid_len));
+                  parsed = true;
+                }
+              }
+            }
+            if (parsed) {
+              auto vn = quic_encode_version_negotiation(
+                  scid, dcid, {kQuicVersion1});
+              if (!vn.ok()) return vn.error();
+              out.push_back(std::move(vn).take());
+            }
+          }
+          break;
+        }
+      }
+      // RFC 9000 section 17.2.5 Retry packet: unprotected, no Length or Packet
+      // Number, so it consumes the whole datagram and is decoded separately.
+      if ((first & 0x80U) != 0U &&
+          ((first >> 4U) & 0x03U) ==
+              static_cast<std::uint8_t>(QuicLongPacketType::kRetry)) {
+        auto retry = quic_decode_retry_packet(datagram.substr(pos));
+        if (!retry.ok()) return retry.error();
+        if (retry.value().version == kQuicVersion1) {
+          auto accepted = handle_client_retry(
+              retry.value(), datagram.substr(pos), now_ms, &out);
+          if (!accepted.ok()) return accepted.error();
+        }
+        break;
+      }
       auto env_r = parse_envelope(datagram, pos);
       if (!env_r.ok()) return env_r.error();
       Envelope env = std::move(env_r).take();
@@ -1320,8 +1532,36 @@ struct QuicTlsEngine {
       pos = env.packet_end;
 
       if (env.long_type == QuicLongPacketType::kInitial) {
-        if (options.is_server && levels[0].read_keys.key.size() != 16U) {
-          adopt_initial_dcid_for_server(env.dcid);
+        if (options.is_server) {
+          if (original_dcid.empty()) original_dcid = env.dcid;
+          if (options.require_address_validation) {
+            if (env.token.empty()) {
+              if (!retry_used) {
+                auto r = send_retry_for_initial(env, &out);
+                if (!r.ok()) return r.error();
+              } else {
+                // Retransmitted pre-Retry Initial: repeat the same Retry
+                // (RFC 9000 section 17.2.5.1 allows multiple Retry packets).
+                auto pkt = quic_encode_retry_packet(original_dcid, peer_scid,
+                                                    retry_scid, retry_token);
+                if (!pkt.ok()) return pkt.error();
+                out.push_back(std::move(pkt).take());
+              }
+              break;
+            }
+            // A non-empty token that was not issued by this server cannot be
+            // validated; RFC 9000 section 8.1.2 forbids another Retry, so
+            // close with INVALID_TOKEN.
+            if (!retry_used ||
+                !foundation::constant_time_equal(env.token, retry_token)) {
+              auto r = emit_initial_invalid_token_close(env, &out);
+              if (!r.ok()) return r.error();
+              return out;
+            }
+          }
+          if (levels[0].read_keys.key.size() != 16U) {
+            adopt_initial_dcid_for_server(env.dcid);
+          }
         }
         if (!peer_scid.empty() && peer_scid != env.scid) {
           return format_error("peer SCID changed mid-handshake");
@@ -1699,7 +1939,7 @@ std::optional<QuicTransportParameters> QuicTlsSession::peer_transport_parameters
 
 std::string QuicTlsSession::initial_dcid() const {
   if (!impl_) return {};
-  return impl_->engine.initial_dcid;
+  return impl_->engine.original_dcid;
 }
 
 std::string QuicTlsSession::local_scid() const {
@@ -1710,7 +1950,7 @@ std::string QuicTlsSession::local_scid() const {
 std::string QuicTlsSession::current_dcid() const {
   if (!impl_) return {};
   if (impl_->engine.one_rtt) return impl_->engine.one_rtt->current_dcid();
-  return impl_->engine.peer_scid.empty() ? impl_->engine.initial_dcid
+  return impl_->engine.peer_scid.empty() ? impl_->engine.original_dcid
                                          : impl_->engine.peer_scid;
 }
 
@@ -1729,6 +1969,10 @@ bool QuicTlsSession::peer_closed() const noexcept {
   if (!impl_) return false;
   return impl_->engine.peer_closed_flag ||
          (impl_->engine.one_rtt && impl_->engine.one_rtt->peer_closed());
+}
+
+bool QuicTlsSession::retry_used() const noexcept {
+  return impl_ != nullptr && impl_->engine.retry_used;
 }
 
 std::string QuicTlsSession::last_error() const {

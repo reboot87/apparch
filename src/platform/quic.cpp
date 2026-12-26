@@ -9,6 +9,8 @@
 #include <random>
 #include <utility>
 
+#include "foundation/text/checksum.hpp"
+
 namespace apparch::platform {
 
 using foundation::Error;
@@ -494,6 +496,21 @@ Result<QuicEncodedHeader> quic_encode_header(const QuicHeader& header,
   if (header.long_header) {
     const auto long_type =
         static_cast<std::uint8_t>(header.long_type) & 0x03U;
+    if (long_type == static_cast<std::uint8_t>(QuicLongPacketType::kRetry)) {
+      // RFC 9000 section 17.2.5: Retry has no Length or Packet Number field
+      // and the Retry Token has no length prefix; the 16-byte Retry Integrity
+      // Tag is appended by quic_encode_retry_packet().
+      out.bytes.push_back(static_cast<char>(0xF0U));
+      append_be(out.bytes, header.version, 4U);
+      out.bytes.push_back(static_cast<char>(header.dcid.size()));
+      out.bytes.append(header.dcid);
+      out.bytes.push_back(static_cast<char>(header.scid.size()));
+      out.bytes.append(header.scid);
+      out.bytes.append(header.token);
+      out.pn_offset = out.bytes.size();
+      out.pn_length = 0U;
+      return out;
+    }
     out.bytes.push_back(static_cast<char>(
         0xC0U | (long_type << 4) | static_cast<std::uint8_t>(pn_length - 1U)));
     append_be(out.bytes, header.version, 4U);
@@ -501,16 +518,13 @@ Result<QuicEncodedHeader> quic_encode_header(const QuicHeader& header,
     out.bytes.append(header.dcid);
     out.bytes.push_back(static_cast<char>(header.scid.size()));
     out.bytes.append(header.scid);
-    if (long_type == static_cast<std::uint8_t>(QuicLongPacketType::kInitial) ||
-        long_type == static_cast<std::uint8_t>(QuicLongPacketType::kRetry)) {
+    if (long_type == static_cast<std::uint8_t>(QuicLongPacketType::kInitial)) {
       append_varint(out.bytes, static_cast<std::uint64_t>(header.token.size()));
       out.bytes.append(header.token);
     }
-    if (long_type != static_cast<std::uint8_t>(QuicLongPacketType::kRetry)) {
-      append_varint(
-          out.bytes,
-          static_cast<std::uint64_t>(pn_length + payload_length + kQuicAeadTagSize));
-    }
+    append_varint(
+        out.bytes,
+        static_cast<std::uint64_t>(pn_length + payload_length + kQuicAeadTagSize));
   } else {
     out.bytes.push_back(static_cast<char>(
         0x40U | (header.key_phase ? 0x04U : 0U) |
@@ -553,8 +567,10 @@ Result<std::size_t> quic_packet_pn_offset(std::string_view protected_packet,
   }
   pos += scid_len;
   const auto long_type = (first >> 4) & 0x03U;
-  if (long_type == static_cast<std::uint8_t>(QuicLongPacketType::kInitial) ||
-      long_type == static_cast<std::uint8_t>(QuicLongPacketType::kRetry)) {
+  if (long_type == static_cast<std::uint8_t>(QuicLongPacketType::kRetry)) {
+    return Error(ErrorCode::kFormat, "QUIC: Retry packet has no packet number");
+  }
+  if (long_type == static_cast<std::uint8_t>(QuicLongPacketType::kInitial)) {
     auto token_len = read_varint(protected_packet, pos);
     if (!token_len) return token_len.error();
     pos += token_len.value().second;
@@ -612,8 +628,7 @@ Result<QuicDecodedPacket> quic_unprotect(
     result.header.scid.assign(h.substr(pos, scid_len));
     pos += scid_len;
     const auto long_type = static_cast<std::uint8_t>(result.header.long_type);
-    if (long_type == static_cast<std::uint8_t>(QuicLongPacketType::kInitial) ||
-        long_type == static_cast<std::uint8_t>(QuicLongPacketType::kRetry)) {
+    if (long_type == static_cast<std::uint8_t>(QuicLongPacketType::kInitial)) {
       auto token_len = read_varint(h, pos);
       if (!token_len) return token_len.error();
       pos += token_len.value().second;
@@ -2714,6 +2729,168 @@ Result<std::vector<std::string>> QuicConnection::initiate_key_update(
   s.ku_lowest_write_pn = first_new_pn;
   s.ku_awaiting_confirm = true;
   return out.value();
+}
+
+namespace {
+
+// RFC 9001 section 5.8: fixed Retry key/nonce derived from
+// 0xd9c9943e6101fd200021506bcc02814c73030f25c79d71ce876eca876e6fca8e with
+// HKDF-Expand-Label labels "quic key" (16 bytes) and "quic iv" (12 bytes).
+constexpr unsigned char kRetryIntegrityKey[16] = {
+    0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a,
+    0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e};
+constexpr unsigned char kRetryIntegrityNonce[12] = {
+    0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2,
+    0x23, 0x98, 0x25, 0xbb};
+
+}  // namespace
+
+Result<std::string> quic_retry_integrity_tag(
+    std::string_view original_dcid, std::string_view retry_packet_without_tag) {
+  if (original_dcid.size() > 255U) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: ODCID too long for Retry pseudo-packet");
+  }
+  if (retry_packet_without_tag.size() < 7U) {
+    return Error(ErrorCode::kFormat, "QUIC: Retry packet too short");
+  }
+  const std::string key(reinterpret_cast<const char*>(kRetryIntegrityKey),
+                        sizeof(kRetryIntegrityKey));
+  const std::string nonce(reinterpret_cast<const char*>(kRetryIntegrityNonce),
+                          sizeof(kRetryIntegrityNonce));
+  std::string aad;
+  aad.reserve(1U + original_dcid.size() + retry_packet_without_tag.size());
+  aad.push_back(static_cast<char>(original_dcid.size()));
+  aad.append(original_dcid);
+  aad.append(retry_packet_without_tag);
+  return quic_aes128_gcm_encrypt(key, nonce, aad, std::string_view{});
+}
+
+Result<bool> quic_verify_retry_integrity_tag(
+    std::string_view original_dcid, std::string_view retry_packet) {
+  if (retry_packet.size() < 16U + 7U) return false;
+  const std::string_view without_tag =
+      retry_packet.substr(0U, retry_packet.size() - 16U);
+  const std::string_view tag = retry_packet.substr(retry_packet.size() - 16U);
+  auto expected = quic_retry_integrity_tag(original_dcid, without_tag);
+  if (!expected) return expected.error();
+  return foundation::constant_time_equal(tag, expected.value());
+}
+
+Result<std::string> quic_encode_retry_packet(
+    std::string_view original_dcid, std::string_view dcid,
+    std::string_view scid, std::string_view token, std::uint32_t version) {
+  if (original_dcid.size() > 20U || dcid.size() > 20U || scid.size() > 20U) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: connection IDs must be at most 20 bytes");
+  }
+  if (scid == original_dcid) {
+    return Error(
+        ErrorCode::kInvalidArgument,
+        "QUIC: Retry SCID must differ from the original destination connection ID");
+  }
+  QuicHeader header;
+  header.long_header = true;
+  header.long_type = QuicLongPacketType::kRetry;
+  header.version = version;
+  header.dcid.assign(dcid);
+  header.scid.assign(scid);
+  header.token.assign(token);
+  auto encoded = quic_encode_header(header, 1U, 0U);
+  if (!encoded) return encoded.error();
+  auto tag = quic_retry_integrity_tag(original_dcid, encoded.value().bytes);
+  if (!tag) return tag.error();
+  std::string packet = std::move(encoded.value().bytes);
+  packet.append(tag.value());
+  return packet;
+}
+
+Result<QuicRetryPacket> quic_decode_retry_packet(std::string_view packet) {
+  if (packet.size() < 1U + 4U + 1U + 1U + 16U) {
+    return Error(ErrorCode::kFormat, "QUIC: Retry packet too short");
+  }
+  const auto first = static_cast<unsigned char>(packet[0]);
+  if ((first & 0x80U) == 0U || (first & 0x40U) == 0U ||
+      ((first >> 4U) & 0x03U) !=
+          static_cast<std::uint8_t>(QuicLongPacketType::kRetry)) {
+    return Error(ErrorCode::kFormat, "QUIC: not a Retry packet");
+  }
+  QuicRetryPacket out;
+  out.version = static_cast<std::uint32_t>(read_be(packet.substr(1U, 4U), 4U));
+  std::size_t pos = 5U;
+  const std::size_t dcid_len = static_cast<unsigned char>(packet[pos++]);
+  if (dcid_len > 20U || packet.size() < pos + dcid_len + 1U + 16U) {
+    return Error(ErrorCode::kFormat, "QUIC: invalid Retry DCID");
+  }
+  out.dcid.assign(packet.substr(pos, dcid_len));
+  pos += dcid_len;
+  const std::size_t scid_len = static_cast<unsigned char>(packet[pos++]);
+  if (scid_len > 20U || packet.size() < pos + scid_len + 16U) {
+    return Error(ErrorCode::kFormat, "QUIC: invalid Retry SCID");
+  }
+  out.scid.assign(packet.substr(pos, scid_len));
+  pos += scid_len;
+  out.token.assign(packet.substr(pos, packet.size() - 16U - pos));
+  out.integrity_tag.assign(packet.substr(packet.size() - 16U));
+  return out;
+}
+
+Result<std::string> quic_encode_version_negotiation(
+    std::string_view dcid, std::string_view scid,
+    const std::vector<std::uint32_t>& versions) {
+  if (dcid.size() > 20U || scid.size() > 20U) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: connection IDs must be at most 20 bytes");
+  }
+  std::string out;
+  out.push_back(static_cast<char>(0xC0U));  // long form + fixed bit set
+  append_be(out, 0U, 4U);  // Version 0 identifies Version Negotiation
+  out.push_back(static_cast<char>(dcid.size()));
+  out.append(dcid);
+  out.push_back(static_cast<char>(scid.size()));
+  out.append(scid);
+  for (const std::uint32_t version : versions) {
+    append_be(out, version, 4U);
+  }
+  return out;
+}
+
+Result<QuicVersionNegotiationPacket> quic_decode_version_negotiation(
+    std::string_view packet) {
+  if (packet.size() < 1U + 4U + 1U + 1U) {
+    return Error(ErrorCode::kFormat,
+                 "QUIC: Version Negotiation packet too short");
+  }
+  const auto first = static_cast<unsigned char>(packet[0]);
+  if ((first & 0x80U) == 0U) {
+    return Error(ErrorCode::kFormat, "QUIC: not a long header packet");
+  }
+  if (read_be(packet.substr(1U, 4U), 4U) != 0U) {
+    return Error(ErrorCode::kFormat, "QUIC: not a Version Negotiation packet");
+  }
+  QuicVersionNegotiationPacket out;
+  std::size_t pos = 5U;
+  const std::size_t dcid_len = static_cast<unsigned char>(packet[pos++]);
+  if (packet.size() < pos + dcid_len + 1U) {
+    return Error(ErrorCode::kFormat, "QUIC: invalid Version Negotiation DCID");
+  }
+  out.dcid.assign(packet.substr(pos, dcid_len));
+  pos += dcid_len;
+  const std::size_t scid_len = static_cast<unsigned char>(packet[pos++]);
+  if (packet.size() < pos + scid_len) {
+    return Error(ErrorCode::kFormat, "QUIC: invalid Version Negotiation SCID");
+  }
+  out.scid.assign(packet.substr(pos, scid_len));
+  pos += scid_len;
+  if ((packet.size() - pos) % 4U != 0U) {
+    return Error(ErrorCode::kFormat, "QUIC: truncated supported version list");
+  }
+  while (pos < packet.size()) {
+    out.versions.push_back(
+        static_cast<std::uint32_t>(read_be(packet.substr(pos, 4U), 4U)));
+    pos += 4U;
+  }
+  return out;
 }
 
 }  // namespace apparch::platform

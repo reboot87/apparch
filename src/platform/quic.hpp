@@ -25,12 +25,16 @@
 // MAX_STREAM_DATA control packets are tracked for PTO retransmission until
 // acknowledged, and DATA_BLOCKED / STREAM_DATA_BLOCKED trigger fresh credit.
 //
+// RFC 9000 section 8.1.2 / 17.2.5 Retry and section 6 / 17.2.1 Version
+// Negotiation packets are exposed as wire codecs here (including the RFC 9001
+// section 5.8 Retry Integrity Tag); the handshake driver in `quic_tls.hpp`
+// emits and validates them.
+//
 // Boundaries: `QuicConnection` itself does not run a TLS 1.3 handshake (use
-// `quic_tls.hpp` for TLS 1.3 over QUIC CRYPTO), no packet coalescing, no Retry /
-// Version Negotiation, no ECN or BBRv2, no multi-path scheduling; stream-count
-// limits (MAX_STREAMS) are decoded but not enforced, and
-// NEW_/RETIRE_CONNECTION_ID frames are emitted via take_control() without
-// dedicated retransmission tracking.
+// `quic_tls.hpp` for TLS 1.3 over QUIC CRYPTO), no packet coalescing, no ECN or
+// BBRv2, no multi-path scheduling; stream-count limits (MAX_STREAMS) are
+// decoded but not enforced, and NEW_/RETIRE_CONNECTION_ID frames are emitted
+// via take_control() without dedicated retransmission tracking.
 
 #include <cstddef>
 #include <cstdint>
@@ -161,6 +165,49 @@ foundation::Result<std::string> quic_protect(
 foundation::Result<QuicDecodedPacket> quic_unprotect(
     const QuicKeys& keys, std::string_view protected_packet,
     std::size_t dcid_length, std::uint64_t largest_acknowledged);
+
+// RFC 9001 section 5.8 Retry Integrity Tag (AEAD_AES_128_GCM with the fixed
+// Retry key/nonce over the Retry pseudo-packet: 1-byte ODCID length + ODCID +
+// Retry packet without the trailing 16-byte tag). Returns the 16-byte tag.
+foundation::Result<std::string> quic_retry_integrity_tag(
+    std::string_view original_dcid, std::string_view retry_packet_without_tag);
+// Recomputes the tag from `original_dcid` and compares it in constant time
+// with the trailing 16 bytes of `retry_packet`. Returns false for malformed
+// packets.
+foundation::Result<bool> quic_verify_retry_integrity_tag(
+    std::string_view original_dcid, std::string_view retry_packet);
+
+// RFC 9000 section 17.2.5 Retry packet (long header type 0x03; Retry Token
+// with no length prefix; 16-byte Retry Integrity Tag). `quic_encode_retry_packet`
+// computes the tag over `original_dcid` and rejects a server SCID equal to
+// `original_dcid` (RFC 9000 section 17.2.5.1).
+foundation::Result<std::string> quic_encode_retry_packet(
+    std::string_view original_dcid, std::string_view dcid,
+    std::string_view scid, std::string_view token,
+    std::uint32_t version = kQuicVersion1);
+struct QuicRetryPacket {
+  std::uint32_t version = 0;
+  std::string dcid;
+  std::string scid;
+  std::string token;
+  std::string integrity_tag;  // trailing 16 bytes
+};
+foundation::Result<QuicRetryPacket> quic_decode_retry_packet(
+    std::string_view packet);
+
+// RFC 9000 section 17.2.1 Version Negotiation packet (long header with
+// Version 0, echoed connection IDs swapped, trailing list of 32-bit supported
+// versions). Consumes an entire UDP datagram (no Length or Packet Number).
+foundation::Result<std::string> quic_encode_version_negotiation(
+    std::string_view dcid, std::string_view scid,
+    const std::vector<std::uint32_t>& versions);
+struct QuicVersionNegotiationPacket {
+  std::string dcid;
+  std::string scid;
+  std::vector<std::uint32_t> versions;
+};
+foundation::Result<QuicVersionNegotiationPacket> quic_decode_version_negotiation(
+    std::string_view packet);
 
 // Congestion controller selection (RFC 9002 NewReno, RFC 9438 CUBIC or BBR).
 enum class QuicCongestionAlgorithm : std::uint8_t {

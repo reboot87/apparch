@@ -15,15 +15,19 @@
 // headers expose no OpenSSL types. Callers drive the session explicitly with
 // `start()`, `receive()` and `retransmit()` — no background threads or sockets.
 //
-// Supports RFC 9001 section 6 Key Update (`initiate_key_update`) and TLS peer
+// Supports RFC 9001 section 6 Key Update (`initiate_key_update`), TLS peer
 // leaf certificate / SPKI public-key pinning (`TlsOptions::pinned_certificate_
-// sha256` and `pinned_public_key_sha256`).
+// sha256` and `pinned_public_key_sha256`), RFC 9000 section 8.1.2 Retry
+// address validation (`QuicTlsOptions::require_address_validation`, client
+// Retry handling with Retry Integrity Tag verification) and RFC 9000 section 6
+// Version Negotiation (servers answer unsupported versions with a Version
+// Negotiation packet; clients abandon the attempt or discard invalid replies).
 //
-// Boundaries: TLS_AES_128_GCM_SHA256 only; no Retry / Version Negotiation /
-// 0-RTT / packet coalescing on send (receive handles coalesced long-header
-// packets and a trailing short-header packet); CRYPTO and 1-RTT ACK/loss state
-// are tracked per encryption level with simple PTO backoff for handshake
-// CRYPTO retransmission (not full RFC 9002 PTO for Initial/Handshake spaces).
+// Boundaries: TLS_AES_128_GCM_SHA256 only; no 0-RTT / packet coalescing on
+// send (receive handles coalesced long-header packets and a trailing
+// short-header packet); CRYPTO and 1-RTT ACK/loss state are tracked per
+// encryption level with simple PTO backoff for handshake CRYPTO retransmission
+// (not full RFC 9002 PTO for Initial/Handshake spaces).
 
 #include <cstddef>
 #include <cstdint>
@@ -94,6 +98,12 @@ struct QuicTlsOptions {
   std::int64_t initial_pto_ms = 200;
   // Maximum plaintext frame payload per emitted QUIC packet (>= 128).
   std::size_t max_packet_payload = 1200U;
+  // Server only: require address validation via Retry (RFC 9000 section 8.1.2)
+  // before running the TLS handshake. The first Initial with an empty Token is
+  // answered with a Retry packet (fresh server CID and token); the client must
+  // repeat the token in subsequent Initial packets. An Initial carrying an
+  // invalid token is closed with INVALID_TOKEN (0x0B).
+  bool require_address_validation = false;
 };
 
 // Caller-driven TLS 1.3 + QUIC handshake and 1-RTT stream session.
@@ -180,12 +190,17 @@ class QuicTlsSession final {
 
   const QuicTransportParameters& local_transport_parameters() const noexcept;
   std::optional<QuicTransportParameters> peer_transport_parameters() const;
-  std::string initial_dcid() const;  // effective client Initial DCID
+  // Client's original Initial DCID (ODCID), echoed by the server in
+  // original_destination_connection_id and used for the Retry Integrity Tag.
+  std::string initial_dcid() const;
   std::string local_scid() const;
   std::string peer_scid() const;     // peer's SCID learned from its packets
   std::string current_dcid() const;  // active outgoing 1-RTT DCID (peer SCID)
   bool closed() const noexcept;      // close() called or peer CONNECTION_CLOSE
   bool peer_closed() const noexcept;
+  // True when a Retry exchange happened on this session: the server sent a
+  // Retry packet, or the client validated and accepted one.
+  bool retry_used() const noexcept;
   std::string last_error() const;    // detailed TLS/TP failure reason
   bool handshake_timed_out(std::int64_t now_ms) const noexcept;
 

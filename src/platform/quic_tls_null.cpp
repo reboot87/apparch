@@ -142,6 +142,8 @@ bool QuicTlsSession::closed() const noexcept { return true; }
 
 bool QuicTlsSession::peer_closed() const noexcept { return false; }
 
+bool QuicTlsSession::retry_used() const noexcept { return false; }
+
 std::string QuicTlsSession::last_error() const { return {}; }
 
 bool QuicTlsSession::handshake_timed_out(std::int64_t now_ms) const noexcept {

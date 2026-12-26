@@ -36,6 +36,12 @@ using apparch::platform::quic_aes128_ecb_encrypt;
 using apparch::platform::quic_aes128_gcm_decrypt;
 using apparch::platform::quic_aes128_gcm_encrypt;
 using apparch::platform::quic_decode_frames;
+using apparch::platform::quic_decode_retry_packet;
+using apparch::platform::quic_decode_version_negotiation;
+using apparch::platform::quic_encode_retry_packet;
+using apparch::platform::quic_encode_version_negotiation;
+using apparch::platform::quic_retry_integrity_tag;
+using apparch::platform::quic_verify_retry_integrity_tag;
 using apparch::platform::quic_decode_packet_number;
 using apparch::platform::quic_decode_varint;
 using apparch::platform::quic_encode_frame;
@@ -1966,4 +1972,95 @@ APPARCH_TEST_CASE("QUIC Key Update rotates keys, syncs peer and gates rapid upda
   APPARCH_CHECK_EQ(server.key_update_count(), std::uint64_t(3U));
   APPARCH_CHECK_EQ(client.key_update_count(), std::uint64_t(3U));
   APPARCH_CHECK(!server.key_update_pending());
+}
+
+APPARCH_TEST_CASE("QUIC Retry packet codec and RFC 9001 A.4 integrity vector") {
+  const std::string odcid = unhex("8394c8f03e515708");
+  const std::string retry_packet = unhex(
+      "ff000000010008f067a5502a4262b574"
+      "6f6b656e04a265ba2eff4d829058fb3f"
+      "0f2496ba");
+  auto decoded = quic_decode_retry_packet(retry_packet);
+  APPARCH_CHECK(decoded.ok());
+  if (!decoded.ok()) return;
+  APPARCH_CHECK_EQ(decoded.value().version, std::uint32_t(kQuicVersion1));
+  APPARCH_CHECK(decoded.value().dcid.empty());
+  APPARCH_CHECK_EQ(hex(decoded.value().scid), std::string("f067a5502a4262b5"));
+  APPARCH_CHECK_EQ(decoded.value().token, std::string("token"));
+  APPARCH_CHECK_EQ(hex(decoded.value().integrity_tag),
+                   std::string("04a265ba2eff4d829058fb3f0f2496ba"));
+
+  const std::string without_tag =
+      retry_packet.substr(0U, retry_packet.size() - 16U);
+  auto tag = quic_retry_integrity_tag(odcid, without_tag);
+  APPARCH_CHECK(tag.ok());
+  if (tag.ok()) {
+    APPARCH_CHECK_EQ(hex(tag.value()),
+                     std::string("04a265ba2eff4d829058fb3f0f2496ba"));
+  }
+  auto verified = quic_verify_retry_integrity_tag(odcid, retry_packet);
+  APPARCH_CHECK(verified.ok() && verified.value());
+  std::string tampered = retry_packet;
+  tampered[tampered.size() - 1U] =
+      static_cast<char>(tampered.back() ^ 0x01);
+  auto bad_tag = quic_verify_retry_integrity_tag(odcid, tampered);
+  APPARCH_CHECK(bad_tag.ok() && !bad_tag.value());
+  auto wrong_odcid =
+      quic_verify_retry_integrity_tag(unhex("0000000000000000"), retry_packet);
+  APPARCH_CHECK(wrong_odcid.ok() && !wrong_odcid.value());
+
+  auto enc = quic_encode_retry_packet(odcid, "client-scid", "server-retry",
+                                      "tok-12345678");
+  APPARCH_CHECK(enc.ok());
+  if (!enc.ok()) return;
+  auto dec2 = quic_decode_retry_packet(enc.value());
+  APPARCH_CHECK(dec2.ok());
+  if (!dec2.ok()) return;
+  APPARCH_CHECK_EQ(dec2.value().dcid, std::string("client-scid"));
+  APPARCH_CHECK_EQ(dec2.value().scid, std::string("server-retry"));
+  APPARCH_CHECK_EQ(dec2.value().token, std::string("tok-12345678"));
+  auto enc_verified = quic_verify_retry_integrity_tag(odcid, enc.value());
+  APPARCH_CHECK(enc_verified.ok() && enc_verified.value());
+
+  // Server Retry SCID must differ from ODCID; CIDs capped at 20 bytes.
+  APPARCH_CHECK(!quic_encode_retry_packet(odcid, "c", odcid, "tok").ok());
+  APPARCH_CHECK(
+      !quic_encode_retry_packet(odcid, "c", std::string(21, 's'), "tok").ok());
+  APPARCH_CHECK(!quic_decode_retry_packet("short").ok());
+  // Retry has no packet number, so pn_offset resolution must reject it.
+  APPARCH_CHECK(!quic_packet_pn_offset(enc.value(), 0U).ok());
+}
+
+APPARCH_TEST_CASE("QUIC Version Negotiation packet codec roundtrip and validation") {
+  auto enc = quic_encode_version_negotiation("client-scid", "server-scid",
+                                             {0x6b3343cfU, kQuicVersion1});
+  APPARCH_CHECK(enc.ok());
+  if (!enc.ok()) return;
+  const std::string& bytes = enc.value();
+  APPARCH_CHECK_EQ(static_cast<unsigned char>(bytes[0]), 0xC0U);
+  APPARCH_CHECK_EQ(static_cast<unsigned char>(bytes[1]), 0U);
+  APPARCH_CHECK_EQ(static_cast<unsigned char>(bytes[4]), 0U);
+  auto dec = quic_decode_version_negotiation(bytes);
+  APPARCH_CHECK(dec.ok());
+  if (!dec.ok()) return;
+  APPARCH_CHECK_EQ(dec.value().dcid, std::string("client-scid"));
+  APPARCH_CHECK_EQ(dec.value().scid, std::string("server-scid"));
+  APPARCH_CHECK_EQ(dec.value().versions.size(), std::size_t(2U));
+  if (dec.value().versions.size() == 2U) {
+    APPARCH_CHECK_EQ(dec.value().versions[0], 0x6b3343cfU);
+    APPARCH_CHECK_EQ(dec.value().versions[1], kQuicVersion1);
+  }
+
+  APPARCH_CHECK(
+      !quic_encode_version_negotiation(std::string(21, 'd'), "s", {kQuicVersion1}).ok());
+  APPARCH_CHECK(!quic_decode_version_negotiation("").ok());
+  std::string not_vn = bytes;
+  not_vn[4] = 1;
+  APPARCH_CHECK(!quic_decode_version_negotiation(not_vn).ok());
+  std::string short_hdr(8, '\0');
+  short_hdr[0] = 0x40;
+  APPARCH_CHECK(!quic_decode_version_negotiation(short_hdr).ok());
+  std::string truncated = bytes;
+  truncated.push_back('x');
+  APPARCH_CHECK(!quic_decode_version_negotiation(truncated).ok());
 }
