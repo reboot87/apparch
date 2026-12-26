@@ -1,0 +1,535 @@
+// QUIC TLS 1.3 handshake integration tests (RFC 9001 + TLS 1.3 over CRYPTO).
+// Pure transport parameter codec and non-OpenSSL stub checks run on every
+// backend; live TLS 1.3 handshakes run whenever OpenSSL is the TLS backend.
+
+#include "support/test_helpers.hpp"
+#include "support/tls_fixture.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "foundation/diagnostics/test.hpp"
+#include "foundation/core/result.hpp"
+#include "platform/quic.hpp"
+#include "platform/quic_tls.hpp"
+
+namespace {
+
+using namespace apparch::platform;
+
+QuicTlsOptions make_client_options() {
+  QuicTlsOptions opts;
+  opts.is_server = false;
+  opts.dcid = "Initial1";
+  opts.scid = "Cscid123";
+  opts.tls.verify_peer = false;
+  opts.tls.server_name = "localhost";
+  opts.tls.alpn_protocols = {"h3"};
+  opts.handshake_timeout_ms = 10000;
+  opts.initial_pto_ms = 200;
+  return opts;
+}
+
+QuicTlsOptions make_server_options() {
+  QuicTlsOptions opts;
+  opts.is_server = true;
+  opts.scid = "Sscid123";
+  opts.tls.verify_peer = false;
+  opts.tls.certificate_pem = apparch::test_support::kTlsTestCertificate;
+  opts.tls.private_key_pem = apparch::test_support::kTlsTestPrivateKey;
+  opts.tls.alpn_protocols = {"h3"};
+  opts.handshake_timeout_ms = 10000;
+  opts.initial_pto_ms = 200;
+  return opts;
+}
+
+void deliver_all(QuicTlsSession& dst, const std::vector<std::string>& packets,
+                 std::int64_t now_ms, std::vector<std::string>* produced,
+                 bool* ok_flag) {
+  for (const std::string& pkt : packets) {
+    if (!*ok_flag) return;
+    auto r = dst.receive(pkt, now_ms);
+    if (!r.ok()) {
+      *ok_flag = false;
+      return;
+    }
+    for (auto& p : r.value()) produced->push_back(std::move(p));
+  }
+}
+
+// Drives both peers to completion over an in-memory lossless FIFO link.
+bool pump_handshake(QuicTlsSession& client, QuicTlsSession& server,
+                    std::int64_t start_now_ms) {
+  std::int64_t now = start_now_ms;
+  auto c0 = client.start(now);
+  if (!c0.ok()) return false;
+  std::vector<std::string> to_client;
+  std::vector<std::string> to_server = std::move(c0).take();
+
+  for (int round = 0; round < 80; ++round) {
+    now += 5;
+    bool ok = true;
+    std::vector<std::string> next_to_client;
+    std::vector<std::string> next_to_server;
+    deliver_all(client, to_client, now, &next_to_server, &ok);
+    deliver_all(server, to_server, now, &next_to_client, &ok);
+    if (!ok) return false;
+    to_client = std::move(next_to_client);
+    to_server = std::move(next_to_server);
+    if (client.connected() && server.connected() && to_client.empty() &&
+        to_server.empty()) {
+      return true;
+    }
+    if (to_client.empty() && to_server.empty()) {
+      // Flush pending ACKs (e.g. pure ACK of peer's last CRYPTO packet).
+      auto ca = client.receive({}, now);
+      auto sa = server.receive({}, now);
+      if (!ca.ok() || !sa.ok()) return false;
+      for (auto& p : ca.value()) to_server.push_back(std::move(p));
+      for (auto& p : sa.value()) to_client.push_back(std::move(p));
+      if (to_client.empty() && to_server.empty()) {
+        return client.connected() && server.connected();
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("QUIC transport parameters roundtrip and reject invalid encodings") {
+  QuicTransportParameters in;
+  in.original_destination_connection_id = std::string("12345678");
+  in.initial_source_connection_id = std::string("abcdefgh");
+  in.stateless_reset_token = std::string(16, '\x5a');
+  in.max_idle_timeout_ms = 45000U;
+  in.max_udp_payload_size = 4096U;
+  in.initial_max_data = 777777U;
+  in.initial_max_streams_bidi = 32U;
+  in.max_datagram_frame_size = 1350U;
+
+  auto encoded = quic_encode_transport_parameters(in);
+  APPARCH_CHECK(encoded.ok());
+  if (!encoded.ok()) return;
+  auto decoded = quic_decode_transport_parameters(encoded.value());
+  APPARCH_CHECK(decoded.ok());
+  if (!decoded.ok()) return;
+  APPARCH_CHECK(decoded.value().original_destination_connection_id ==
+                in.original_destination_connection_id);
+  APPARCH_CHECK(decoded.value().initial_source_connection_id ==
+                in.initial_source_connection_id);
+  APPARCH_CHECK(decoded.value().stateless_reset_token ==
+                in.stateless_reset_token);
+  APPARCH_CHECK_EQ(decoded.value().max_idle_timeout_ms, 45000U);
+  APPARCH_CHECK_EQ(decoded.value().max_udp_payload_size, 4096U);
+  APPARCH_CHECK_EQ(decoded.value().initial_max_data, 777777U);
+  APPARCH_CHECK_EQ(decoded.value().max_datagram_frame_size, 1350U);
+
+  // Duplicate parameter type (0x09 twice) must be rejected.
+  std::string tail;
+  tail.push_back(static_cast<char>(0x09));  // type
+  tail.push_back(static_cast<char>(0x01));  // length 1
+  tail.push_back(static_cast<char>(0x05));  // value 5
+  APPARCH_CHECK(!quic_decode_transport_parameters(encoded.value() + tail + tail).ok());
+
+  // max_udp_payload_size < 1200 rejected on encode and decode.
+  QuicTransportParameters bad_mtu;
+  bad_mtu.max_udp_payload_size = 1000U;
+  APPARCH_CHECK(!quic_encode_transport_parameters(bad_mtu).ok());
+  {
+    std::string raw;
+    raw.push_back(static_cast<char>(0x03));  // type
+    raw.push_back(static_cast<char>(0x02));  // length 2 (2-byte varint 1000)
+    auto val = quic_encode_varint(1000U);
+    APPARCH_CHECK(val.ok());
+    raw += val.value();
+    APPARCH_CHECK(!quic_decode_transport_parameters(raw).ok());
+  }
+
+  // Unknown non-GREASE parameter rejected; GREASE parameter ignored.
+  {
+    std::string raw = encoded.value();
+    raw.push_back(static_cast<char>(0x1e));  // 30 is not 27+31*n
+    raw.push_back(static_cast<char>(0x01));
+    raw.push_back(static_cast<char>(0x00));
+    APPARCH_CHECK(!quic_decode_transport_parameters(raw).ok());
+  }
+  {
+    std::string raw = encoded.value();
+    raw.push_back(static_cast<char>(27));  // GREASE 27 + 31*0
+    raw.push_back(static_cast<char>(0x02));
+    raw.push_back(static_cast<char>('a'));
+    raw.push_back(static_cast<char>('b'));
+    APPARCH_CHECK(quic_decode_transport_parameters(raw).ok());
+  }
+}
+
+APPARCH_TEST_CASE("QuicTlsSession reports kNotConfigured without OpenSSL TLS backend") {
+  if (quic_tls_available()) return;
+  auto client = QuicTlsSession::create(make_client_options());
+  APPARCH_CHECK(!client.ok());
+  APPARCH_CHECK(client.error().code == static_cast<std::uint32_t>(apparch::foundation::ErrorCode::kNotConfigured));
+  auto server = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(!server.ok());
+  APPARCH_CHECK(server.error().code == static_cast<std::uint32_t>(apparch::foundation::ErrorCode::kNotConfigured));
+}
+
+APPARCH_TEST_CASE("QuicTlsSession runs real TLS 1.3 handshake, ALPN and 1-RTT streams") {
+  if (!quic_tls_available()) return;
+
+  QuicTlsOptions client_opts = make_client_options();
+  client_opts.tls.verify_peer = true;
+  client_opts.tls.ca_certificate_pem = apparch::test_support::kTlsTestCertificate;
+  client_opts.tls.server_name = "localhost";
+  client_opts.tls.alpn_protocols = {"h3-29", "h3"};  // server prefers h3
+
+  QuicTlsOptions server_opts = make_server_options();
+  server_opts.tls.alpn_protocols = {"h3"};
+  server_opts.transport_parameters.initial_max_data = 4U * 1024U * 1024U;
+  server_opts.transport_parameters.initial_max_streams_bidi = 7U;
+  server_opts.transport_parameters.max_datagram_frame_size = 1200U;
+  client_opts.transport_parameters.max_datagram_frame_size = 1200U;
+
+  auto client_r = QuicTlsSession::create(client_opts);
+  auto server_r = QuicTlsSession::create(server_opts);
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  APPARCH_CHECK(!client.connected());
+  APPARCH_CHECK(pump_handshake(client, server, 1000));
+  APPARCH_CHECK(client.connected() && server.connected());
+  APPARCH_CHECK_EQ(client.alpn(), std::string("h3"));
+  APPARCH_CHECK_EQ(server.alpn(), std::string("h3"));
+  APPARCH_CHECK_EQ(client.initial_dcid(), std::string("Initial1"));
+  APPARCH_CHECK_EQ(server.initial_dcid(), std::string("Initial1"));
+  APPARCH_CHECK_EQ(server.peer_scid(), std::string("Cscid123"));
+  APPARCH_CHECK_EQ(client.peer_scid(), std::string("Sscid123"));
+  const auto& local_tp = client.local_transport_parameters();
+  APPARCH_CHECK(local_tp.initial_source_connection_id.has_value());
+  if (local_tp.initial_source_connection_id.has_value()) {
+    APPARCH_CHECK_EQ(local_tp.initial_source_connection_id.value(),
+                     std::string("Cscid123"));
+  }
+  const auto peer_tp = client.peer_transport_parameters();
+  APPARCH_CHECK(peer_tp.has_value());
+  if (peer_tp.has_value()) {
+    APPARCH_CHECK_EQ(peer_tp->initial_max_streams_bidi, 7U);
+    APPARCH_CHECK_EQ(peer_tp->max_datagram_frame_size, 1200U);
+  }
+  const std::string cfp = client.peer_certificate_sha256_hex();
+  const std::string sfp = server.peer_certificate_sha256_hex();
+  APPARCH_CHECK_EQ(cfp.size(), static_cast<std::size_t>(64));
+  APPARCH_CHECK(!cfp.empty());
+  APPARCH_CHECK(sfp.empty());
+
+  // Client -> server 50 KB stream across many 1-RTT packets (stream 0 bidi).
+  std::string big;
+  big.reserve(50000U);
+  for (int i = 0; i < 50000; ++i) big.push_back(static_cast<char>('a' + (i % 23)));
+  auto sent = client.send_stream(0U, big, true, 5000);
+  APPARCH_CHECK(sent.ok());
+  if (!sent.ok()) return;
+  std::vector<std::string> c_pkts = std::move(sent).take();
+  std::vector<std::string> s_pkts;
+  std::string received;
+  std::int64_t stream_now = 5000;
+  for (int step = 0; step < 2000 && received.size() < big.size(); ++step) {
+    stream_now += 10;
+    for (const auto& p : c_pkts) {
+      auto r = server.receive(p, stream_now);
+      APPARCH_CHECK(r.ok());
+      if (!r.ok()) return;
+      for (auto& q : r.value()) s_pkts.push_back(std::move(q));
+    }
+    c_pkts.clear();
+    for (const auto& p : s_pkts) {
+      auto cr = client.receive(p, stream_now);
+      APPARCH_CHECK(cr.ok());
+      if (!cr.ok()) return;
+      for (auto& q : cr.value()) c_pkts.push_back(std::move(q));
+    }
+    s_pkts.clear();
+    auto more_c = client.retransmit(stream_now);
+    if (more_c.ok()) {
+      for (auto& q : more_c.value()) c_pkts.push_back(std::move(q));
+    }
+    for (;;) {
+      auto sr = server.read_stream(0U);
+      if (!sr.ok() || sr.value().data.empty()) break;
+      received.append(sr.value().data);
+    }
+  }
+  APPARCH_CHECK_EQ(received.size(), big.size());
+  APPARCH_CHECK(received == big);
+
+  // Reverse direction: server sends on stream 0 back to client.
+  const std::string reply = "server-to-client over quic tls 1.3";
+  auto rs = server.send_stream(0U, reply, true, 6000);
+  APPARCH_CHECK(rs.ok());
+  if (rs.ok()) {
+    std::string got;
+    bool fin = false;
+    for (const auto& p : rs.value()) {
+      auto cr = client.receive(p, 6000);
+      APPARCH_CHECK(cr.ok());
+      auto sr = client.read_stream(0U);
+      if (sr.ok()) {
+        got.append(sr.value().data);
+        fin = fin || sr.value().fin;
+      }
+    }
+    APPARCH_CHECK_EQ(got, reply);
+    APPARCH_CHECK(fin);
+  }
+
+  // RFC 9221 DATAGRAM over negotiated 1-RTT keys.
+  auto dg = client.send_datagram("unreliable-datagram-payload");
+  APPARCH_CHECK(dg.ok());
+  if (dg.ok()) {
+    for (const auto& p : dg.value()) {
+      auto sr = server.receive(p, 6100);
+      APPARCH_CHECK(sr.ok());
+    }
+    auto got = server.take_datagrams();
+    APPARCH_CHECK(got.ok());
+    APPARCH_CHECK_EQ(got.value().size(), 1U);
+    if (got.value().size() == 1U) {
+      APPARCH_CHECK_EQ(got.value().front(), std::string("unreliable-datagram-payload"));
+    }
+  }
+
+  // Close propagates to peer.
+  auto cls = client.close(0U, "bye", true);
+  APPARCH_CHECK(cls.ok());
+  if (cls.ok()) {
+    for (const auto& p : cls.value()) (void)server.receive(p, 7000);
+    APPARCH_CHECK(server.peer_closed());
+  }
+}
+
+APPARCH_TEST_CASE("QuicTlsSession handles coalesced datagrams and PTO retransmission of lost CRYPTO") {
+  if (!quic_tls_available()) return;
+
+  QuicTlsOptions client_opts = make_client_options();
+  QuicTlsOptions server_opts = make_server_options();
+
+  // Part 1: coalesced Initial+Handshake packets in a single UDP datagram.
+  {
+    auto c = QuicTlsSession::create(client_opts);
+    auto s = QuicTlsSession::create(server_opts);
+    APPARCH_CHECK(c.ok() && s.ok());
+    if (!c.ok() || !s.ok()) return;
+    auto client = std::move(c).take();
+    auto server = std::move(s).take();
+
+    auto cinit = client.start(1000);
+    APPARCH_CHECK(cinit.ok());
+    if (!cinit.ok()) return;
+    std::vector<std::string> spkts;
+    for (const auto& p : cinit.value()) {
+      auto sr = server.receive(p, 1005);
+      APPARCH_CHECK(sr.ok());
+      for (auto& q : sr.value()) spkts.push_back(std::move(q));
+    }
+    // Coalesce all server Initial + Handshake packets into one UDP datagram.
+    std::string coalesced;
+    for (const auto& p : spkts) coalesced += p;
+    APPARCH_CHECK(coalesced.size() > 1300U);
+    auto cr = client.receive(coalesced, 1010);  // single coalesced datagram
+    APPARCH_CHECK(cr.ok());
+    if (!cr.ok()) return;
+    APPARCH_CHECK(client.connected());
+
+    // Exchange remaining post-handshake packets until both sides are connected
+    // and no further packets are emitted.
+    std::vector<std::string> flight_s = std::move(cr).take();
+    std::vector<std::string> flight_c;
+    for (int step = 0; step < 30; ++step) {
+      for (const auto& p : flight_s) {
+        auto sr = server.receive(p, 1020 + step);
+        APPARCH_CHECK(sr.ok());
+        if (!sr.ok()) return;
+        for (auto& q : sr.value()) flight_c.push_back(std::move(q));
+      }
+      std::vector<std::string> new_s;
+      for (const auto& p : flight_c) {
+        auto cr2 = client.receive(p, 1020 + step);
+        APPARCH_CHECK(cr2.ok());
+        if (!cr2.ok()) return;
+        for (auto& q : cr2.value()) new_s.push_back(std::move(q));
+      }
+      flight_s = std::move(new_s);
+      flight_c.clear();
+      if (client.connected() && server.connected() && flight_s.empty()) break;
+      if (flight_s.empty()) {
+        auto ca = client.receive({}, 1020 + step);
+        if (!ca.ok()) break;
+        for (const auto& p : ca.value()) flight_s.push_back(p);
+        if (flight_s.empty()) break;
+      }
+    }
+    APPARCH_CHECK(client.connected() && server.connected());
+  }
+
+  // Part 2: drop ALL Handshake packets of the first flight in both directions;
+  // handshake must recover purely via QUIC PTO CRYPTO retransmission.
+  {
+    auto c = QuicTlsSession::create(client_opts);
+    auto s = QuicTlsSession::create(server_opts);
+    APPARCH_CHECK(c.ok() && s.ok());
+    if (!c.ok() || !s.ok()) return;
+    auto client = std::move(c).take();
+    auto server = std::move(s).take();
+
+    std::int64_t now = 2000;
+    auto c0 = client.start(now);
+    APPARCH_CHECK(c0.ok());
+    if (!c0.ok()) return;
+    std::vector<std::string> to_server = std::move(c0).take();
+    std::vector<std::string> to_client;
+
+    // Round 1: deliver client Initial CH; server replies SH (Initial) + Handshake.
+    auto sr = server.receive(to_server.front(), now + 5);
+    APPARCH_CHECK(sr.ok());
+    if (!sr.ok()) return;
+    // Keep ONLY Initial packets (drop all Handshake packets from server!).
+    std::vector<std::string> only_initial;
+    for (const auto& p : sr.value()) {
+      const bool long_hdr = (static_cast<unsigned char>(p[0]) & 0x80U) != 0U;
+      const unsigned long_type = (static_cast<unsigned char>(p[0]) >> 4U) & 0x03U;
+      if (long_hdr && long_type == 0U) only_initial.push_back(p);
+    }
+    APPARCH_CHECK(!only_initial.empty());
+
+    // Client gets ServerHello (derives Handshake keys and writes Finished),
+    // then DROP all client Handshake output (its Finished).
+    for (const auto& p : only_initial) {
+      auto cr = client.receive(p, now + 10);
+      APPARCH_CHECK(cr.ok());
+      if (!cr.ok()) return;
+      // Intentionally discard cr.value() Handshake packets (client Finished).
+    }
+    // Client only got ServerHello (needs server's Handshake flight to finish).
+    APPARCH_CHECK(!client.connected());
+    APPARCH_CHECK(!server.connected());
+
+    // Advance virtual time past PTO backoff and retransmit lost CRYPTO on both ends.
+    bool recovered = false;
+    for (int step = 1; step <= 40 && !recovered; ++step) {
+      now = 2000 + static_cast<std::int64_t>(step) * 250;  // 250ms per step
+      auto c_ret = client.retransmit(now);
+      APPARCH_CHECK(c_ret.ok());
+      if (!c_ret.ok()) return;
+      for (const auto& p : c_ret.value()) {
+        auto rr = server.receive(p, now + 1);
+        APPARCH_CHECK(rr.ok());
+        for (const auto& q : rr.value()) {
+          (void)client.receive(q, now + 2);
+        }
+      }
+      auto s_ret = server.retransmit(now);
+      APPARCH_CHECK(s_ret.ok());
+      if (!s_ret.ok()) return;
+      for (const auto& p : s_ret.value()) {
+        auto rr = client.receive(p, now + 3);
+        APPARCH_CHECK(rr.ok());
+        for (const auto& q : rr.value()) {
+          (void)server.receive(q, now + 4);
+        }
+      }
+      recovered = client.connected() && server.connected();
+    }
+    APPARCH_CHECK(recovered);
+  }
+}
+
+APPARCH_TEST_CASE("QuicTlsSession rejects wrong hostname, ALPN mismatch and missing server cert") {
+  if (!quic_tls_available()) return;
+
+  // Server without cert/key is rejected at create().
+  {
+    QuicTlsOptions bad_server = make_server_options();
+    bad_server.tls.certificate_pem.clear();
+    bad_server.tls.private_key_pem.clear();
+    auto s = QuicTlsSession::create(bad_server);
+    APPARCH_CHECK(!s.ok());
+    APPARCH_CHECK(s.error().code == static_cast<std::uint32_t>(apparch::foundation::ErrorCode::kInvalidArgument));
+  }
+
+  // Wrong hostname with verify_peer=true fails certificate verification.
+  {
+    QuicTlsOptions co = make_client_options();
+    co.tls.verify_peer = true;
+    co.tls.ca_certificate_pem = apparch::test_support::kTlsTestCertificate;
+    co.tls.server_name = "wrong.example.com";
+    auto c = QuicTlsSession::create(co);
+    auto s = QuicTlsSession::create(make_server_options());
+    APPARCH_CHECK(c.ok() && s.ok());
+    if (!c.ok() || !s.ok()) return;
+    auto client = std::move(c).take();
+    auto server = std::move(s).take();
+    auto ci = client.start(1000);
+    APPARCH_CHECK(ci.ok());
+    if (!ci.ok()) return;
+    bool failed = false;
+    std::vector<std::string> to_server = ci.value();
+    for (int step = 0; step < 10 && !failed; ++step) {
+      std::vector<std::string> next_cs, next_sc;
+      for (const auto& p : to_server) {
+        auto sr = server.receive(p, 1010 + step);
+        if (!sr.ok()) { failed = true; break; }
+        for (const auto& q : sr.value()) next_sc.push_back(q);
+      }
+      for (const auto& p : next_sc) {
+        auto cr = client.receive(p, 1015 + step);
+        if (!cr.ok()) { failed = true; break; }
+      }
+      if (failed) break;
+      // If neither side produced output or error, nothing more can progress.
+      to_server.clear();
+      break;
+    }
+    APPARCH_CHECK(failed);
+    APPARCH_CHECK(!client.connected());
+  }
+
+  // ALPN mismatch (server only allows h3, client only offers hq-interop).
+  {
+    QuicTlsOptions co = make_client_options();
+    co.tls.alpn_protocols = {"hq-interop"};
+    QuicTlsOptions so = make_server_options();
+    so.tls.alpn_protocols = {"h3"};
+    auto c = QuicTlsSession::create(co);
+    auto s = QuicTlsSession::create(so);
+    APPARCH_CHECK(c.ok() && s.ok());
+    if (!c.ok() || !s.ok()) return;
+    auto client = std::move(c).take();
+    auto server = std::move(s).take();
+    auto ci = client.start(2000);
+    APPARCH_CHECK(ci.ok());
+    if (!ci.ok()) return;
+    bool failed = false;
+    for (const auto& p : ci.value()) {
+      auto sr = server.receive(p, 2005);
+      if (!sr.ok()) {
+        failed = true;
+        break;
+      }
+      for (const auto& q : sr.value()) {
+        auto cr = client.receive(q, 2010);
+        if (!cr.ok()) {
+          failed = true;
+          break;
+        }
+      }
+      if (failed) break;
+    }
+    APPARCH_CHECK(failed);
+    APPARCH_CHECK(!server.connected());
+  }
+}

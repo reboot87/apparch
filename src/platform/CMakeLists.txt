@@ -45,8 +45,10 @@ endif()
 # explicit-failure adapter so callers get kNotConfigured instead of plaintext.
 if(APPARCH_TLS_OPENSSL)
   set(APPARCH_DTLS_SOURCE dtls_openssl.cpp)
+  set(APPARCH_QUIC_TLS_SOURCE quic_tls_openssl.cpp)
 else()
   set(APPARCH_DTLS_SOURCE dtls_null.cpp)
+  set(APPARCH_QUIC_TLS_SOURCE quic_tls_null.cpp)
 endif()
 
 add_library(apparch_platform STATIC
@@ -61,6 +63,8 @@ add_library(apparch_platform STATIC
   http_transfer.cpp
   quic_crypto.cpp
   quic.cpp
+  quic_tls_params.cpp
+  ${APPARCH_QUIC_TLS_SOURCE}
   qpack.cpp
   http3.cpp
   network_watch.cpp

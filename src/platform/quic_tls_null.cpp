@@ -1,0 +1,123 @@
+// Stub QUIC TLS 1.3 session for SChannel and no-TLS builds: TLS 1.3 over QUIC
+// CRYPTO requires OpenSSL's TLS state machine, custom extensions and keylog
+// callback. Transport parameter wire helpers live in quic_tls_params.cpp and
+// work on every backend.
+
+#include "platform/quic_tls.hpp"
+
+namespace apparch::platform {
+
+bool quic_tls_available() noexcept { return false; }
+
+struct QuicTlsSession::Impl {};
+
+QuicTlsSession::QuicTlsSession() = default;
+QuicTlsSession::~QuicTlsSession() = default;
+QuicTlsSession::QuicTlsSession(QuicTlsSession&&) noexcept = default;
+QuicTlsSession& QuicTlsSession::operator=(QuicTlsSession&&) noexcept = default;
+
+foundation::Result<QuicTlsSession> QuicTlsSession::create(
+    QuicTlsOptions options) {
+  (void)options;
+  return foundation::Error(
+      foundation::ErrorCode::kNotConfigured,
+      "QUIC TLS 1.3 requires the OpenSSL TLS backend");
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::start(
+    std::int64_t now_ms) {
+  (void)now_ms;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::receive(
+    std::string_view datagram, std::int64_t now_ms) {
+  (void)datagram;
+  (void)now_ms;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::retransmit(
+    std::int64_t now_ms) {
+  (void)now_ms;
+  return std::vector<std::string>{};
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::send_stream(
+    std::uint64_t stream_id, std::string_view data, bool fin,
+    std::int64_t now_ms) {
+  (void)stream_id;
+  (void)data;
+  (void)fin;
+  (void)now_ms;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+foundation::Result<QuicStreamData> QuicTlsSession::read_stream(
+    std::uint64_t stream_id) {
+  (void)stream_id;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+std::vector<std::uint64_t> QuicTlsSession::inbound_streams() const noexcept {
+  return {};
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::send_datagram(
+    std::string_view data) {
+  (void)data;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::take_datagrams() {
+  return std::vector<std::string>{};
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::close(
+    std::uint64_t error_code, std::string_view reason, bool application_close) {
+  (void)error_code;
+  (void)reason;
+  (void)application_close;
+  return std::vector<std::string>{};
+}
+
+bool QuicTlsSession::connected() const noexcept { return false; }
+
+std::string QuicTlsSession::alpn() const { return {}; }
+
+std::string QuicTlsSession::peer_certificate_sha256_hex() const { return {}; }
+
+const QuicTransportParameters& QuicTlsSession::local_transport_parameters()
+    const noexcept {
+  static const QuicTransportParameters kDefault;
+  return kDefault;
+}
+
+std::optional<QuicTransportParameters> QuicTlsSession::peer_transport_parameters()
+    const {
+  return std::nullopt;
+}
+
+std::string QuicTlsSession::initial_dcid() const { return {}; }
+
+std::string QuicTlsSession::local_scid() const { return {}; }
+
+std::string QuicTlsSession::peer_scid() const { return {}; }
+
+bool QuicTlsSession::closed() const noexcept { return true; }
+
+bool QuicTlsSession::peer_closed() const noexcept { return false; }
+
+std::string QuicTlsSession::last_error() const { return {}; }
+
+bool QuicTlsSession::handshake_timed_out(std::int64_t now_ms) const noexcept {
+  (void)now_ms;
+  return false;
+}
+
+}  // namespace apparch::platform
