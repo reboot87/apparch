@@ -1,5 +1,6 @@
 #include "platform/http3_tls.hpp"
 
+#include <map>
 #include <utility>
 
 namespace apparch::platform {
@@ -17,6 +18,7 @@ struct Http3TlsStreamBridge {
   QuicTlsSession tls;
   std::vector<std::string> out_packets;
   std::int64_t current_now_ms = -1;
+  bool in_early_phase = false;
 
   explicit Http3TlsStreamBridge(QuicTlsSession t) : tls(std::move(t)) {}
 
@@ -26,7 +28,9 @@ struct Http3TlsStreamBridge {
         [this](std::uint64_t stream_id, std::string_view data,
                bool fin) -> Result<void> {
       auto sent =
-          tls.send_stream(stream_id, data, fin, current_now_ms);
+          in_early_phase
+              ? tls.send_early_stream(stream_id, data, fin, current_now_ms)
+              : tls.send_stream(stream_id, data, fin, current_now_ms);
       if (!sent) return sent.error();
       for (auto& packet : sent.value()) {
         out_packets.push_back(std::move(packet));
@@ -65,6 +69,8 @@ struct Http3TlsStreamBridge {
 struct Http3TlsClient::Impl : Http3TlsStreamBridge {
   Http3SessionOptions http3_options;
   std::unique_ptr<Http3Session> http3;
+  std::map<std::uint64_t, Http3Request> early_requests;
+  std::map<std::uint64_t, std::uint64_t> early_response_streams;
 
   Impl(QuicTlsSession t, Http3SessionOptions o)
       : Http3TlsStreamBridge(std::move(t)), http3_options(std::move(o)) {}
@@ -76,6 +82,38 @@ struct Http3TlsClient::Impl : Http3TlsStreamBridge {
           Http3Session::create_with_transport(make_transport(), http3_options);
       if (!created) return created.error();
       http3 = std::make_unique<Http3Session>(std::move(created).take());
+    }
+    if (http3 && tls.connected() && !early_requests.empty()) {
+      const bool accepted = tls.early_data_accepted();
+      if (!accepted) {
+        // RFC 9001 section 4.6.2: when 0-RTT is rejected, the client MUST
+        // reset the state of all streams and application state bound to them.
+        // A fresh Http3Session re-emits control/QPACK streams in 1-RTT and
+        // resends the early requests on 1-RTT streams.
+        http3.reset();
+        auto recreated = Http3Session::create_with_transport(make_transport(),
+                                                             http3_options);
+        if (!recreated) return recreated.error();
+        http3 = std::make_unique<Http3Session>(std::move(recreated).take());
+        // Skip stream IDs used by the discarded 0-RTT requests (RFC 9001
+        // section 4.6.2: reset all stream state on 0-RTT rejection).
+        http3->set_next_bidi_stream_id(
+            (early_requests.size() + 1U) * 4U);
+        for (const auto& entry : early_requests) {
+          const std::uint64_t retry_id = http3->next_stream_id();
+          auto retried = http3->submit(entry.second);
+          if (!retried) return retried.error();
+          for (auto& packet : retried.value()) {
+            out_packets.push_back(std::move(packet));
+          }
+          early_response_streams[entry.first] = retry_id;
+        }
+      } else {
+        for (const auto& entry : early_requests) {
+          early_response_streams[entry.first] = entry.first;
+        }
+      }
+      early_requests.clear();
     }
     if (http3) {
       auto polled = http3->poll_streams();
@@ -179,6 +217,55 @@ Result<std::vector<std::string>> Http3TlsClient::submit(
   std::vector<std::string> out = std::move(sent).take();
   impl_->append_out(&out);
   return out;
+}
+
+Result<Http3EarlySubmit> Http3TlsClient::submit_early(
+    const Http3Request& request, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  if (!impl_->tls.early_data_ready()) {
+    return Error(ErrorCode::kInvalidState,
+                 "HTTP/3 over TLS: 0-RTT requires an unused resumption session");
+  }
+  auto started = impl_->tls.start(now_ms);
+  if (!started) return started.error();
+  std::vector<std::string> out = std::move(started).take();
+  impl_->current_now_ms = now_ms;
+  impl_->in_early_phase = true;
+  if (!impl_->http3) {
+    auto created = Http3Session::create_with_transport(impl_->make_transport(),
+                                                       impl_->http3_options);
+    if (!created) {
+      impl_->in_early_phase = false;
+      return created.error();
+    }
+    impl_->http3 = std::make_unique<Http3Session>(std::move(created).take());
+  }
+  const std::uint64_t early_stream_id = impl_->http3->next_stream_id();
+  auto sent = impl_->http3->submit(request);
+  impl_->in_early_phase = false;
+  if (!sent) return sent.error();
+  impl_->early_requests[early_stream_id] = request;
+  impl_->append_out(&out);
+  Http3EarlySubmit result;
+  result.stream_id = early_stream_id;
+  result.packets = std::move(out);
+  return result;
+}
+
+bool Http3TlsClient::early_data_ready() const noexcept {
+  return impl_ && impl_->tls.early_data_ready();
+}
+
+bool Http3TlsClient::early_data_accepted() const noexcept {
+  return impl_ && impl_->tls.early_data_accepted();
+}
+
+std::uint64_t Http3TlsClient::response_stream_id(
+    std::uint64_t early_stream_id) const noexcept {
+  if (!impl_) return early_stream_id;
+  auto it = impl_->early_response_streams.find(early_stream_id);
+  return it == impl_->early_response_streams.end() ? early_stream_id
+                                                    : it->second;
 }
 
 Result<std::optional<Http3Response>> Http3TlsClient::take_response(
@@ -352,6 +439,10 @@ bool Http3TlsServer::closed() const noexcept {
 
 bool Http3TlsServer::peer_closed() const noexcept {
   return impl_ && impl_->tls.peer_closed();
+}
+
+bool Http3TlsServer::early_data_accepted() const noexcept {
+  return impl_ && impl_->tls.early_data_accepted();
 }
 
 QuicTlsSession& Http3TlsServer::transport() noexcept { return impl_->tls; }

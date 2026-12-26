@@ -676,6 +676,10 @@ Result<std::size_t> Http3Session::poll_streams() {
   return impl_->poll_inbound_streams();
 }
 
+void Http3Session::set_next_bidi_stream_id(std::uint64_t stream_id) noexcept {
+  if (impl_ && stream_id % 4U == 0U) impl_->next_bidi = stream_id;
+}
+
 Result<std::optional<Http3Response>> Http3Session::take_response(
     std::uint64_t stream_id) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
@@ -1224,6 +1228,7 @@ struct Http3ServerSession::Impl {
                                         : Result<void>(Error(
                                               ErrorCode::kFormat,
                                               "HTTP/3: invalid request stream id")));
+      if (!handled) return handled.error();
       if (!handled) return handled.error();
     }
     if (buf.empty() && stream_fin[stream_id]) {

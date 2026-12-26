@@ -718,3 +718,274 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS streams multi-MB bodies across small win
   APPARCH_CHECK(client.transport().flow_stats().bytes_consumed > 2000000U);
   APPARCH_CHECK(client.transport().congestion_stats().cwnd_bytes > 0U);
 }
+
+namespace {
+
+std::string make_http3_ticket_key() {
+  std::string key(48, '\0');
+  for (std::size_t i = 0U; i < 48U; ++i) {
+    key[i] = static_cast<char>(0x40U + i);
+  }
+  return key;
+}
+
+QuicTlsOptions make_early_http3_client_options(const std::string& session) {
+  auto opts = make_client_options(true);
+  opts.resumption_session = session;
+  opts.early_stream_transport = true;
+  return opts;
+}
+
+QuicTlsOptions make_early_http3_server_options(
+    const std::string& ticket_key,
+    std::shared_ptr<QuicEarlyDataReplayCache> cache) {
+  auto opts = make_server_options();
+  opts.session_tickets = 2;
+  opts.session_ticket_key = ticket_key;
+  opts.max_early_data = 65536U;
+  opts.early_data_replay_cache = std::move(cache);
+  opts.early_stream_transport = true;
+  return opts;
+}
+
+bool pump_http3_handshake(std::int64_t& now, Http3TlsClient& client,
+                          Http3TlsServer& server,
+                          std::vector<std::string> to_server,
+                          std::vector<std::string> to_client) {
+  for (int round = 0; round < 160; ++round) {
+    now += 5;
+    std::vector<std::string> next_to_server;
+    std::vector<std::string> next_to_client;
+    deliver_into(server, to_server, now, &next_to_client);
+    deliver_into(client, to_client, now, &next_to_server);
+    if (next_to_server.empty() && next_to_client.empty()) {
+      auto ca = client.receive({}, now);
+      auto sa = server.receive({}, now);
+      if (!ca.ok() || !sa.ok()) return false;
+      for (auto& p : ca.value()) next_to_server.push_back(std::move(p));
+      for (auto& p : sa.value()) next_to_client.push_back(std::move(p));
+    }
+    to_server = std::move(next_to_server);
+    to_client = std::move(next_to_client);
+    if (client.connected() && server.connected() && to_server.empty() &&
+        to_client.empty()) {
+      return true;
+    }
+  }
+  return client.connected() && server.connected();
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC 0-RTT early request accepted") {
+  if (!quic_tls_available()) return;
+  const std::string ticket_key = make_http3_ticket_key();
+  auto cache = std::make_shared<QuicEarlyDataReplayCache>();
+  std::int64_t now = 1000;
+
+  // Connection 1: full TLS 1.3 + HTTP/3 handshake obtains a 0-RTT ticket.
+  std::string session;
+  {
+    auto cr = QuicTlsSession::create(make_client_options(true));
+    auto sr = QuicTlsSession::create(make_early_http3_server_options(ticket_key, cache));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client_r = Http3TlsClient::create(std::move(cr).take());
+    auto server_r = Http3TlsServer::create(std::move(sr).take());
+    APPARCH_CHECK(client_r.ok() && server_r.ok());
+    if (!client_r.ok() || !server_r.ok()) return;
+    auto client = std::move(client_r).take();
+    auto server = std::move(server_r).take();
+    auto c0 = client.start(now);
+    APPARCH_CHECK(c0.ok());
+    if (!c0.ok()) return;
+    APPARCH_CHECK(pump_http3_handshake(now, client, server,
+                                       std::move(c0).take(), {}));
+    APPARCH_CHECK(client.connected() && server.connected());
+    session = client.transport().resumption_session();
+    APPARCH_CHECK(!session.empty());
+  }
+  if (session.empty()) return;
+
+  // Connection 2: submit an HTTP/3 GET in 0-RTT before the handshake.
+  {
+    auto cr = QuicTlsSession::create(make_early_http3_client_options(session));
+    auto sr = QuicTlsSession::create(make_early_http3_server_options(ticket_key, cache));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client_r = Http3TlsClient::create(std::move(cr).take());
+    auto server_r = Http3TlsServer::create(std::move(sr).take());
+    APPARCH_CHECK(client_r.ok() && server_r.ok());
+    if (!client_r.ok() || !server_r.ok()) return;
+    auto client = std::move(client_r).take();
+    auto server = std::move(server_r).take();
+    APPARCH_CHECK(client.early_data_ready());
+    APPARCH_CHECK(!client.early_data_accepted());
+    // Plain submit() is still rejected before the handshake.
+    Http3Request plain;
+    plain.authority = "localhost";
+    APPARCH_CHECK(!client.submit(plain, now).ok());
+
+    Http3Request req;
+    req.authority = "localhost";
+    req.path = "/zero-rtt";
+    auto early = client.submit_early(req, now);
+    APPARCH_CHECK(early.ok());
+    if (!early.ok()) return;
+    APPARCH_CHECK_EQ(early.value().stream_id, std::uint64_t(0U));
+    APPARCH_CHECK(!early.value().packets.empty());
+    bool saw_initial = false;
+    bool saw_zero_rtt = false;
+    for (const auto& pkt : early.value().packets) {
+      const auto first = static_cast<unsigned char>(pkt[0]);
+      if ((first & 0xF0U) == 0xC0U) saw_initial = true;
+      if ((first & 0xF0U) == 0xD0U) saw_zero_rtt = true;
+    }
+    APPARCH_CHECK(saw_initial && saw_zero_rtt);
+    APPARCH_CHECK_EQ(client.response_stream_id(early.value().stream_id),
+                     early.value().stream_id);
+
+    APPARCH_CHECK(pump_http3_handshake(now, client, server,
+                                       early.value().packets, {}));
+    APPARCH_CHECK(client.connected() && server.connected());
+    APPARCH_CHECK(client.early_data_accepted());
+    APPARCH_CHECK(server.early_data_accepted());
+    APPARCH_CHECK(client.transport().session_resumed());
+    APPARCH_CHECK_EQ(client.response_stream_id(early.value().stream_id),
+                     early.value().stream_id);
+
+    auto pending = server.pending_request_streams();
+    APPARCH_CHECK_EQ(pending.size(), std::size_t(1U));
+    if (pending.size() == 1U) {
+      APPARCH_CHECK_EQ(pending[0], early.value().stream_id);
+      auto got = server.take_request(pending[0]);
+      APPARCH_CHECK(got.ok() && got.value().has_value());
+      if (got.ok() && got.value().has_value()) {
+        APPARCH_CHECK_EQ(got.value().value().path, std::string("/zero-rtt"));
+      }
+      auto resp = server.submit_response(pending[0], 200, "early-ok", {}, now);
+      APPARCH_CHECK(resp.ok());
+      if (resp.ok()) {
+        APPARCH_CHECK(pump_http3_handshake(now, client, server, {},
+                                           std::move(resp).take()));
+      }
+    }
+    auto received = client.take_response(client.response_stream_id(
+        early.value().stream_id));
+    APPARCH_CHECK(received.ok() && received.value().has_value());
+    if (received.ok() && received.value().has_value()) {
+      APPARCH_CHECK_EQ(received.value().value().status, 200);
+      APPARCH_CHECK_EQ(received.value().value().body, std::string("early-ok"));
+    }
+  }
+}
+
+APPARCH_TEST_CASE("HTTP/3 0-RTT replay rejection resets streams and retries in 1-RTT") {
+  if (!quic_tls_available()) return;
+  const std::string ticket_key = make_http3_ticket_key();
+  auto cache = std::make_shared<QuicEarlyDataReplayCache>();
+  std::int64_t now = 5000;
+
+  // Connection 1: full handshake obtains a 0-RTT ticket.
+  std::string session;
+  {
+    auto cr = QuicTlsSession::create(make_client_options(true));
+    auto sr = QuicTlsSession::create(make_early_http3_server_options(ticket_key, cache));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client_r = Http3TlsClient::create(std::move(cr).take());
+    auto server_r = Http3TlsServer::create(std::move(sr).take());
+    APPARCH_CHECK(client_r.ok() && server_r.ok());
+    if (!client_r.ok() || !server_r.ok()) return;
+    auto client = std::move(client_r).take();
+    auto server = std::move(server_r).take();
+    auto c0 = client.start(now);
+    APPARCH_CHECK(c0.ok());
+    if (!c0.ok()) return;
+    APPARCH_CHECK(pump_http3_handshake(now, client, server,
+                                       std::move(c0).take(), {}));
+    session = client.transport().resumption_session();
+    APPARCH_CHECK(!session.empty());
+  }
+  if (session.empty()) return;
+
+  // Connection 2: accepted 0-RTT request records the PSK identity in cache.
+  {
+    auto cr = QuicTlsSession::create(make_early_http3_client_options(session));
+    auto sr = QuicTlsSession::create(make_early_http3_server_options(ticket_key, cache));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client_r = Http3TlsClient::create(std::move(cr).take());
+    auto server_r = Http3TlsServer::create(std::move(sr).take());
+    APPARCH_CHECK(client_r.ok() && server_r.ok());
+    if (!client_r.ok() || !server_r.ok()) return;
+    auto client = std::move(client_r).take();
+    auto server = std::move(server_r).take();
+    Http3Request req;
+    req.authority = "localhost";
+    req.path = "/first";
+    auto early = client.submit_early(req, now);
+    APPARCH_CHECK(early.ok());
+    if (!early.ok()) return;
+    APPARCH_CHECK(pump_http3_handshake(now, client, server,
+                                       early.value().packets, {}));
+    APPARCH_CHECK(client.early_data_accepted());
+    APPARCH_CHECK_EQ(client.response_stream_id(early.value().stream_id),
+                     early.value().stream_id);
+  }
+
+  // Connection 3: replaying the same ticket rejects 0-RTT; HTTP/3 resets its
+  // streams and resends the request in 1-RTT, with a fresh control stream.
+  {
+    auto cr = QuicTlsSession::create(make_early_http3_client_options(session));
+    auto sr = QuicTlsSession::create(make_early_http3_server_options(ticket_key, cache));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client_r = Http3TlsClient::create(std::move(cr).take());
+    auto server_r = Http3TlsServer::create(std::move(sr).take());
+    APPARCH_CHECK(client_r.ok() && server_r.ok());
+    if (!client_r.ok() || !server_r.ok()) return;
+    auto client = std::move(client_r).take();
+    auto server = std::move(server_r).take();
+    Http3Request req;
+    req.authority = "localhost";
+    req.path = "/replayed";
+    auto early = client.submit_early(req, now);
+    APPARCH_CHECK(early.ok());
+    if (!early.ok()) return;
+    APPARCH_CHECK(pump_http3_handshake(now, client, server,
+                                       early.value().packets, {}));
+    APPARCH_CHECK(client.connected() && server.connected());
+    APPARCH_CHECK(!client.early_data_accepted());
+    APPARCH_CHECK(!server.early_data_accepted());
+    const std::uint64_t retry_id =
+        client.response_stream_id(early.value().stream_id);
+    APPARCH_CHECK(retry_id != early.value().stream_id);
+    APPARCH_CHECK_EQ(retry_id, std::uint64_t(8U));
+    APPARCH_CHECK_EQ(server.take_peer_settings().value().has_value(), true);
+
+    auto pending = server.pending_request_streams();
+    APPARCH_CHECK_EQ(pending.size(), std::size_t(1U));
+    if (pending.size() == 1U) {
+      APPARCH_CHECK_EQ(pending[0], retry_id);
+      auto got = server.take_request(pending[0]);
+      APPARCH_CHECK(got.ok() && got.value().has_value());
+      if (got.ok() && got.value().has_value()) {
+        APPARCH_CHECK_EQ(got.value().value().path, std::string("/replayed"));
+      }
+      auto resp = server.submit_response(pending[0], 203, "fallback-ok", {}, now);
+      APPARCH_CHECK(resp.ok());
+      if (resp.ok()) {
+        APPARCH_CHECK(pump_http3_handshake(now, client, server, {},
+                                           std::move(resp).take()));
+      }
+    }
+    auto received = client.take_response(retry_id);
+    APPARCH_CHECK(received.ok() && received.value().has_value());
+    if (received.ok() && received.value().has_value()) {
+      APPARCH_CHECK_EQ(received.value().value().status, 203);
+      APPARCH_CHECK_EQ(received.value().value().body, std::string("fallback-ok"));
+    }
+    APPARCH_CHECK(!client.take_response(early.value().stream_id).value().has_value());
+  }
+}

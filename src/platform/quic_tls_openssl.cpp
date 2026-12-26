@@ -356,6 +356,7 @@ struct QuicTlsEngine {
   std::uint64_t tls_early_r_seq = 0U;
   bool early_data_offered = false;  // client wrote 0-RTT data
   bool early_data_ok = false;       // server accepted 0-RTT for this handshake
+  bool early_dummy_fed = false;     // server fed minimal TLS early record
   std::string early_plain_written;  // client: TLS early record plaintext
   std::string early_stream_tx_data; // client: accumulated early stream 0 bytes
   bool early_stream_tx_fin = false;
@@ -369,6 +370,7 @@ struct QuicTlsEngine {
   };
   std::map<std::uint64_t, EarlyStreamRx> early_stream_rx;  // server stream bytes
   std::map<std::uint64_t, std::uint64_t> early_fed_offset;  // server fed to TLS
+  std::map<std::uint64_t, std::uint64_t> early_rx_cursor;   // server app RX
   std::map<std::uint64_t, std::uint64_t> early_stream_tx_offsets;  // client
   std::uint64_t largest_early_pn = 0U;
   bool early_phase_done = false;   // server finished SSL_read_early_data
@@ -1878,11 +1880,10 @@ struct QuicTlsEngine {
     }
   }
 
-  // Client: writes `data` through OpenSSL's TLS 1.3 early-data record layer
-  // (captured as plaintext by handle_ssl_write) and wraps the bytes into
-  // 0-RTT STREAM packets on stream 0.
-  Result<std::vector<std::string>> emit_zero_rtt_stream(std::string_view data,
-                                                        bool fin) {
+  // Client: emits 0-RTT STREAM packets on `stream_id` starting at `offset`.
+  Result<std::vector<std::string>> emit_early_stream_packets(
+      std::uint64_t stream_id, std::uint64_t offset, std::string_view data,
+      bool fin) {
     if (early_write_keys.key.size() != 16U || early_write_keys.iv.size() != 12U ||
         early_write_keys.hp.size() != 16U) {
       return Error(ErrorCode::kInvalidState,
@@ -1900,9 +1901,8 @@ struct QuicTlsEngine {
       QuicFrame frame;
       frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
                    kQuicStreamBitOff | kQuicStreamBitLen;
-      frame.stream_id = 0U;
-      frame.offset =
-          early_stream_tx_offset + static_cast<std::uint64_t>(consumed);
+      frame.stream_id = stream_id;
+      frame.offset = offset + static_cast<std::uint64_t>(consumed);
       frame.data.assign(data.substr(consumed, chunk));
       const bool last = consumed + chunk >= data.size();
       if (fin && last) {
@@ -1930,6 +1930,16 @@ struct QuicTlsEngine {
       consumed += chunk;
       if (data.empty()) break;
     }
+    return out;
+  }
+
+  // Client: writes `data` through OpenSSL's TLS 1.3 early-data record layer
+  // (captured as plaintext by handle_ssl_write) and wraps the bytes into
+  // 0-RTT STREAM packets on stream 0.
+  Result<std::vector<std::string>> emit_zero_rtt_stream(std::string_view data,
+                                                        bool fin) {
+    auto out = emit_early_stream_packets(0U, early_stream_tx_offset, data, fin);
+    if (!out.ok()) return out.error();
     early_stream_tx_offset += data.size();
     early_stream_tx_data.append(data);
     if (fin) early_stream_tx_fin = true;
@@ -1938,12 +1948,106 @@ struct QuicTlsEngine {
     return out;
   }
 
+  // Client: 0-RTT application stream (e.g. HTTP/3 control/QPACK/request
+  // streams) independent of the TLS early-data record channel on stream 0.
+  Result<std::vector<std::string>> emit_early_app_stream(std::uint64_t stream_id,
+                                                         std::string_view data,
+                                                         bool fin) {
+    const std::uint64_t offset = early_stream_tx_offsets[stream_id];
+    auto out = emit_early_stream_packets(stream_id, offset, data, fin);
+    if (!out.ok()) return out.error();
+    early_stream_tx_offsets[stream_id] = offset + data.size();
+    early_data_offered = true;
+    return out;
+  }
+
+  // Server: takes contiguous early bytes on `stream_id` starting at its read
+  // cursor. TLS-mode stream 0 shares the `early_fed_offset` cursor used when
+  // feeding early bytes into OpenSSL.
+  Result<std::string> take_early_stream(std::uint64_t stream_id) {
+    auto it = early_stream_rx.find(stream_id);
+    if (it == early_stream_rx.end()) {
+      return Error(ErrorCode::kNotFound, "QUIC TLS: no early stream");
+    }
+    auto& rx = it->second;
+    const std::uint64_t start = (!options.early_stream_transport && stream_id == 0U)
+                                    ? early_fed_offset[0U]
+                                    : early_rx_cursor[stream_id];
+    std::string out;
+    while (rx.bytes.count(start + out.size()) != 0U) {
+      out.push_back(rx.bytes[start + static_cast<std::uint64_t>(out.size())]);
+    }
+    for (std::size_t i = 0U; i < out.size(); ++i) {
+      rx.bytes.erase(start + static_cast<std::uint64_t>(i));
+    }
+    if (!options.early_stream_transport && stream_id == 0U) {
+      early_fed_offset[0U] = start + out.size();
+    } else {
+      early_rx_cursor[stream_id] = start + out.size();
+      if (rx.fin && rx.bytes.empty()) early_stream_rx.erase(it);
+    }
+    return out;
+  }
+
+  std::vector<std::uint64_t> early_stream_ids() const {
+    std::vector<std::uint64_t> out;
+    for (const auto& entry : early_stream_rx) {
+      const std::uint64_t start =
+          (!options.early_stream_transport && entry.first == 0U)
+              ? (early_fed_offset.count(0U) != 0U ? early_fed_offset.at(0U) : 0U)
+              : (early_rx_cursor.count(entry.first) != 0U
+                     ? early_rx_cursor.at(entry.first)
+                     : 0U);
+      if (entry.second.bytes.count(start) != 0U ||
+          (entry.second.fin && entry.second.bytes.empty())) {
+        out.push_back(entry.first);
+      }
+    }
+    return out;
+  }
+
+  // Server: appends one TLS 1.3 early-data record (encrypted with the client
+  // early traffic key) into in_bio for OpenSSL's SSL_read_early_data().
+  Result<void> feed_tls_early_record(std::string_view plain) {
+    if (tls_early_r_key.size() != 16U || tls_early_r_iv.size() != 12U) {
+      return {};
+    }
+    std::string pt(plain);
+    pt.push_back(static_cast<char>(0x17U));  // inner type: application data
+    const auto ct_len =
+        static_cast<std::uint16_t>(pt.size() + kQuicAeadTagSize);
+    std::string hdr = {static_cast<char>(0x17U), static_cast<char>(0x03U),
+                       static_cast<char>(0x03U),
+                       static_cast<char>(ct_len >> 8U),
+                       static_cast<char>(ct_len & 0xFFU)};
+    auto ct = quic_aes128_gcm_encrypt(
+        tls_early_r_key,
+        make_tls_record_nonce(tls_early_r_iv, tls_early_r_seq), hdr, pt);
+    if (!ct.ok()) {
+      key_derive_failed = true;
+      return ct.error();
+    }
+    ++tls_early_r_seq;
+    in_bio.append(hdr);
+    in_bio.append(ct.value());
+    return {};
+  }
+
   // Server: wraps contiguous early-data bytes from stream 0 into TLS early
   // data records (encrypted with the client early traffic key) so OpenSSL's
-  // SSL_read_early_data() can consume them.
+  // SSL_read_early_data() can consume them. In early_stream_transport mode,
+  // stream 0 belongs to the application so only one minimal TLS early record
+  // is synthesized to advance OpenSSL's early-data phase.
   void feed_early_data_to_tls() {
     if (!early_data_ok || tls_early_r_key.size() != 16U ||
         tls_early_r_iv.size() != 12U) {
+      return;
+    }
+    if (options.early_stream_transport) {
+      if (!early_dummy_fed) {
+        early_dummy_fed = true;
+        (void)feed_tls_early_record(std::string_view("\0", 1U));
+      }
       return;
     }
     auto it = early_stream_rx.find(0U);
@@ -1958,24 +2062,7 @@ struct QuicTlsEngine {
     while (off < chunk.size()) {
       const std::size_t n =
           std::min(chunk.size() - off, kTlsMaxPlaintextRecord);
-      std::string pt = chunk.substr(off, n);
-      pt.push_back(static_cast<char>(0x17U));  // inner type: application data
-      const auto ct_len =
-          static_cast<std::uint16_t>(pt.size() + kQuicAeadTagSize);
-      std::string hdr = {static_cast<char>(0x17U), static_cast<char>(0x03U),
-                         static_cast<char>(0x03U),
-                         static_cast<char>(ct_len >> 8U),
-                         static_cast<char>(ct_len & 0xFFU)};
-      auto ct = quic_aes128_gcm_encrypt(
-          tls_early_r_key,
-          make_tls_record_nonce(tls_early_r_iv, tls_early_r_seq), hdr, pt);
-      if (!ct.ok()) {
-        key_derive_failed = true;
-        return;
-      }
-      ++tls_early_r_seq;
-      in_bio.append(hdr);
-      in_bio.append(ct.value());
+      (void)feed_tls_early_record(chunk.substr(off, n));
       off += n;
     }
   }
@@ -2105,10 +2192,16 @@ struct QuicTlsEngine {
         one_rtt->seed_stream_tx_offset(entry.first, entry.second);
       }
     } else if (status == SSL_EARLY_DATA_REJECTED && early_data_offered) {
-      auto sent = one_rtt->send_stream(0U, early_stream_tx_data,
-                                       early_stream_tx_fin, now_ms);
-      if (!sent.ok()) return sent.error();
-      for (auto& pkt : sent.value()) out->push_back(std::move(pkt));
+      if (!early_stream_tx_data.empty() || early_stream_tx_fin) {
+        auto sent = one_rtt->send_stream(0U, early_stream_tx_data,
+                                         early_stream_tx_fin, now_ms);
+        if (!sent.ok()) return sent.error();
+        for (auto& pkt : sent.value()) out->push_back(std::move(pkt));
+      }
+      // Application 0-RTT streams (`send_early_stream`) are retried by the
+      // application layer (e.g. Http3TlsClient resets its HTTP/3 state and
+      // resends control/QPACK/request streams in 1-RTT, RFC 9001 section
+      // 4.6.2); TLS only seeds accepted stream offsets above.
     }
     return {};
   }
@@ -2641,6 +2734,50 @@ bool QuicTlsSession::early_data_accepted() const noexcept {
          impl_->engine.connected_flag &&
          SSL_get_early_data_status(impl_->engine.ssl) ==
              SSL_EARLY_DATA_ACCEPTED;
+}
+
+bool QuicTlsSession::early_data_ready() const noexcept {
+  return impl_ && !impl_->engine.options.is_server &&
+         !impl_->engine.options.resumption_session.empty() &&
+         !impl_->engine.connected_flag && !impl_->engine.closed_flag &&
+         !impl_->engine.failed;
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::send_early_stream(
+    std::uint64_t stream_id, std::string_view data, bool fin,
+    std::int64_t now_ms) {
+  (void)now_ms;
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (eng.options.is_server) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC TLS: 0-RTT early streams are client-only");
+  }
+  if (!eng.started) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC TLS: call start() before send_early_stream()");
+  }
+  if (eng.connected_flag || eng.closed_flag || eng.failed) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC TLS: handshake already complete or closed");
+  }
+  if (eng.options.resumption_session.empty()) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC TLS: 0-RTT early streams require resumption_session");
+  }
+  if (data.empty() && !fin) return std::vector<std::string>{};
+  return eng.emit_early_app_stream(stream_id, data, fin);
+}
+
+foundation::Result<std::string> QuicTlsSession::read_early_stream(
+    std::uint64_t stream_id) {
+  if (!impl_) return invalid_error("session not created");
+  return impl_->engine.take_early_stream(stream_id);
+}
+
+std::vector<std::uint64_t> QuicTlsSession::early_streams() const noexcept {
+  return impl_ ? impl_->engine.early_stream_ids()
+               : std::vector<std::uint64_t>{};
 }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::close(

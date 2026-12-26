@@ -107,6 +107,30 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::send_early_data(
 
 bool QuicTlsSession::early_data_accepted() const noexcept { return false; }
 
+bool QuicTlsSession::early_data_ready() const noexcept { return false; }
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::send_early_stream(
+    std::uint64_t stream_id, std::string_view data, bool fin,
+    std::int64_t now_ms) {
+  (void)stream_id;
+  (void)data;
+  (void)fin;
+  (void)now_ms;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+foundation::Result<std::string> QuicTlsSession::read_early_stream(
+    std::uint64_t stream_id) {
+  (void)stream_id;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+std::vector<std::uint64_t> QuicTlsSession::early_streams() const noexcept {
+  return {};
+}
+
 foundation::Result<std::vector<std::string>> QuicTlsSession::close(
     std::uint64_t error_code, std::string_view reason, bool application_close) {
   (void)error_code;

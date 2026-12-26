@@ -201,6 +201,11 @@ class Http3Session final {
                                                 std::int64_t now_ms = -1);
 
   // Takes a completed response (HEADERS + DATA) for `stream_id`, if any.
+  // Sets the next client bidirectional stream ID (multiple of 4). Used when
+  // resetting HTTP/3 state after rejected 0-RTT to avoid reusing early stream
+  // IDs on the 1-RTT connection (RFC 9001 section 4.6.2).
+  void set_next_bidi_stream_id(std::uint64_t stream_id) noexcept;
+
   foundation::Result<std::optional<Http3Response>> take_response(
       std::uint64_t stream_id);
 

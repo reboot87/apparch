@@ -14,6 +14,9 @@
 // with `receive()` and call `retransmit(now_ms)` periodically for PTO / loss
 // recovery. Once TLS is connected, the HTTP/3 control and QPACK streams are
 // opened automatically and `submit()` / `submit_response()` become available.
+// With a resumable TLS session that permits early data, `submit_early()` sends
+// control/QPACK/request streams in 0-RTT; if 0-RTT is rejected the request is
+// automatically retried on a fresh 1-RTT stream (RFC 9114 section 7.2.6).
 //
 // Public headers expose no OpenSSL types and compile under every TLS backend.
 // When `QuicTlsSession` is a non-OpenSSL stub, `start()`/`receive()` fail with
@@ -32,6 +35,13 @@
 #include "platform/quic_tls.hpp"
 
 namespace apparch::platform {
+
+// Result of an HTTP/3 0-RTT submit: the stream ID that carried the early
+// request and the Initial + 0-RTT datagrams to deliver to the server.
+struct Http3EarlySubmit {
+  std::uint64_t stream_id = 0U;
+  std::vector<std::string> packets;
+};
 
 // Caller-driven encrypted HTTP/3 client over QuicTlsSession.
 class Http3TlsClient final {
@@ -62,6 +72,20 @@ class Http3TlsClient final {
   // client bidirectional stream. Requires connected() == true.
   foundation::Result<std::vector<std::string>> submit(
       const Http3Request& request, std::int64_t now_ms = -1);
+
+  // Sends an HTTP/3 request in 0-RTT using a resumption ticket that advertised
+  // early data (transport().resumption_session() must be populated before
+  // start()). Starts the handshake if needed and returns the 0-RTT stream ID
+  // plus ClientHello Initial and 0-RTT control/QPACK/request packets. If 0-RTT
+  // is rejected by the server, the request is retried on a 1-RTT stream once
+  // the handshake completes. Call response_stream_id(result.stream_id) to find
+  // the stream carrying the response, and take_response() on that ID once
+  // connected().
+  foundation::Result<Http3EarlySubmit> submit_early(
+      const Http3Request& request, std::int64_t now_ms = -1);
+  bool early_data_ready() const noexcept;
+  bool early_data_accepted() const noexcept;
+  std::uint64_t response_stream_id(std::uint64_t early_stream_id) const noexcept;
 
   foundation::Result<std::optional<Http3Response>> take_response(
       std::uint64_t stream_id);
@@ -134,6 +158,7 @@ class Http3TlsServer final {
   bool connected() const noexcept;
   bool closed() const noexcept;
   bool peer_closed() const noexcept;
+  bool early_data_accepted() const noexcept;
 
   QuicTlsSession& transport() noexcept;
   const QuicTlsSession& transport() const noexcept;

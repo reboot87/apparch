@@ -23,8 +23,13 @@
 // Version Negotiation (servers answer unsupported versions with a Version
 // Negotiation packet; clients abandon the attempt or discard invalid replies).
 //
-// Boundaries: TLS_AES_128_GCM_SHA256 only; no 0-RTT / packet coalescing on
-// send (receive handles coalesced long-header packets and a trailing
+// Supports RFC 9001 section 4.6 0-RTT early data: TLS early-data records on
+// stream 0 (`send_early_data`), QUIC application 0-RTT streams
+// (`send_early_stream` / `read_early_stream` for HTTP/3 over 0-RTT), server
+// anti-replay via `QuicEarlyDataReplayCache`, and 1-RTT fallback on rejection.
+//
+// Boundaries: TLS_AES_128_GCM_SHA256 only; no packet coalescing on send
+// (receive handles coalesced long-header packets and a trailing
 // short-header packet); CRYPTO and 1-RTT ACK/loss state are tracked per
 // encryption level with simple PTO backoff for handshake CRYPTO retransmission
 // (not full RFC 9002 PTO for Initial/Handshake spaces).
@@ -138,6 +143,12 @@ struct QuicTlsOptions {
   std::uint32_t max_early_data = 0;
   // Server: shared anti-replay cache for 0-RTT (required to accept early data).
   std::shared_ptr<QuicEarlyDataReplayCache> early_data_replay_cache;
+  // When true, 0-RTT STREAM bytes carry application streams (e.g. HTTP/3
+  // control/QPACK/request streams) via send_early_stream() / read_early_stream()
+  // instead of TLS early-data records on stream 0. The server feeds a minimal
+  // TLS early record to advance OpenSSL and leaves stream 0 for the application;
+  // accepted 0-RTT streams are seeded into the 1-RTT QuicConnection.
+  bool early_stream_transport = false;
 };
 
 // Caller-driven TLS 1.3 + QUIC handshake and 1-RTT stream session.
@@ -221,6 +232,23 @@ class QuicTlsSession final {
   foundation::Result<std::vector<std::string>> send_early_data(
       std::string_view data, bool fin = false, std::int64_t now_ms = -1);
   bool early_data_accepted() const noexcept;
+  // Client: true when a resumption ticket is loaded and 0-RTT may be offered.
+  bool early_data_ready() const noexcept;
+
+  // Client 0-RTT application streams (RFC 9001 section 4.6 / RFC 9114 section
+  // 7.2.6). Requires start() (or submit_early() on Http3TlsClient) so 0-RTT
+  // keys are derived. Emits STREAM frames in 0-RTT packets on `stream_id`,
+  // independent of the TLS early-data record channel used by send_early_data().
+  // When early data is rejected, accepted/seed offsets continue in 1-RTT and
+  // rejected bytes are retransmitted on the same stream ID in 1-RTT.
+  foundation::Result<std::vector<std::string>> send_early_stream(
+      std::uint64_t stream_id, std::string_view data, bool fin = false,
+      std::int64_t now_ms = -1);
+  // Server: takes contiguous received early bytes on `stream_id` (empties the
+  // stream buffer); returns kNotFound when no such early stream exists.
+  foundation::Result<std::string> read_early_stream(std::uint64_t stream_id);
+  // Stream IDs with buffered contiguous early bytes ready to read.
+  std::vector<std::uint64_t> early_streams() const noexcept;
 
   // Closes the session with CONNECTION_CLOSE (transport 0x1C or application
   // 0x1D on 1-RTT when established, otherwise on active handshake levels).
