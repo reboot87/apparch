@@ -30,6 +30,13 @@
 // section 5.8 Retry Integrity Tag); the handshake driver in `quic_tls.hpp`
 // emits and validates them.
 //
+// 1-RTT CRYPTO frames (RFC 9001 section 4.1.1 / 4.6) are supported for
+// post-handshake TLS messages such as NewSessionTicket via send_crypto() and
+// take_crypto(). 0-RTT packets themselves are emitted/decrypted by
+// `quic_tls.hpp`; callers seed the shared packet number space and early
+// stream offsets into `QuicConnection` with note_early_packet_number(),
+// seed_stream_tx_offset() and seed_stream_rx().
+//
 // Boundaries: `QuicConnection` itself does not run a TLS 1.3 handshake (use
 // `quic_tls.hpp` for TLS 1.3 over QUIC CRYPTO), no packet coalescing, no ECN or
 // BBRv2, no multi-path scheduling; stream-count limits (MAX_STREAMS) are
@@ -291,6 +298,10 @@ struct QuicConnectionOptions {
   std::uint64_t max_stream_data_bidi_local = 0;
   std::uint64_t max_stream_data_bidi_remote = 0;
   std::uint64_t max_stream_data_uni = 0;
+  // First 1-RTT packet number. 0-RTT and 1-RTT share one packet number space
+  // (RFC 9000 section 12.3), so a client that sent N 0-RTT packets starts its
+  // 1-RTT QuicConnection at packet number N.
+  std::uint64_t initial_packet_number = 0U;
 };
 
 // Read-only snapshot of RFC 9000 section 4 flow-control state.
@@ -366,6 +377,27 @@ class QuicConnection final {
       std::string_view data);
   // Takes received DATAGRAM payloads in arrival order.
   foundation::Result<std::vector<std::string>> take_datagrams();
+
+  // RFC 9001 section 4.1.1 / 4.6: 1-RTT CRYPTO stream used for post-handshake
+  // TLS messages (e.g. NewSessionTicket). send_crypto() emits protected packets
+  // carrying CRYPTO frames (retransmitted on PTO until acknowledged);
+  // take_crypto() returns newly reassembled contiguous peer CRYPTO bytes
+  // (empty string when none are ready).
+  foundation::Result<std::vector<std::string>> send_crypto(
+      std::string_view data, std::int64_t now_ms = -1);
+  foundation::Result<std::string> take_crypto();
+
+  // 0-RTT early-data helpers: 0-RTT and 1-RTT share the application data
+  // packet number space (RFC 9000 section 12.3), so received 0-RTT packet
+  // numbers are recorded for 1-RTT ACK generation. Early stream bytes received
+  // in 0-RTT packets are seeded into the stream RX state (flow-control checked)
+  // and a client that sent early bytes on a stream seeds its TX offset so
+  // subsequent 1-RTT data continues at the right offset.
+  void note_early_packet_number(std::uint64_t packet_number);
+  void seed_stream_tx_offset(std::uint64_t stream_id, std::uint64_t offset);
+  foundation::Result<void> seed_stream_rx(std::uint64_t stream_id,
+                                          std::uint64_t offset,
+                                          std::string_view data, bool fin);
 
   // RFC 9000 section 9: switches the outgoing Destination Connection ID and
   // emits a PATH_CHALLENGE to validate the new path. The peer answers with a

@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -220,6 +221,24 @@ APPARCH_TEST_CASE("QuicTlsSession reports kNotConfigured without OpenSSL TLS bac
   APPARCH_CHECK(!ku.ok());
   APPARCH_CHECK(ku.error().code ==
                 static_cast<std::uint32_t>(apparch::foundation::ErrorCode::kNotConfigured));
+  APPARCH_CHECK(empty_session.resumption_session().empty());
+  APPARCH_CHECK(!empty_session.session_resumed());
+  APPARCH_CHECK(!empty_session.early_data_accepted());
+  auto early = empty_session.send_early_data("x", false, 1000);
+  APPARCH_CHECK(!early.ok());
+  APPARCH_CHECK(early.error().code ==
+                static_cast<std::uint32_t>(apparch::foundation::ErrorCode::kNotConfigured));
+}
+
+APPARCH_TEST_CASE("QuicEarlyDataReplayCache records first use and rejects replays") {
+  QuicEarlyDataReplayCache cache;
+  APPARCH_CHECK(!cache.check_and_record("ticket-1"));
+  APPARCH_CHECK(cache.check_and_record("ticket-1"));
+  APPARCH_CHECK(!cache.check_and_record("ticket-2"));
+  APPARCH_CHECK_EQ(cache.size(), std::size_t(2U));
+  APPARCH_CHECK(cache.check_and_record(""));  // empty identity is a replay
+  cache.clear();
+  APPARCH_CHECK_EQ(cache.size(), std::size_t(0U));
 }
 
 APPARCH_TEST_CASE("QuicTlsSession runs real TLS 1.3 handshake, ALPN and 1-RTT streams") {
@@ -1283,4 +1302,278 @@ APPARCH_TEST_CASE("QuicTlsSession Retry address validation end-to-end") {
       }
     }
   }
+}
+
+APPARCH_TEST_CASE("QuicTlsSession resumes TLS 1.3 sessions via NewSessionTicket") {
+  if (!quic_tls_available()) return;
+  using apparch::foundation::ErrorCode;
+  std::string ticket_key(48, '\0');
+  for (std::size_t i = 0; i < 48U; ++i) {
+    ticket_key[i] = static_cast<char>(0x20U + i);
+  }
+  auto make_server = [&](const std::string& key) {
+    QuicTlsOptions so = make_server_options();
+    so.session_tickets = 1;
+    so.session_ticket_key = key;
+    return so;
+  };
+
+  // Invalid ticket key length and malformed resumption_session rejected.
+  {
+    auto bad = make_server_options();
+    bad.session_tickets = 1;
+    bad.session_ticket_key = "short";
+    auto r = QuicTlsSession::create(bad);
+    APPARCH_CHECK(!r.ok());
+    if (!r.ok()) {
+      APPARCH_CHECK(r.error().code ==
+                    static_cast<std::uint32_t>(ErrorCode::kInvalidArgument));
+    }
+    auto co = make_client_options();
+    co.resumption_session = "not-a-session";
+    auto cr = QuicTlsSession::create(co);
+    APPARCH_CHECK(!cr.ok());
+    if (!cr.ok()) {
+      APPARCH_CHECK(cr.error().code ==
+                    static_cast<std::uint32_t>(ErrorCode::kInvalidArgument));
+    }
+  }
+
+  // First connection: full handshake issues a NewSessionTicket.
+  std::string session;
+  {
+    auto cr = QuicTlsSession::create(make_client_options());
+    auto sr = QuicTlsSession::create(make_server(ticket_key));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    APPARCH_CHECK(pump_handshake(client, server, 1000));
+    APPARCH_CHECK(!client.session_resumed());
+    session = client.resumption_session();
+    APPARCH_CHECK(!session.empty());
+  }
+
+  // Resumed handshake on a fresh server instance sharing the ticket key.
+  {
+    auto co = make_client_options();
+    co.resumption_session = session;
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(make_server(ticket_key));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    APPARCH_CHECK(pump_handshake(client, server, 2000));
+    APPARCH_CHECK(client.connected() && server.connected());
+    APPARCH_CHECK(client.session_resumed());
+    APPARCH_CHECK_EQ(client.alpn(), std::string("h3"));
+    APPARCH_CHECK(!client.resumption_session().empty());
+    auto sent = client.send_stream(0U, "resumed-data", true, 3000);
+    APPARCH_CHECK(sent.ok());
+    if (sent.ok()) {
+      for (const auto& p : sent.value()) {
+        auto rr = server.receive(p, 3005);
+        APPARCH_CHECK(rr.ok());
+      }
+      std::string got;
+      for (int i = 0; i < 4; ++i) {
+        auto rd = server.read_stream(0U);
+        if (rd.ok()) got.append(rd.value().data);
+      }
+      APPARCH_CHECK_EQ(got, std::string("resumed-data"));
+    }
+  }
+
+  // A server with a different ticket key cannot decrypt the ticket and falls
+  // back to a full handshake.
+  {
+    std::string other_key(48, '\0');
+    for (std::size_t i = 0; i < 48U; ++i) {
+      other_key[i] = static_cast<char>(0x60U + i);
+    }
+    auto co = make_client_options();
+    co.resumption_session = session;
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(make_server(other_key));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    APPARCH_CHECK(pump_handshake(client, server, 4000));
+    APPARCH_CHECK(client.connected() && server.connected());
+    APPARCH_CHECK(!client.session_resumed());
+  }
+}
+
+APPARCH_TEST_CASE("QuicTlsSession 0-RTT early data, replay rejection and 1-RTT fallback") {
+  if (!quic_tls_available()) return;
+  using apparch::foundation::ErrorCode;
+  std::string ticket_key(48, '\0');
+  for (std::size_t i = 0; i < 48U; ++i) {
+    ticket_key[i] = static_cast<char>(0x30U + i);
+  }
+  auto cache = std::make_shared<QuicEarlyDataReplayCache>();
+  auto make_server = [&](std::shared_ptr<QuicEarlyDataReplayCache> c) {
+    QuicTlsOptions so = make_server_options();
+    so.session_tickets = 1;
+    so.session_ticket_key = ticket_key;
+    so.max_early_data = 4096U;
+    so.early_data_replay_cache = std::move(c);
+    return so;
+  };
+
+  // Connection 1: full handshake obtains a ticket advertising 0-RTT.
+  std::string session;
+  {
+    auto cr = QuicTlsSession::create(make_client_options());
+    auto sr = QuicTlsSession::create(make_server(cache));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    APPARCH_CHECK(pump_handshake(client, server, 1000));
+    session = client.resumption_session();
+    APPARCH_CHECK(!session.empty());
+  }
+
+  // send_early_data requires start() and a resumption_session.
+  {
+    auto co = make_client_options();
+    co.resumption_session = session;
+    auto cr = QuicTlsSession::create(co);
+    APPARCH_CHECK(cr.ok());
+    if (!cr.ok()) return;
+    auto client = std::move(cr).take();
+    auto before_start = client.send_early_data("x", false, 1000);
+    APPARCH_CHECK(!before_start.ok());
+    if (!before_start.ok()) {
+      APPARCH_CHECK(before_start.error().code ==
+                    static_cast<std::uint32_t>(ErrorCode::kInvalidState));
+    }
+    auto plain_cr = QuicTlsSession::create(make_client_options());
+    APPARCH_CHECK(plain_cr.ok());
+    if (plain_cr.ok()) {
+      auto plain_client = std::move(plain_cr).take();
+      APPARCH_CHECK(plain_client.start(1000).ok());
+      auto no_session = plain_client.send_early_data("x", false, 1001);
+      APPARCH_CHECK(!no_session.ok());
+    }
+  }
+
+  // Connection 2: 0-RTT accepted; early data on stream 0 then 1-RTT data.
+  std::string session2;
+  {
+    auto co = make_client_options();
+    co.resumption_session = session;
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(make_server(cache));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    auto c0 = client.start(2000);
+    APPARCH_CHECK(c0.ok());
+    if (!c0.ok()) return;
+    auto early = client.send_early_data("early-hello", false, 2001);
+    APPARCH_CHECK(early.ok());
+    if (!early.ok()) return;
+    APPARCH_CHECK(!early.value().empty());
+    for (const auto& pkt : early.value()) {
+      APPARCH_CHECK(!pkt.empty());
+      // Long header with type 0x01 (0-RTT): first byte 0xD0..0xD3.
+      APPARCH_CHECK_EQ(static_cast<unsigned char>(pkt[0] & 0xF0U), 0xD0U);
+    }
+    std::vector<std::string> to_server = c0.value();
+    for (const auto& p : early.value()) to_server.push_back(p);
+    APPARCH_CHECK(pump_connected(client, server, to_server, {}, 2010));
+    APPARCH_CHECK(client.connected() && server.connected());
+    APPARCH_CHECK(client.session_resumed());
+    APPARCH_CHECK(client.early_data_accepted());
+    std::string got;
+    for (int i = 0; i < 4; ++i) {
+      auto rd = server.read_stream(0U);
+      if (rd.ok()) got.append(rd.value().data);
+    }
+    APPARCH_CHECK_EQ(got, std::string("early-hello"));
+    session2 = client.resumption_session();
+    APPARCH_CHECK(!session2.empty());
+
+    auto more = client.send_stream(0U, "-later", true, 3000);
+    APPARCH_CHECK(more.ok());
+    if (more.ok()) {
+      for (const auto& p : more.value()) {
+        auto rr = server.receive(p, 3005);
+        APPARCH_CHECK(rr.ok());
+      }
+      std::string tail;
+      for (int i = 0; i < 4; ++i) {
+        auto rd = server.read_stream(0U);
+        if (rd.ok()) tail.append(rd.value().data);
+      }
+      APPARCH_CHECK_EQ(tail, std::string("-later"));
+    }
+  }
+
+  // Connection 3: replaying the same ticket with the same cache rejects 0-RTT;
+  // the client resends the early bytes as 1-RTT STREAM data.
+  {
+    auto co = make_client_options();
+    co.resumption_session = session;
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(make_server(cache));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    auto c0 = client.start(4000);
+    APPARCH_CHECK(c0.ok());
+    if (!c0.ok()) return;
+    auto early = client.send_early_data("replay-data", false, 4001);
+    APPARCH_CHECK(early.ok());
+    if (!early.ok()) return;
+    std::vector<std::string> to_server = c0.value();
+    for (const auto& p : early.value()) to_server.push_back(p);
+    APPARCH_CHECK(pump_connected(client, server, to_server, {}, 4010));
+    APPARCH_CHECK(client.connected() && server.connected());
+    APPARCH_CHECK(client.session_resumed());
+    APPARCH_CHECK(!client.early_data_accepted());
+    std::string got;
+    for (int i = 0; i < 8; ++i) {
+      auto rd = server.read_stream(0U);
+      if (rd.ok()) got.append(rd.value().data);
+    }
+    APPARCH_CHECK_EQ(got, std::string("replay-data"));
+  }
+
+  // Connection 4: no replay cache configured -> server rejects 0-RTT.
+  {
+    auto co = make_client_options();
+    co.resumption_session = session2;
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(make_server(nullptr));
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    auto c0 = client.start(5000);
+    APPARCH_CHECK(c0.ok());
+    if (!c0.ok()) return;
+    auto early = client.send_early_data("no-cache", false, 5001);
+    APPARCH_CHECK(early.ok());
+    if (!early.ok()) return;
+    std::vector<std::string> to_server = c0.value();
+    for (const auto& p : early.value()) to_server.push_back(p);
+    APPARCH_CHECK(pump_connected(client, server, to_server, {}, 5010));
+    APPARCH_CHECK(client.connected() && server.connected());
+    APPARCH_CHECK(client.session_resumed());
+    APPARCH_CHECK(!client.early_data_accepted());
+    std::string got;
+    for (int i = 0; i < 8; ++i) {
+      auto rd = server.read_stream(0U);
+      if (rd.ok()) got.append(rd.value().data);
+    }
+    APPARCH_CHECK_EQ(got, std::string("no-cache"));
+  }
+  APPARCH_CHECK(cache->size() >= 1U);
 }

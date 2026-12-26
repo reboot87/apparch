@@ -2064,3 +2064,129 @@ APPARCH_TEST_CASE("QUIC Version Negotiation packet codec roundtrip and validatio
   truncated.push_back('x');
   APPARCH_CHECK(!quic_decode_version_negotiation(truncated).ok());
 }
+
+APPARCH_TEST_CASE("QUIC 1-RTT CRYPTO stream and 0-RTT stream/packet-number seeding") {
+  const QuicKeys c2s = make_keys(0x11U);
+  const QuicKeys s2c = make_keys(0x91U);
+  auto client_r = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto server_r = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  // take_crypto() is empty until CRYPTO bytes arrive.
+  auto none = server.take_crypto();
+  APPARCH_CHECK(none.ok() && none.value().empty());
+
+  // Out-of-order 1-RTT CRYPTO reassembly: second chunk arrives first.
+  auto c1 = client.send_crypto("abc");
+  auto c2 = client.send_crypto("def");
+  APPARCH_CHECK(c1.ok() && c2.ok());
+  if (!c1.ok() || !c2.ok()) return;
+  APPARCH_CHECK_EQ(c1.value().size(), std::size_t(1U));
+  APPARCH_CHECK_EQ(c2.value().size(), std::size_t(1U));
+  APPARCH_CHECK(server.receive_packet(c2.value().front(), 100).ok());
+  auto early = server.take_crypto();
+  APPARCH_CHECK(early.ok() && early.value().empty());
+  APPARCH_CHECK(server.receive_packet(c1.value().front(), 105).ok());
+  auto assembled = server.take_crypto();
+  APPARCH_CHECK(assembled.ok());
+  if (assembled.ok()) APPARCH_CHECK_EQ(assembled.value(), std::string("abcdef"));
+  auto drained = server.take_crypto();
+  APPARCH_CHECK(drained.ok() && drained.value().empty());
+
+  // Unacknowledged CRYPTO frames are retransmitted on PTO.
+  auto retrans_src = client.send_crypto("retry-crypto", 1500);
+  APPARCH_CHECK(retrans_src.ok());
+  if (!retrans_src.ok()) return;
+  const std::int64_t pto_wait = client.congestion_stats().pto_ms;
+  APPARCH_CHECK(pto_wait > 0);
+  auto too_soon = client.retransmit(1500 + pto_wait - 1);
+  APPARCH_CHECK(too_soon.ok() && too_soon.value().empty());
+  auto pto = client.retransmit(1500 + pto_wait);
+  APPARCH_CHECK(pto.ok());
+  if (pto.ok()) {
+    APPARCH_CHECK(!pto.value().empty());
+    for (const auto& pkt : pto.value()) {
+      auto r = server.receive_packet(pkt, 1500 + pto_wait + 5);
+      APPARCH_CHECK(r.ok());
+    }
+  }
+  auto got_retry = server.take_crypto();
+  APPARCH_CHECK(got_retry.ok());
+  if (got_retry.ok()) APPARCH_CHECK_EQ(got_retry.value(), std::string("retry-crypto"));
+
+  // Received 0-RTT packet numbers are acknowledged in 1-RTT ACKs (shared PN space).
+  server.note_early_packet_number(0U);
+  server.note_early_packet_number(1U);
+  auto ack = server.take_ack();
+  APPARCH_CHECK(ack.ok() && ack.value().has_value());
+  if (ack.ok() && ack.value().has_value()) {
+    auto dec = quic_unprotect(s2c, *ack.value(), std::string("client-scid").size(), 0U);
+    APPARCH_CHECK(dec.ok());
+    if (dec.ok()) {
+      auto frames = quic_decode_frames(dec.value().payload);
+      APPARCH_CHECK(frames.ok());
+      bool saw_early0 = false;
+      bool saw_early1 = false;
+      if (frames.ok()) {
+        for (const auto& f : frames.value()) {
+          if (f.type == static_cast<std::uint64_t>(QuicFrameType::kAck)) {
+            for (const auto& range : f.ack_ranges) {
+              const std::uint64_t low =
+                  range.largest >= range.ack_range_length
+                      ? range.largest - range.ack_range_length
+                      : 0U;
+              if (low == 0U) saw_early0 = true;
+              if (low <= 1U && range.largest >= 1U) saw_early1 = true;
+            }
+          }
+        }
+      }
+      APPARCH_CHECK(saw_early0);
+      APPARCH_CHECK(saw_early1);
+    }
+  }
+
+  // Client 1-RTT connection can start its packet number space after 0-RTT.
+  QuicConnectionOptions co = make_peer_options(true, c2s, s2c);
+  co.initial_packet_number = 3U;
+  auto c3_r = QuicConnection::create(co);
+  APPARCH_CHECK(c3_r.ok());
+  if (!c3_r.ok()) return;
+  auto c3 = std::move(c3_r).take();
+  APPARCH_CHECK_EQ(c3.next_packet_number(), std::uint64_t(3U));
+  // Early stream data seeding: server receives early bytes on stream 0 and the
+  // client continues TX after the early offset.
+  auto seeded = server.seed_stream_rx(0U, 0U, "early-", false);
+  APPARCH_CHECK(seeded.ok());
+  c3.seed_stream_tx_offset(0U, 6U);
+  auto more = c3.send_stream(0U, "tail", true, 2100);
+  APPARCH_CHECK(more.ok());
+  if (more.ok()) {
+    for (const auto& pkt : more.value()) {
+      auto r = server.receive_packet(pkt, 2110);
+      APPARCH_CHECK(r.ok());
+    }
+  }
+  std::string got_stream;
+  for (int i = 0; i < 4; ++i) {
+    auto rd = server.read_stream(0U);
+    if (rd.ok()) got_stream.append(rd.value().data);
+  }
+  APPARCH_CHECK_EQ(got_stream, std::string("early-tail"));
+
+  // seed_stream_rx enforces the advertised per-stream receive limit.
+  QuicConnectionOptions small = make_peer_options(false, c2s, s2c);
+  small.max_stream_data = 4U;
+  small.max_stream_data_bidi_local = 0U;
+  small.max_stream_data_bidi_remote = 0U;
+  small.max_stream_data_uni = 0U;
+  auto ssmall_r = QuicConnection::create(small);
+  APPARCH_CHECK(ssmall_r.ok());
+  if (ssmall_r.ok()) {
+    auto ssmall = std::move(ssmall_r).take();
+    APPARCH_CHECK(!ssmall.seed_stream_rx(0U, 0U, "12345", false).ok());
+  }
+}

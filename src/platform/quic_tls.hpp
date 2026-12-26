@@ -32,9 +32,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "foundation/core/result.hpp"
@@ -75,6 +77,22 @@ foundation::Result<std::string> quic_encode_transport_parameters(
 foundation::Result<QuicTransportParameters> quic_decode_transport_parameters(
     std::string_view encoded);
 
+// Thread-safe server-side anti-replay cache for 0-RTT early data (RFC 9001
+// section 5.6). Share one instance across server sessions that use the same
+// `session_ticket_key`; `check_and_record()` returns false the first time a
+// ticket identity is seen and true for replays. A server accepts 0-RTT only
+// when a cache is supplied and `check_and_record()` returns false.
+class QuicEarlyDataReplayCache {
+ public:
+  bool check_and_record(std::string_view ticket_id);
+  void clear();
+  std::size_t size() const;
+
+ private:
+  mutable std::mutex mutex_;
+  std::unordered_set<std::string> seen_;
+};
+
 struct QuicTlsOptions {
   bool is_server = false;
   // Client: Initial Destination Connection ID (0x1..0x14 bytes; an 8-byte
@@ -104,6 +122,22 @@ struct QuicTlsOptions {
   // repeat the token in subsequent Initial packets. An Initial carrying an
   // invalid token is closed with INVALID_TOKEN (0x0B).
   bool require_address_validation = false;
+  // Server: number of TLS 1.3 NewSessionTicket messages to issue after the
+  // handshake, carried in 1-RTT CRYPTO frames (0 disables session resumption).
+  int session_tickets = 0;
+  // Server: optional 48-byte session ticket key (name[16] || hmac[16] ||
+  // aes[16]) shared across server instances so tickets issued by one session
+  // can be resumed on another. Empty uses OpenSSL's per-SSL_CTX random key.
+  std::string session_ticket_key;
+  // Client: DER-encoded SSL_SESSION captured via resumption_session() from an
+  // earlier connection; enables TLS 1.3 PSK resumption and, when the ticket
+  // advertised early data, 0-RTT.
+  std::string resumption_session;
+  // Server: maximum 0-RTT early data bytes advertised in tickets (0 disables
+  // 0-RTT). Acceptance additionally requires early_data_replay_cache.
+  std::uint32_t max_early_data = 0;
+  // Server: shared anti-replay cache for 0-RTT (required to accept early data).
+  std::shared_ptr<QuicEarlyDataReplayCache> early_data_replay_cache;
 };
 
 // Caller-driven TLS 1.3 + QUIC handshake and 1-RTT stream session.
@@ -172,6 +206,21 @@ class QuicTlsSession final {
   foundation::Result<std::vector<std::string>> send_datagram(
       std::string_view data);
   foundation::Result<std::vector<std::string>> take_datagrams();
+
+  // TLS 1.3 session resumption (RFC 8446 / RFC 9001 section 4.6). The server
+  // issues NewSessionTicket messages (options.session_tickets > 0) as 1-RTT
+  // CRYPTO frames; the client captures the resulting session and can pass it
+  // to a later session via QuicTlsOptions::resumption_session.
+  std::string resumption_session() const;
+  bool session_resumed() const noexcept;
+  // Client 0-RTT: sends early application data on stream 0 in 0-RTT packets
+  // before the handshake completes (requires a resumption_session whose ticket
+  // advertised early data and options.max_early_data on the server). If the
+  // server rejects early data, the same bytes are retransmitted on stream 0 as
+  // 1-RTT STREAM data once the handshake completes.
+  foundation::Result<std::vector<std::string>> send_early_data(
+      std::string_view data, bool fin = false, std::int64_t now_ms = -1);
+  bool early_data_accepted() const noexcept;
 
   // Closes the session with CONNECTION_CLOSE (transport 0x1C or application
   // 0x1D on 1-RTT when established, otherwise on active handshake levels).

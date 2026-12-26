@@ -710,6 +710,11 @@ struct QuicConnection::Impl {
   std::vector<SentControl> unacked_control;
   std::map<std::uint64_t, std::uint64_t> pending_ack_pns;
   std::vector<QuicFrame> pending_control;
+  // 1-RTT CRYPTO stream (post-handshake TLS messages such as NewSessionTicket).
+  std::map<std::uint64_t, char> rx_crypto;
+  std::uint64_t rx_crypto_cursor = 0U;
+  std::string rx_crypto_ready;
+  std::uint64_t tx_crypto_offset = 0U;
   std::map<std::uint64_t, std::deque<PendingStream>> pending_stream;
   std::map<std::uint64_t, std::uint64_t> last_stream_blocked_sent;
   std::optional<std::uint64_t> last_data_blocked_sent;
@@ -944,6 +949,7 @@ struct QuicConnection::Impl {
     issued_cids.emplace(0U, IssuedCid{options.scid, false});
     peer_cids.push_back(PeerCid{0U, options.dcid, {}});
     last_rx_dcid_len = options.scid.size();
+    next_pn = options.initial_packet_number;
   }
 
   std::int64_t effective_now(std::int64_t now_ms) const {
@@ -1789,6 +1795,25 @@ struct QuicConnection::Impl {
         static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId)) {
       return handle_retire_connection_id(frame);
     }
+    if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kCrypto)) {
+      // RFC 9001 section 4.1.1: 1-RTT CRYPTO stream (e.g. NewSessionTicket).
+      constexpr std::uint64_t kMaxCryptoBytes = 1ULL << 20;
+      if (frame.offset > kMaxCryptoBytes ||
+          frame.data.size() > kMaxCryptoBytes - frame.offset) {
+        return Error(ErrorCode::kFormat, "QUIC: CRYPTO offset out of range");
+      }
+      for (std::size_t i = 0U; i < frame.data.size(); ++i) {
+        const std::uint64_t pos = frame.offset + static_cast<std::uint64_t>(i);
+        if (pos < rx_crypto_cursor) continue;
+        rx_crypto.emplace(pos, frame.data[i]);
+      }
+      while (rx_crypto.count(rx_crypto_cursor) != 0U) {
+        rx_crypto_ready.push_back(rx_crypto[rx_crypto_cursor]);
+        rx_crypto.erase(rx_crypto_cursor);
+        ++rx_crypto_cursor;
+      }
+      return {};
+    }
     if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kDatagram) ||
         frame.type ==
             static_cast<std::uint64_t>(QuicFrameType::kDatagramNoLength)) {
@@ -2152,9 +2177,30 @@ Result<std::size_t> QuicConnection::receive_packet(std::string_view packet,
   if (decoded.value().packet_number > s.largest_received_pn) {
     s.largest_received_pn = decoded.value().packet_number;
   }
-  s.pending_ack_pns[decoded.value().packet_number] = 1U;
   auto frames = quic_decode_frames(decoded.value().payload);
   if (!frames) return frames.error();
+  // RFC 9000 section 13.2.1: only ack-eliciting packets trigger an ACK;
+  // pure ACK / PADDING / CONNECTION_CLOSE packets must not be acknowledged
+  // (otherwise two endpoints ACK each other's ACKs forever).
+  {
+    const auto kPadding = static_cast<std::uint64_t>(QuicFrameType::kPadding);
+    const auto kAck = static_cast<std::uint64_t>(QuicFrameType::kAck);
+    const auto kAckEcn = static_cast<std::uint64_t>(QuicFrameType::kAckEcn);
+    const auto kClose =
+        static_cast<std::uint64_t>(QuicFrameType::kConnectionClose);
+    bool ack_eliciting = false;
+    for (const auto& frame : frames.value()) {
+      if (frame.type != kPadding && frame.type != kAck &&
+          frame.type != kAckEcn && frame.type != kClose &&
+          frame.type != kClose + 1U) {
+        ack_eliciting = true;
+        break;
+      }
+    }
+    if (ack_eliciting) {
+      s.pending_ack_pns[decoded.value().packet_number] = 1U;
+    }
+  }
   const std::int64_t ts = s.effective_now(now_ms);
   s.note_activity(now_ms);
   for (const auto& frame : frames.value()) {
@@ -2345,6 +2391,101 @@ Result<std::vector<std::string>> QuicConnection::take_datagrams() {
     impl_->received_datagrams.pop_front();
   }
   return out;
+}
+
+Result<std::vector<std::string>> QuicConnection::send_crypto(
+    std::string_view data, std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.effective_now(now_ms);
+  std::vector<std::string> out;
+  const std::size_t budget =
+      s.options.max_packet_payload > 96U ? s.options.max_packet_payload - 96U
+                                         : 1U;
+  std::size_t consumed = 0U;
+  while (consumed < data.size()) {
+    const std::size_t chunk = std::min(data.size() - consumed, budget);
+    QuicFrame frame;
+    frame.type = static_cast<std::uint64_t>(QuicFrameType::kCrypto);
+    frame.offset = s.tx_crypto_offset + static_cast<std::uint64_t>(consumed);
+    frame.data.assign(data.substr(consumed, chunk));
+    auto emitted = s.emit_control_packet({frame});
+    if (!emitted) return emitted.error();
+    Impl::SentControl sent;
+    sent.packet_number = emitted.value().second;
+    sent.frames.push_back(frame);
+    sent.sent_at_ms = ts;
+    s.unacked_control.push_back(std::move(sent));
+    out.push_back(std::move(emitted.value().first));
+    consumed += chunk;
+  }
+  s.tx_crypto_offset += static_cast<std::uint64_t>(data.size());
+  return out;
+}
+
+Result<std::string> QuicConnection::take_crypto() {
+  if (!impl_) {
+    return Error(ErrorCode::kInvalidState, "QUIC: no connection");
+  }
+  std::string out;
+  out.swap(impl_->rx_crypto_ready);
+  return out;
+}
+
+void QuicConnection::note_early_packet_number(std::uint64_t packet_number) {
+  if (!impl_) return;
+  auto& s = *impl_;
+  if (packet_number > s.largest_received_pn) {
+    s.largest_received_pn = packet_number;
+  }
+  s.pending_ack_pns[packet_number] = 1U;
+}
+
+void QuicConnection::seed_stream_tx_offset(std::uint64_t stream_id,
+                                           std::uint64_t offset) {
+  if (!impl_) return;
+  impl_->tx[stream_id].offset = offset;
+}
+
+Result<void> QuicConnection::seed_stream_rx(std::uint64_t stream_id,
+                                            std::uint64_t offset,
+                                            std::string_view data, bool fin) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (data.size() > 0U && offset > (1ULL << 62)) {
+    return Error(ErrorCode::kFormat, "QUIC: STREAM offset out of range");
+  }
+  Impl::StreamRx& state = s.get_rx(stream_id);
+  const std::uint64_t end_offset =
+      offset + static_cast<std::uint64_t>(data.size());
+  if (end_offset > state.rx_limit) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: FLOW_CONTROL_ERROR on early stream data");
+  }
+  std::uint64_t new_unique = 0U;
+  for (std::size_t i = 0U; i < data.size(); ++i) {
+    const std::uint64_t pos = offset + static_cast<std::uint64_t>(i);
+    if (state.bytes.count(pos) == 0U) ++new_unique;
+  }
+  if (new_unique > s.rx_max_data || s.bytes_received > s.rx_max_data - new_unique) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: FLOW_CONTROL_ERROR on early connection data");
+  }
+  for (std::size_t i = 0U; i < data.size(); ++i) {
+    const std::uint64_t pos = offset + static_cast<std::uint64_t>(i);
+    if (state.bytes.count(pos) == 0U) {
+      state.bytes[pos] = data[i];
+      ++state.received;
+      ++s.bytes_received;
+    }
+  }
+  if (fin) state.fin = true;
+  return {};
 }
 
 Result<std::optional<std::string>> QuicConnection::on_peer_address_change() {

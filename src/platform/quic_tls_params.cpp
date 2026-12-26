@@ -217,4 +217,21 @@ foundation::Result<QuicTransportParameters> quic_decode_transport_parameters(
   return out;
 }
 
+bool QuicEarlyDataReplayCache::check_and_record(std::string_view ticket_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (ticket_id.empty()) return true;
+  std::string key(ticket_id);
+  return !seen_.insert(std::move(key)).second;
+}
+
+void QuicEarlyDataReplayCache::clear() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  seen_.clear();
+}
+
+std::size_t QuicEarlyDataReplayCache::size() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return seen_.size();
+}
+
 }  // namespace apparch::platform

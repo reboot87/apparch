@@ -24,8 +24,11 @@
 #endif
 
 #include <openssl/bio.h>
+#include <openssl/core_names.h>
 #include <openssl/evp.h>
 #include <openssl/err.h>
+#include <openssl/hmac.h>
+#include <openssl/params.h>
 #include <openssl/opensslv.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
@@ -180,6 +183,69 @@ std::string make_tls_record_nonce(const std::string& iv, std::uint64_t seq) {
   return nonce;
 }
 
+// Extracts the first PSK identity from a TLS 1.3 ClientHello handshake message
+// (used on the server to check the 0-RTT replay cache before OpenSSL accepts
+// early data).
+bool parse_client_hello_psk_identity(std::string_view msg,
+                                     std::string* identity) {
+  if (msg.size() < 4U || static_cast<unsigned char>(msg[0]) != 0x01U) {
+    return false;
+  }
+  const std::size_t body_len =
+      (static_cast<std::size_t>(static_cast<unsigned char>(msg[1])) << 16) |
+      (static_cast<std::size_t>(static_cast<unsigned char>(msg[2])) << 8) |
+      static_cast<std::size_t>(static_cast<unsigned char>(msg[3]));
+  if (msg.size() < 4U + body_len) return false;
+  const std::string_view b = msg.substr(4U, body_len);
+  std::size_t pos = 2U + 32U;  // legacy_version + random
+  if (b.size() < pos + 1U) return false;
+  const std::size_t sid_len = static_cast<unsigned char>(b[pos++]);
+  if (b.size() < pos + sid_len + 2U) return false;
+  pos += sid_len;
+  const std::size_t cs_len =
+      (static_cast<std::size_t>(static_cast<unsigned char>(b[pos])) << 8) |
+      static_cast<std::size_t>(static_cast<unsigned char>(b[pos + 1U]));
+  pos += 2U;
+  if (b.size() < pos + cs_len + 1U) return false;
+  pos += cs_len;
+  const std::size_t cm_len = static_cast<unsigned char>(b[pos++]);
+  if (b.size() < pos + cm_len + 2U) return false;
+  pos += cm_len;
+  const std::size_t ext_total =
+      (static_cast<std::size_t>(static_cast<unsigned char>(b[pos])) << 8) |
+      static_cast<std::size_t>(static_cast<unsigned char>(b[pos + 1U]));
+  pos += 2U;
+  if (b.size() < pos + ext_total) return false;
+  const std::size_t ext_end = pos + ext_total;
+  while (pos + 4U <= ext_end) {
+    const std::size_t type =
+        (static_cast<std::size_t>(static_cast<unsigned char>(b[pos])) << 8) |
+        static_cast<std::size_t>(static_cast<unsigned char>(b[pos + 1U]));
+    const std::size_t len =
+        (static_cast<std::size_t>(static_cast<unsigned char>(b[pos + 2U])) << 8) |
+        static_cast<std::size_t>(static_cast<unsigned char>(b[pos + 3U]));
+    pos += 4U;
+    if (pos + len > ext_end) return false;
+    if (type == 41U) {  // pre_shared_key
+      if (len < 2U) return false;
+      const std::size_t ids_len =
+          (static_cast<std::size_t>(static_cast<unsigned char>(b[pos])) << 8) |
+          static_cast<std::size_t>(static_cast<unsigned char>(b[pos + 1U]));
+      std::size_t p = pos + 2U;
+      if (ids_len < 2U || p + ids_len > pos + len) return false;
+      const std::size_t id_len =
+          (static_cast<std::size_t>(static_cast<unsigned char>(b[p])) << 8) |
+          static_cast<std::size_t>(static_cast<unsigned char>(b[p + 1U]));
+      p += 2U;
+      if (id_len == 0U || p + id_len > pos + len) return false;
+      identity->assign(b.substr(p, id_len));
+      return true;
+    }
+    pos += len;
+  }
+  return false;
+}
+
 bool ack_covers_pn(const QuicFrame& frame, std::uint64_t pn) {
   for (const QuicAckRange& r : frame.ack_ranges) {
     const std::uint64_t hi = r.largest;
@@ -272,6 +338,45 @@ struct QuicTlsEngine {
   std::string tp_error;
 
   std::string one_rtt_read_secret, one_rtt_write_secret;
+  // TLS 1.3 application (1-RTT) record protection for post-handshake messages
+  // carried in 1-RTT CRYPTO frames (NewSessionTicket).
+  std::string app_w_key, app_w_iv, app_r_key, app_r_iv;
+  std::uint64_t app_w_seq = 0U;
+  std::uint64_t app_r_seq = 0U;
+  std::string crypto1_tx;
+  std::string resumption_session;  // DER-encoded SSL_SESSION from NST
+  int tickets_sent = 0;
+  // 0-RTT early data state.
+  std::string early_w_secret;       // client CLIENT_EARLY_TRAFFIC_SECRET
+  QuicKeys early_write_keys;        // client QUIC 0-RTT packet keys
+  std::string tls_early_w_key, tls_early_w_iv;
+  std::uint64_t tls_early_w_seq = 0U;
+  QuicKeys early_read_keys;         // server QUIC 0-RTT packet keys
+  std::string tls_early_r_key, tls_early_r_iv;
+  std::uint64_t tls_early_r_seq = 0U;
+  bool early_data_offered = false;  // client wrote 0-RTT data
+  bool early_data_ok = false;       // server accepted 0-RTT for this handshake
+  std::string early_plain_written;  // client: TLS early record plaintext
+  std::string early_stream_tx_data; // client: accumulated early stream 0 bytes
+  bool early_stream_tx_fin = false;
+  std::uint64_t early_stream_tx_offset = 0U;
+  std::uint64_t early_next_pn = 0U;
+  std::vector<std::uint64_t> early_pns_received;  // server received 0-RTT PNs
+  std::vector<std::string> pending_zero_rtt;      // buffered raw 0-RTT packets
+  struct EarlyStreamRx {
+    std::map<std::uint64_t, char> bytes;
+    bool fin = false;
+  };
+  std::map<std::uint64_t, EarlyStreamRx> early_stream_rx;  // server stream bytes
+  std::map<std::uint64_t, std::uint64_t> early_fed_offset;  // server fed to TLS
+  std::map<std::uint64_t, std::uint64_t> early_stream_tx_offsets;  // client
+  std::uint64_t largest_early_pn = 0U;
+  bool early_phase_done = false;   // server finished SSL_read_early_data
+  bool early_end_synthesized = false;
+  bool ch_checked = false;         // server parsed ClientHello PSK identity
+  std::string ch_bytes;
+  std::uint64_t ch_next_offset = 0U;
+  bool early_applied = false;      // 0-RTT state applied to one_rtt
   std::string last_error;
   bool key_derive_failed = false;
   bool failed = false;
@@ -488,15 +593,149 @@ struct QuicTlsEngine {
     const bool rtt_read_label =
         label == (eng->options.is_server ? "CLIENT_TRAFFIC_SECRET_0"
                                          : "SERVER_TRAFFIC_SECRET_0");
+    const bool early_label = label == "CLIENT_EARLY_TRAFFIC_SECRET";
     if (hs_write_label) {
       store_quic_and_record(secret, true);
     } else if (hs_read_label) {
       store_quic_and_record(secret, false);
     } else if (rtt_write_label) {
       eng->one_rtt_write_secret = secret;
+      auto k = derive_tls_record_material(secret, 16U);
+      auto iv = derive_tls_record_material(secret, 12U);
+      if (!k.ok() || !iv.ok()) {
+        eng->key_derive_failed = true;
+        return;
+      }
+      eng->app_w_key = std::move(k).take();
+      eng->app_w_iv = std::move(iv).take();
+      eng->app_w_seq = 0U;
     } else if (rtt_read_label) {
       eng->one_rtt_read_secret = secret;
+      auto k = derive_tls_record_material(secret, 16U);
+      auto iv = derive_tls_record_material(secret, 12U);
+      if (!k.ok() || !iv.ok()) {
+        eng->key_derive_failed = true;
+        return;
+      }
+      eng->app_r_key = std::move(k).take();
+      eng->app_r_iv = std::move(iv).take();
+      eng->app_r_seq = 0U;
+    } else if (early_label) {
+      auto qkeys = derive_quic_keys(secret);
+      auto rkey = derive_tls_record_material(secret, 16U);
+      auto riv = derive_tls_record_material(secret, 12U);
+      if (!qkeys.ok() || !rkey.ok() || !riv.ok()) {
+        eng->key_derive_failed = true;
+        return;
+      }
+      if (!eng->options.is_server) {
+        eng->early_write_keys = std::move(qkeys).take();
+        eng->tls_early_w_key = std::move(rkey).take();
+        eng->tls_early_w_iv = std::move(riv).take();
+        eng->tls_early_w_seq = 0U;
+        eng->early_w_secret = secret;
+      } else {
+        eng->early_read_keys = std::move(qkeys).take();
+        eng->tls_early_r_key = std::move(rkey).take();
+        eng->tls_early_r_iv = std::move(riv).take();
+        eng->tls_early_r_seq = 0U;
+      }
     }
+  }
+
+  // Session ticket key callback using the shared 48-byte ticket key
+  // (name[16] || hmac_key[16] || aes_key[16]) so tickets issued by one server
+  // session can be resumed by another (RFC 5077 / RFC 8446).
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+  static int ticket_key_cb(SSL* ssl, unsigned char key_name[16],
+                           unsigned char iv[EVP_MAX_IV_LENGTH],
+                           EVP_CIPHER_CTX* ctx, EVP_MAC_CTX* hctx, int enc) {
+    auto* eng =
+        static_cast<QuicTlsEngine*>(SSL_get_ex_data(ssl, ex_data_index()));
+    if (eng == nullptr || eng->options.session_ticket_key.size() != 48U) {
+      return 0;
+    }
+    const std::string& k = eng->options.session_ticket_key;
+    const auto* aes_key =
+        reinterpret_cast<const unsigned char*>(k.data() + 32U);
+    char* hmac_key = const_cast<char*>(k.data() + 16U);
+    OSSL_PARAM params[3];
+    params[0] = OSSL_PARAM_construct_octet_string(OSSL_MAC_PARAM_KEY, hmac_key,
+                                                  16U);
+    params[1] = OSSL_PARAM_construct_utf8_string(
+        OSSL_MAC_PARAM_DIGEST, const_cast<char*>("SHA256"), 0);
+    params[2] = OSSL_PARAM_construct_end();
+    if (enc == 1) {
+      if (RAND_bytes(iv, 16) <= 0) return -1;
+      std::memcpy(key_name, k.data(), 16U);
+      if (EVP_EncryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr, aes_key, iv) !=
+          1) {
+        return -1;
+      }
+      if (EVP_MAC_CTX_set_params(hctx, params) != 1) return -1;
+      return 1;
+    }
+    if (std::memcmp(key_name, k.data(), 16U) != 0) return 0;
+    if (EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr, aes_key, iv) !=
+        1) {
+      return -1;
+    }
+    if (EVP_MAC_CTX_set_params(hctx, params) != 1) return -1;
+    return 1;
+  }
+#else
+  static int ticket_key_cb(SSL* ssl, unsigned char key_name[16],
+                           unsigned char iv[EVP_MAX_IV_LENGTH],
+                           EVP_CIPHER_CTX* ctx, HMAC_CTX* hctx, int enc) {
+    auto* eng =
+        static_cast<QuicTlsEngine*>(SSL_get_ex_data(ssl, ex_data_index()));
+    if (eng == nullptr || eng->options.session_ticket_key.size() != 48U) {
+      return 0;
+    }
+    const std::string& k = eng->options.session_ticket_key;
+    const auto* aes_key =
+        reinterpret_cast<const unsigned char*>(k.data() + 32U);
+    const auto* hmac_key =
+        reinterpret_cast<const unsigned char*>(k.data() + 16U);
+    if (enc == 1) {
+      if (RAND_bytes(iv, 16) <= 0) return -1;
+      std::memcpy(key_name, k.data(), 16U);
+      if (EVP_EncryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr, aes_key, iv) !=
+          1) {
+        return -1;
+      }
+      if (HMAC_Init_ex(hctx, hmac_key, 16, EVP_sha256(), nullptr) != 1) {
+        return -1;
+      }
+      return 1;
+    }
+    if (std::memcmp(key_name, k.data(), 16U) != 0) return 0;
+    if (EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr, aes_key, iv) !=
+        1) {
+      return -1;
+    }
+    if (HMAC_Init_ex(hctx, hmac_key, 16, EVP_sha256(), nullptr) != 1) {
+      return -1;
+    }
+    return 1;
+  }
+#endif
+
+  // Captures the client-side SSL_SESSION from a NewSessionTicket (RFC 8446
+  // section 4.6.1) as DER bytes for resumption on a later connection.
+  static int new_session_cb(SSL* ssl, SSL_SESSION* session) {
+    auto* eng = static_cast<QuicTlsEngine*>(SSL_get_ex_data(ssl, ex_data_index()));
+    if (eng != nullptr && !eng->options.is_server && session != nullptr) {
+      unsigned char* der = nullptr;
+      const int len = i2d_SSL_SESSION(session, &der);
+      if (len > 0 && der != nullptr) {
+        eng->resumption_session.assign(
+            reinterpret_cast<const char*>(der), static_cast<std::size_t>(len));
+      }
+      if (der != nullptr) OPENSSL_free(der);
+    }
+    if (session != nullptr) SSL_SESSION_free(session);
+    return 1;  // ownership taken
   }
 
   // ---- TLS record <-> QUIC CRYPTO bridge ----
@@ -519,19 +758,32 @@ struct QuicTlsEngine {
       if (type == 0x16U) {
         levels[0].crypto_tx.append(body);
       } else if (type == 0x17U) {
-        if (tls_w_key.empty()) {
-          fail("encrypted handshake record before write secret");
+        // OpenSSL switches from handshake to application (1-RTT) keys after
+        // Finished, and to early-data keys when writing 0-RTT records; try
+        // each generation in order (AEAD authentication rejects wrong keys).
+        std::string plain;
+        int key_kind = -1;  // 0 = handshake, 1 = application, 2 = early data
+        auto try_decrypt = [&](const std::string& key, const std::string& iv,
+                               std::uint64_t seq, int kind) -> bool {
+          if (key.size() != 16U || iv.size() != 12U) return false;
+          auto dec = quic_aes128_gcm_decrypt(
+              key, make_tls_record_nonce(iv, seq), hdr, body);
+          if (!dec.ok()) return false;
+          plain = std::move(dec).take();
+          key_kind = kind;
+          return true;
+        };
+        if (try_decrypt(tls_w_key, tls_w_iv, tls_w_seq, 0)) {
+          ++tls_w_seq;
+        } else if (try_decrypt(app_w_key, app_w_iv, app_w_seq, 1)) {
+          ++app_w_seq;
+        } else if (try_decrypt(tls_early_w_key, tls_early_w_iv, tls_early_w_seq,
+                               2)) {
+          ++tls_early_w_seq;
+        } else {
+          fail("failed to decrypt own TLS record");
           return false;
         }
-        auto dec = quic_aes128_gcm_decrypt(tls_w_key,
-                                           make_tls_record_nonce(tls_w_iv, tls_w_seq),
-                                           hdr, body);
-        ++tls_w_seq;
-        if (!dec.ok()) {
-          fail("failed to decrypt own TLS record: " + dec.error().message);
-          return false;
-        }
-        std::string plain = std::move(dec).take();
         while (!plain.empty() && plain.back() == '\0') plain.pop_back();
         if (plain.empty()) {
           fail("empty TLS record inner content");
@@ -540,7 +792,18 @@ struct QuicTlsEngine {
         const auto inner_type = static_cast<unsigned char>(plain.back());
         plain.pop_back();
         if (inner_type == 0x16U) {
-          levels[1].crypto_tx.append(plain);
+          if (key_kind == 1) {
+            crypto1_tx.append(plain);  // post-handshake (NewSessionTicket)
+          } else if (key_kind == 2) {
+            // RFC 9001 section 4.6.3: EndOfEarlyData is not used in QUIC; the
+            // server synthesizes it locally for its TLS state machine.
+          } else {
+            levels[1].crypto_tx.append(plain);
+          }
+        } else if (inner_type == 0x17U) {
+          if (key_kind == 2) {
+            early_plain_written.append(plain);
+          }
         } else if (inner_type == 0x15U) {
           fail("OpenSSL emitted a TLS alert during QUIC handshake");
           return false;
@@ -745,12 +1008,49 @@ struct QuicTlsEngine {
     if (SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256") != 1) {
       return tls_error("failed to set TLS 1.3 cipher suites");
     }
-    SSL_CTX_set_num_tickets(ctx, 0);  // no post-handshake NewSessionTicket CRYPTO
+    // Tickets are issued explicitly after the handshake as 1-RTT CRYPTO frames
+    // so the application record keys are active when OpenSSL writes them.
+    SSL_CTX_set_num_tickets(ctx, 0);
     SSL_CTX_set_keylog_callback(ctx, keylog_cb);
+    SSL_CTX_sess_set_new_cb(ctx, new_session_cb);
+    if (options.is_server) {
+      if (!options.session_ticket_key.empty()) {
+        if (options.session_ticket_key.size() != 48U) {
+          return invalid_error("session_ticket_key must be 48 bytes");
+        }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+        if (SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx, ticket_key_cb) != 1) {
+          return tls_error("failed to set session ticket key callback");
+        }
+#else
+        if (SSL_CTX_set_tlsext_ticket_key_cb(ctx, ticket_key_cb) != 1) {
+          return tls_error("failed to set session ticket key callback");
+        }
+#endif
+      }
+      if (options.max_early_data > 0U) {
+        if (SSL_CTX_set_max_early_data(ctx, options.max_early_data) != 1) {
+          return tls_error("failed to set max early data");
+        }
+        // Anti-replay is enforced by QuicEarlyDataReplayCache across server
+        // sessions sharing the ticket key; OpenSSL's internal anti-replay
+        // would make tickets single-use stateful (like SSL_OP_NO_TICKET).
+        SSL_CTX_set_options(ctx, SSL_OP_NO_ANTI_REPLAY);
+      }
+    } else {
+      // Clients allow early data up to the limit advertised by the ticket.
+      SSL_CTX_set_max_early_data(ctx, 0xffffffffU);
+      // Client session cache mode is required for new_session_cb to receive
+      // the SSL_SESSION from post-handshake NewSessionTicket messages.
+      SSL_CTX_set_session_cache_mode(
+          ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+    }
 
+    // QUIC transport parameters (extension 57) are exchanged in every
+    // handshake, including PSK resumption (RFC 9000 section 7.4), so the
+    // extension must not be ignored on resumption.
     unsigned int ext_flags = SSL_EXT_CLIENT_HELLO |
-                             SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS |
-                             SSL_EXT_IGNORE_ON_RESUMPTION;
+                             SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS;
     if (SSL_CTX_add_custom_ext(ctx, static_cast<unsigned int>(kQuicTpExtensionType),
                                ext_flags, ext_add_cb, ext_free_cb, this,
                                ext_parse_cb, this) != 1) {
@@ -807,6 +1107,13 @@ struct QuicTlsEngine {
     ssl = SSL_new(ctx);
     if (ssl == nullptr) return tls_error("SSL_new failed");
     SSL_set_ex_data(ssl, ex_data_index(), this);
+    if (options.is_server && options.max_early_data > 0U) {
+      // SSL_new does not inherit the context max_early_data into the SSL
+      // object; without this the issued ticket advertises 0 early data bytes.
+      if (SSL_set_max_early_data(ssl, options.max_early_data) != 1) {
+        return tls_error("failed to set SSL max early data");
+      }
+    }
     SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
 
     BIO_METHOD* method = bio_method();
@@ -816,6 +1123,19 @@ struct QuicTlsEngine {
     BIO_set_data(bio, this);
     BIO_set_init(bio, 1);
     SSL_set_bio(ssl, bio, bio);  // ssl owns bio
+
+    if (!options.is_server && !options.resumption_session.empty()) {
+      const auto* p = reinterpret_cast<const unsigned char*>(
+          options.resumption_session.data());
+      SSL_SESSION* sess = d2i_SSL_SESSION(
+          nullptr, &p, static_cast<long>(options.resumption_session.size()));
+      if (sess == nullptr) {
+        return invalid_error("resumption_session is not a valid SSL_SESSION");
+      }
+      const int set_ok = SSL_set_session(ssl, sess);
+      SSL_SESSION_free(sess);
+      if (set_ok != 1) return tls_error("SSL_set_session failed");
+    }
 
     if (!options.is_server && !options.tls.server_name.empty()) {
       const std::string name = options.tls.server_name;
@@ -972,6 +1292,78 @@ struct QuicTlsEngine {
     }
   }
 
+  // ---- Post-handshake TLS (1-RTT CRYPTO: NewSessionTicket) ----
+
+  void maybe_issue_session_ticket() {
+    if (!options.is_server || !connected_flag || ssl == nullptr || failed) {
+      return;
+    }
+    if (options.session_tickets <= 0 || tickets_sent >= options.session_tickets) {
+      return;
+    }
+    if (options.max_early_data > 0U) {
+      // A rejected 0-RTT attempt lowered the per-SSL limit; newly issued
+      // tickets are fresh identities and carry the configured early-data limit.
+      SSL_set_max_early_data(ssl, options.max_early_data);
+    }
+    if (SSL_new_session_ticket(ssl) == 1) {
+      ++tickets_sent;
+      // OpenSSL queues the NewSessionTicket; driving the state machine flushes
+      // it into the BIO as a 1-RTT application-key record.
+      SSL_do_handshake(ssl);
+    }
+  }
+
+  Result<void> flush_crypto1(std::vector<std::string>* out) {
+    if (crypto1_tx.empty() || !one_rtt) return {};
+    auto emitted = one_rtt->send_crypto(crypto1_tx);
+    if (!emitted.ok()) return emitted.error();
+    crypto1_tx.clear();
+    for (auto& pkt : emitted.value()) out->push_back(std::move(pkt));
+    return {};
+  }
+
+  // Wraps reassembled 1-RTT CRYPTO bytes into a TLS 1.3 record encrypted with
+  // the peer's application write key and drives OpenSSL to process the
+  // post-handshake message (e.g. NewSessionTicket).
+  Result<void> pump_post_handshake(std::int64_t now_ms) {
+    (void)now_ms;
+    if (!connected_flag || failed || !one_rtt) return {};
+    auto crypto = one_rtt->take_crypto();
+    if (!crypto.ok()) return crypto.error();
+    if (crypto.value().empty()) return {};
+    if (app_r_key.size() != 16U || app_r_iv.size() != 12U) {
+      return format_error("1-RTT CRYPTO received before application read keys");
+    }
+    std::string pt = crypto.value();
+    pt.push_back(static_cast<char>(0x16U));  // inner content type: handshake
+    const auto ct_len =
+        static_cast<std::uint16_t>(pt.size() + kQuicAeadTagSize);
+    std::string hdr = {static_cast<char>(0x17U), static_cast<char>(0x03U),
+                       static_cast<char>(0x03U),
+                       static_cast<char>(ct_len >> 8U),
+                       static_cast<char>(ct_len & 0xFFU)};
+    auto ct = quic_aes128_gcm_encrypt(
+        app_r_key, make_tls_record_nonce(app_r_iv, app_r_seq), hdr, pt);
+    if (!ct.ok()) return ct.error();
+    ++app_r_seq;
+    in_bio.append(hdr);
+    in_bio.append(ct.value());
+    for (int iter = 0; iter < 8; ++iter) {
+      unsigned char buf[256];
+      const int r = SSL_read(ssl, buf, static_cast<int>(sizeof(buf)));
+      if (r > 0) continue;  // TLS-level application data is unused in QUIC
+      const int err = SSL_get_error(ssl, r);
+      if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ||
+          err == SSL_ERROR_ZERO_RETURN) {
+        break;
+      }
+      fail("post-handshake TLS processing failed: " + ssl_error_text());
+      return tls_error(last_error);
+    }
+    return {};
+  }
+
   // ---- TLS state machine ----
 
   Result<void> verify_peer_pins() {
@@ -1044,10 +1436,33 @@ struct QuicTlsEngine {
     if (connected_flag) return {};
 
     for (int iter = 0; iter < 32; ++iter) {
+      maybe_check_client_hello();
       flush_crypto_to_tls();
       if (key_derive_failed) {
         fail("failed to derive QUIC keys from TLS traffic secret");
         return tls_error(last_error);
+      }
+      if (options.is_server && options.max_early_data > 0U && !early_phase_done) {
+        // RFC 9001 section 4.6: drive the server through SSL_read_early_data so
+        // OpenSSL accepts 0-RTT and emits the early_data extension in EE.
+        for (int k = 0; k < 16; ++k) {
+          unsigned char ebuf[4096];
+          std::size_t readbytes = 0U;
+          const int er =
+              SSL_read_early_data(ssl, ebuf, sizeof(ebuf), &readbytes);
+          if (er == SSL_READ_EARLY_DATA_SUCCESS) continue;
+          if (er == SSL_READ_EARLY_DATA_FINISH) {
+            early_phase_done = true;
+            break;
+          }
+          const int err = SSL_get_error(ssl, er);
+          if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            return {};  // waiting for early data / handshake input
+          }
+          fail("early data handshake failed: " + ssl_error_text());
+          return tls_error(last_error);
+        }
+        if (!early_phase_done) return {};
       }
       const int r = options.is_server ? SSL_accept(ssl) : SSL_connect(ssl);
       if (r == 1) {
@@ -1121,6 +1536,8 @@ struct QuicTlsEngine {
     qo.peer_max_datagram_frame_size = peer_tp->max_datagram_frame_size;
     qo.active_connection_id_limit =
         std::max<std::uint64_t>(2U, peer_tp->active_connection_id_limit);
+    // 0-RTT and 1-RTT share one packet number space (RFC 9000 section 12.3).
+    qo.initial_packet_number = options.is_server ? 0U : early_next_pn;
     auto conn = QuicConnection::create(std::move(qo));
     if (!conn.ok()) return conn.error();
     one_rtt = std::make_unique<QuicConnection>(std::move(conn).take());
@@ -1423,6 +1840,279 @@ struct QuicTlsEngine {
     return true;
   }
 
+  // ---- 0-RTT early data (RFC 9001 section 4.6 / 5.6) ----
+
+  // Server: collect the ClientHello handshake message and check the 0-RTT
+  // replay cache before OpenSSL processes it (SSL_set_max_early_data controls
+  // whether early data is accepted).
+  void maybe_check_client_hello() {
+    if (!options.is_server || ch_checked) return;
+    while (levels[0].crypto_rx.count(ch_next_offset) != 0U) {
+      ch_bytes.push_back(levels[0].crypto_rx[ch_next_offset]);
+      ++ch_next_offset;
+    }
+    if (ch_bytes.size() < 4U) return;
+    if (static_cast<unsigned char>(ch_bytes[0]) != 0x01U) {
+      ch_checked = true;
+      return;
+    }
+    const std::size_t msg_len =
+        (static_cast<std::size_t>(static_cast<unsigned char>(ch_bytes[1])) << 16) |
+        (static_cast<std::size_t>(static_cast<unsigned char>(ch_bytes[2])) << 8) |
+        static_cast<std::size_t>(static_cast<unsigned char>(ch_bytes[3]));
+    if (ch_bytes.size() < 4U + msg_len) return;
+    ch_bytes.resize(4U + msg_len);
+    ch_checked = true;
+    std::string psk_id;
+    const bool has_psk = parse_client_hello_psk_identity(ch_bytes, &psk_id);
+    if (options.max_early_data > 0U && has_psk) {
+      const bool accept = options.early_data_replay_cache != nullptr &&
+                          !options.early_data_replay_cache->check_and_record(
+                              psk_id);
+      early_data_ok = accept;
+      if (ssl != nullptr) {
+        SSL_set_max_early_data(ssl, accept ? options.max_early_data : 0U);
+      }
+    } else {
+      early_data_ok = false;
+    }
+  }
+
+  // Client: writes `data` through OpenSSL's TLS 1.3 early-data record layer
+  // (captured as plaintext by handle_ssl_write) and wraps the bytes into
+  // 0-RTT STREAM packets on stream 0.
+  Result<std::vector<std::string>> emit_zero_rtt_stream(std::string_view data,
+                                                        bool fin) {
+    if (early_write_keys.key.size() != 16U || early_write_keys.iv.size() != 12U ||
+        early_write_keys.hp.size() != 16U) {
+      return Error(ErrorCode::kInvalidState,
+                   "QUIC TLS: 0-RTT write keys are not available");
+    }
+    std::vector<std::string> out;
+    const std::size_t budget = options.max_packet_payload > 96U
+                                   ? options.max_packet_payload - 96U
+                                   : 1U;
+    std::size_t consumed = 0U;
+    bool first = true;
+    while (consumed < data.size() || (first && fin)) {
+      first = false;
+      const std::size_t chunk = std::min(data.size() - consumed, budget);
+      QuicFrame frame;
+      frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
+                   kQuicStreamBitOff | kQuicStreamBitLen;
+      frame.stream_id = 0U;
+      frame.offset =
+          early_stream_tx_offset + static_cast<std::uint64_t>(consumed);
+      frame.data.assign(data.substr(consumed, chunk));
+      const bool last = consumed + chunk >= data.size();
+      if (fin && last) {
+        frame.type |= kQuicStreamBitFin;
+        frame.fin = true;
+      }
+      auto encoded = quic_encode_frame(frame);
+      if (!encoded.ok()) return encoded.error();
+      std::string payload = std::move(encoded.value());
+      QuicHeader header;
+      header.long_header = true;
+      header.long_type = QuicLongPacketType::kZeroRtt;
+      header.version = kQuicVersion1;
+      header.dcid = initial_dcid;
+      header.scid = local_scid;
+      header.packet_number = early_next_pn;
+      const std::size_t pn_len = quic_packet_number_length(early_next_pn, 0U);
+      if (pn_len + payload.size() < 4U) {
+        payload.append(4U - pn_len - payload.size(), '\0');
+      }
+      auto pkt = quic_protect(early_write_keys, header, pn_len, payload);
+      if (!pkt.ok()) return pkt.error();
+      out.push_back(std::move(pkt).take());
+      ++early_next_pn;
+      consumed += chunk;
+      if (data.empty()) break;
+    }
+    early_stream_tx_offset += data.size();
+    early_stream_tx_data.append(data);
+    if (fin) early_stream_tx_fin = true;
+    early_stream_tx_offsets[0U] = early_stream_tx_offset;
+    early_data_offered = true;
+    return out;
+  }
+
+  // Server: wraps contiguous early-data bytes from stream 0 into TLS early
+  // data records (encrypted with the client early traffic key) so OpenSSL's
+  // SSL_read_early_data() can consume them.
+  void feed_early_data_to_tls() {
+    if (!early_data_ok || tls_early_r_key.size() != 16U ||
+        tls_early_r_iv.size() != 12U) {
+      return;
+    }
+    auto it = early_stream_rx.find(0U);
+    if (it == early_stream_rx.end()) return;
+    std::string chunk;
+    std::uint64_t& fed = early_fed_offset[0U];
+    while (it->second.bytes.count(fed) != 0U) {
+      chunk.push_back(it->second.bytes[fed]);
+      ++fed;
+    }
+    std::size_t off = 0U;
+    while (off < chunk.size()) {
+      const std::size_t n =
+          std::min(chunk.size() - off, kTlsMaxPlaintextRecord);
+      std::string pt = chunk.substr(off, n);
+      pt.push_back(static_cast<char>(0x17U));  // inner type: application data
+      const auto ct_len =
+          static_cast<std::uint16_t>(pt.size() + kQuicAeadTagSize);
+      std::string hdr = {static_cast<char>(0x17U), static_cast<char>(0x03U),
+                         static_cast<char>(0x03U),
+                         static_cast<char>(ct_len >> 8U),
+                         static_cast<char>(ct_len & 0xFFU)};
+      auto ct = quic_aes128_gcm_encrypt(
+          tls_early_r_key,
+          make_tls_record_nonce(tls_early_r_iv, tls_early_r_seq), hdr, pt);
+      if (!ct.ok()) {
+        key_derive_failed = true;
+        return;
+      }
+      ++tls_early_r_seq;
+      in_bio.append(hdr);
+      in_bio.append(ct.value());
+      off += n;
+    }
+  }
+
+  // Server: OpenSSL's TLS state machine expects an EndOfEarlyData message
+  // (encrypted with the early traffic key) before it finishes the early-data
+  // phase and derives the client handshake read key. QUIC does not carry
+  // EndOfEarlyData (RFC 9001 section 4.6.3), so synthesize the 4-byte message
+  // once the client's Handshake packet arrives.
+  void synthesize_end_of_early_data() {
+    if (tls_early_r_key.size() != 16U || tls_early_r_iv.size() != 12U) return;
+    std::string pt;
+    pt.push_back(static_cast<char>(0x05U));  // EndOfEarlyData
+    pt.push_back(static_cast<char>(0x00U));
+    pt.push_back(static_cast<char>(0x00U));
+    pt.push_back(static_cast<char>(0x00U));
+    pt.push_back(static_cast<char>(0x16U));  // inner type: handshake
+    const auto ct_len =
+        static_cast<std::uint16_t>(pt.size() + kQuicAeadTagSize);
+    std::string hdr = {static_cast<char>(0x17U), static_cast<char>(0x03U),
+                       static_cast<char>(0x03U),
+                       static_cast<char>(ct_len >> 8U),
+                       static_cast<char>(ct_len & 0xFFU)};
+    auto ct = quic_aes128_gcm_encrypt(
+        tls_early_r_key,
+        make_tls_record_nonce(tls_early_r_iv, tls_early_r_seq), hdr, pt);
+    if (!ct.ok()) {
+      key_derive_failed = true;
+      return;
+    }
+    ++tls_early_r_seq;
+    in_bio.append(hdr);
+    in_bio.append(ct.value());
+    early_end_synthesized = true;
+  }
+
+  // Server: decrypts buffered 0-RTT packets, collects STREAM data and feeds
+  // early data records to OpenSSL. 0-RTT packet numbers are remembered for
+  // 1-RTT ACK generation (shared packet number space).
+  Result<void> process_zero_rtt_packets(std::int64_t now_ms) {
+    (void)now_ms;
+    if (pending_zero_rtt.empty()) return {};
+    if (!options.is_server) {
+      pending_zero_rtt.clear();
+      return {};
+    }
+    if (early_read_keys.key.size() != 16U || early_read_keys.iv.size() != 12U ||
+        early_read_keys.hp.size() != 16U) {
+      if (connected_flag || pending_zero_rtt.size() > 64U) {
+        pending_zero_rtt.clear();
+      }
+      return {};
+    }
+    for (const std::string& raw : pending_zero_rtt) {
+      auto env_r = parse_envelope(raw, 0U);
+      if (!env_r.ok()) continue;
+      if (env_r.value().long_type != QuicLongPacketType::kZeroRtt) continue;
+      auto decoded = quic_unprotect(early_read_keys, raw, local_scid.size(),
+                                    largest_early_pn);
+      if (!decoded.ok()) continue;
+      const std::uint64_t pn = decoded.value().packet_number;
+      if (pn > largest_early_pn) largest_early_pn = pn;
+      early_pns_received.push_back(pn);
+      auto frames = quic_decode_frames(decoded.value().payload);
+      if (!frames.ok()) continue;
+      for (const QuicFrame& f : frames.value()) {
+        if ((f.type & ~0x07ULL) ==
+            static_cast<std::uint64_t>(QuicFrameType::kStream)) {
+          if (f.data.size() > 0U && f.offset > (1ULL << 62)) continue;
+          auto& rx = early_stream_rx[f.stream_id];
+          for (std::size_t i = 0U; i < f.data.size(); ++i) {
+            rx.bytes.emplace(f.offset + static_cast<std::uint64_t>(i), f.data[i]);
+          }
+          if (f.fin) rx.fin = true;
+        } else if (f.type ==
+                       static_cast<std::uint64_t>(QuicFrameType::kConnectionClose) ||
+                   f.type ==
+                       static_cast<std::uint64_t>(QuicFrameType::kConnectionClose) +
+                           1U) {
+          peer_closed_flag = true;
+          closed_flag = true;
+        }
+      }
+    }
+    pending_zero_rtt.clear();
+    feed_early_data_to_tls();
+    return {};
+  }
+
+  // Applies 0-RTT state once the internal 1-RTT QuicConnection exists: seeds
+  // received early stream bytes (server), continues TX offsets (client) or
+  // retransmits rejected early data as 1-RTT STREAM data (client).
+  Result<void> apply_early_data_state(std::vector<std::string>* out,
+                                      std::int64_t now_ms) {
+    if (!one_rtt || early_applied) return {};
+    early_applied = true;
+    if (options.is_server) {
+      for (const std::uint64_t pn : early_pns_received) {
+        one_rtt->note_early_packet_number(pn);
+      }
+      if (SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_ACCEPTED) {
+        for (const auto& entry : early_stream_rx) {
+          const std::uint64_t sid = entry.first;
+          const auto& bytes = entry.second.bytes;
+          std::uint64_t offset = 0U;
+          while (bytes.count(offset) != 0U) {
+            std::string run;
+            while (bytes.count(offset + run.size()) != 0U) {
+              run.push_back(bytes.at(offset + run.size()));
+            }
+            if (run.empty()) break;
+            auto seeded = one_rtt->seed_stream_rx(sid, offset, run, false);
+            if (!seeded.ok()) return seeded.error();
+            offset += run.size();
+          }
+          if (entry.second.fin) {
+            auto seeded = one_rtt->seed_stream_rx(sid, offset, {}, true);
+            if (!seeded.ok()) return seeded.error();
+          }
+        }
+      }
+      return {};
+    }
+    const int status = SSL_get_early_data_status(ssl);
+    if (status == SSL_EARLY_DATA_ACCEPTED) {
+      for (const auto& entry : early_stream_tx_offsets) {
+        one_rtt->seed_stream_tx_offset(entry.first, entry.second);
+      }
+    } else if (status == SSL_EARLY_DATA_REJECTED && early_data_offered) {
+      auto sent = one_rtt->send_stream(0U, early_stream_tx_data,
+                                       early_stream_tx_fin, now_ms);
+      if (!sent.ok()) return sent.error();
+      for (auto& pkt : sent.value()) out->push_back(std::move(pkt));
+    }
+    return {};
+  }
+
   Result<std::vector<std::string>> receive_impl(std::string_view datagram,
                                                 std::int64_t now_arg) {
     const std::int64_t now_ms = effective_now(now_arg);
@@ -1568,8 +2258,18 @@ struct QuicTlsEngine {
         }
         if (peer_scid.empty()) peer_scid = env.scid;
       }
+      if (env.long_type == QuicLongPacketType::kZeroRtt) {
+        if (options.is_server && pending_zero_rtt.size() < 64U) {
+          pending_zero_rtt.push_back(slice);
+        }
+        continue;
+      }
       if (env.long_type == QuicLongPacketType::kHandshake &&
           levels[1].read_keys.key.size() != 16U) {
+        if (options.is_server && options.max_early_data > 0U &&
+            !early_phase_done && !early_end_synthesized) {
+          synthesize_end_of_early_data();
+        }
         if (pending_handshake_packets.size() < 64U) {
           pending_handshake_packets.emplace_back(env, slice);
         }
@@ -1581,6 +2281,10 @@ struct QuicTlsEngine {
 
     auto drive = drive_tls(now_ms);
     if (!drive.ok()) return drive.error();
+    auto zr = process_zero_rtt_packets(now_ms);
+    if (!zr.ok()) return zr.error();
+    auto drive2 = drive_tls(now_ms);
+    if (!drive2.ok()) return drive2.error();
     auto pd = drain_pending_handshake(now_ms);
     if (!pd.ok()) return pd.error();
     auto d1 = drive_tls(now_ms);
@@ -1594,12 +2298,25 @@ struct QuicTlsEngine {
     auto so = setup_one_rtt_if_ready();
     if (!so.ok()) return so.error();
     if (one_rtt) {
+      // 0-RTT state: seed early stream bytes / continue TX offsets or
+      // retransmit rejected early data as 1-RTT STREAM data.
+      auto ea = apply_early_data_state(&out, effective_now(now_arg));
+      if (!ea.ok()) return ea.error();
+      // 1-RTT CRYPTO: issue the server's NewSessionTicket(s) and flush any
+      // post-handshake TLS handshake bytes as CRYPTO frames.
+      maybe_issue_session_ticket();
+      auto fc = flush_crypto1(&out);
+      if (!fc.ok()) return fc.error();
       // Flush STREAM data unblocked by incoming ACKs or MAX_DATA/MAX_STREAM_DATA
       // immediately in the receive() return value (never via a hidden buffer).
       auto rr = one_rtt->retransmit(effective_now(now_arg));
       if (!rr.ok()) return rr.error();
       for (auto& pkt : rr.value()) out.push_back(std::move(pkt));
     }
+    auto ph = pump_post_handshake(now_ms);
+    if (!ph.ok()) return ph.error();
+    auto fc2 = flush_crypto1(&out);
+    if (!fc2.ok()) return fc2.error();
     drain_one_rtt_aux(&out);
     return out;
   }
@@ -1640,6 +2357,10 @@ struct QuicTlsEngine {
         for (auto& p : r.value()) out.push_back(std::move(p));
       }
     }
+    auto ph = pump_post_handshake(now_ms);
+    if (!ph.ok()) return ph.error();
+    auto fc = flush_crypto1(&out);
+    if (!fc.ok()) return fc.error();
     drain_one_rtt_aux(&out);
     return out;
   }
@@ -1696,10 +2417,28 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::start(
   eng.started = true;
   eng.start_ms = ts;
   if (!eng.options.is_server) {
-    // Trigger ClientHello generation through SSL_connect; in_bio is empty so
-    // SSL_connect emits ClientHello and then returns WANT_READ.
-    auto r = eng.drive_tls(ts);
-    if (!r.ok()) return r.error();
+    bool early_started = false;
+    if (!eng.options.resumption_session.empty()) {
+      // A resumable session may allow 0-RTT: a zero-length early write lets
+      // OpenSSL build the ClientHello with the early_data extension while
+      // keeping the early-data phase open for send_early_data().
+      std::size_t early_written = 0U;
+      const int er = SSL_write_early_data(eng.ssl, "", 0, &early_written);
+      if (er == 1) {
+        early_started = true;
+      } else {
+        const int err = SSL_get_error(eng.ssl, er);
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+          ERR_clear_error();
+        }
+      }
+    }
+    if (!early_started) {
+      // Trigger ClientHello generation through SSL_connect; in_bio is empty so
+      // SSL_connect emits ClientHello and then returns WANT_READ.
+      auto r = eng.drive_tls(ts);
+      if (!r.ok()) return r.error();
+    }
     auto e = eng.emit_level(0U, &out, ts);
     if (!e.ok()) return e.error();
   }
@@ -1833,6 +2572,75 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::send_datagram(
 foundation::Result<std::vector<std::string>> QuicTlsSession::take_datagrams() {
   if (!impl_ || !impl_->engine.one_rtt) return std::vector<std::string>{};
   return impl_->engine.one_rtt->take_datagrams();
+}
+
+std::string QuicTlsSession::resumption_session() const {
+  if (!impl_) return {};
+  return impl_->engine.resumption_session;
+}
+
+bool QuicTlsSession::session_resumed() const noexcept {
+  return impl_ && impl_->engine.ssl != nullptr &&
+         impl_->engine.connected_flag &&
+         SSL_session_reused(impl_->engine.ssl) != 0;
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::send_early_data(
+    std::string_view data, bool fin, std::int64_t now_ms) {
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (eng.options.is_server) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC TLS: 0-RTT early data is client-only");
+  }
+  if (!eng.started) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC TLS: call start() before send_early_data()");
+  }
+  if (eng.connected_flag || eng.closed_flag || eng.failed) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC TLS: handshake already complete or closed");
+  }
+  if (eng.options.resumption_session.empty()) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC TLS: 0-RTT early data requires resumption_session");
+  }
+  if (data.empty() && !fin) return std::vector<std::string>{};
+  std::size_t total_written = 0U;
+  for (int iter = 0; iter < 8 && total_written < data.size(); ++iter) {
+    std::size_t written = 0U;
+    const int r = SSL_write_early_data(
+        eng.ssl, data.data() + total_written, data.size() - total_written,
+        &written);
+    if (r == 1) {
+      total_written += written;
+      continue;
+    }
+    const int err = SSL_get_error(eng.ssl, r);
+    if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) continue;
+    eng.fail("SSL_write_early_data failed: " + ssl_error_text());
+    return tls_error(eng.last_error);
+  }
+  if (total_written < data.size()) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC TLS: early data was not written by TLS");
+  }
+  // handle_ssl_write decrypted the early-data TLS record(s) into
+  // early_plain_written; those bytes are carried as 0-RTT STREAM frames.
+  std::string plain = std::move(eng.early_plain_written);
+  eng.early_plain_written.clear();
+  if (plain.empty() && !data.empty()) plain.assign(data);
+  auto out = eng.emit_zero_rtt_stream(plain, fin);
+  if (!out.ok()) return out.error();
+  (void)now_ms;
+  return out;
+}
+
+bool QuicTlsSession::early_data_accepted() const noexcept {
+  return impl_ && impl_->engine.ssl != nullptr &&
+         impl_->engine.connected_flag &&
+         SSL_get_early_data_status(impl_->engine.ssl) ==
+             SSL_EARLY_DATA_ACCEPTED;
 }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::close(

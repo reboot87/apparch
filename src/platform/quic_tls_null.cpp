@@ -92,6 +92,21 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::take_datagrams() {
   return std::vector<std::string>{};
 }
 
+std::string QuicTlsSession::resumption_session() const { return {}; }
+
+bool QuicTlsSession::session_resumed() const noexcept { return false; }
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::send_early_data(
+    std::string_view data, bool fin, std::int64_t now_ms) {
+  (void)data;
+  (void)fin;
+  (void)now_ms;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+bool QuicTlsSession::early_data_accepted() const noexcept { return false; }
+
 foundation::Result<std::vector<std::string>> QuicTlsSession::close(
     std::uint64_t error_code, std::string_view reason, bool application_close) {
   (void)error_code;
