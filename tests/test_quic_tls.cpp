@@ -1074,7 +1074,12 @@ APPARCH_TEST_CASE("QuicTlsSession Retry address validation end-to-end") {
 
   auto so = make_server_options();
   so.require_address_validation = true;
-  auto cr = QuicTlsSession::create(make_client_options());
+  // Small payload budget forces the ClientHello across multiple Initial
+  // packets (also matches OpenSSL builds with larger key shares such as
+  // hybrid post-quantum groups).
+  auto co = make_client_options();
+  co.max_packet_payload = 256U;
+  auto cr = QuicTlsSession::create(co);
   auto sr = QuicTlsSession::create(so);
   APPARCH_CHECK(cr.ok() && sr.ok());
   if (!cr.ok() || !sr.ok()) return;
@@ -1084,7 +1089,7 @@ APPARCH_TEST_CASE("QuicTlsSession Retry address validation end-to-end") {
   auto c0 = client.start(1000);
   APPARCH_CHECK(c0.ok());
   if (!c0.ok()) return;
-  APPARCH_CHECK_EQ(c0.value().size(), std::size_t(1U));
+  APPARCH_CHECK(!c0.value().empty());
 
   // First Initial carries no token -> server answers with a Retry packet.
   auto r1 = server.receive(c0.value().front(), 1005);
@@ -1140,29 +1145,31 @@ APPARCH_TEST_CASE("QuicTlsSession Retry address validation end-to-end") {
   auto cr2 = client.receive(retry_bytes, 1010);
   APPARCH_CHECK(cr2.ok());
   if (!cr2.ok()) return;
-  APPARCH_CHECK_EQ(cr2.value().size(), std::size_t(1U));
+  APPARCH_CHECK(!cr2.value().empty());
   APPARCH_CHECK(client.retry_used());
   APPARCH_CHECK_EQ(client.initial_dcid(), std::string("Initial1"));
   APPARCH_CHECK_EQ(client.current_dcid(), retry_scid);
   APPARCH_CHECK_EQ(client.peer_scid(), retry_scid);
-  const std::string new_initial = cr2.value().front();
-  APPARCH_CHECK(new_initial.size() >= 1200U);
-  APPARCH_CHECK_EQ(static_cast<unsigned char>(new_initial[5]), 8U);
-  APPARCH_CHECK_EQ(new_initial.substr(6U, 8U), retry_scid);
   const std::size_t token_len_off = 6U + retry_scid.size() + 1U +
                                     std::string("Cscid123").size();
-  APPARCH_CHECK_EQ(static_cast<unsigned char>(new_initial[token_len_off]),
-                   static_cast<unsigned char>(retry_token.size()));
-  APPARCH_CHECK_EQ(
-      new_initial.substr(token_len_off + 1U, retry_token.size()), retry_token);
+  for (const std::string& pkt : cr2.value()) {
+    APPARCH_CHECK(pkt.size() >= 1200U);
+    APPARCH_CHECK_EQ(static_cast<unsigned char>(pkt[5]),
+                     static_cast<unsigned char>(retry_scid.size()));
+    APPARCH_CHECK_EQ(pkt.substr(6U, retry_scid.size()), retry_scid);
+    APPARCH_CHECK_EQ(static_cast<unsigned char>(pkt[token_len_off]),
+                     static_cast<unsigned char>(retry_token.size()));
+    APPARCH_CHECK_EQ(pkt.substr(token_len_off + 1U, retry_token.size()),
+                     retry_token);
+  }
 
   // A second Retry after acceptance is ignored.
   auto cr3 = client.receive(retry_bytes, 1012);
   APPARCH_CHECK(cr3.ok());
   if (cr3.ok()) APPARCH_CHECK(cr3.value().empty());
 
-  // Complete the handshake using the token-carrying Initial.
-  APPARCH_CHECK(pump_connected(client, server, {new_initial}, {}, 1020));
+  // Complete the handshake using the token-carrying Initial(s).
+  APPARCH_CHECK(pump_connected(client, server, cr2.value(), {}, 1020));
   APPARCH_CHECK(client.connected() && server.connected());
   APPARCH_CHECK_EQ(client.alpn(), std::string("h3"));
   APPARCH_CHECK_EQ(client.initial_dcid(), std::string("Initial1"));
