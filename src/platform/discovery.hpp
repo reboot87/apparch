@@ -125,6 +125,11 @@ class TurnSession final {
                                         std::uint16_t channel);
   foundation::Result<void> send_to(const Endpoint& peer,
                                    std::string_view payload);
+  // Sends payload in a ChannelData message (RFC 8656 section 11), binding a
+  // channel number in 0x4000..0x4FFF to `peer` first when none is bound yet.
+  // Subsequent sends reuse the binding. Requires a UDP allocation.
+  foundation::Result<void> send_channel(const Endpoint& peer,
+                                        std::string_view payload);
   foundation::Result<std::optional<TurnData>> receive(int timeout_ms);
   foundation::Result<void> refresh(std::int64_t lifetime_seconds);
 

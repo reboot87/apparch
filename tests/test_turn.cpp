@@ -272,6 +272,8 @@ struct FakeTurnState {
   std::atomic<int> peer_length{0};
   std::array<std::uint8_t, 16> peer_first_bytes{};  // de-XORed IPv6 prefix
   std::atomic<std::uint16_t> peer_port{0};
+  std::atomic<int> client_channel_data_count{0};
+  std::atomic<int> bound_channel_last{0};
 };
 
 template <typename SocketLike>
@@ -355,7 +357,7 @@ class StreamAdapter {
     const bool channel = first >= 0x40U && first <= 0x4FU;
     const std::size_t length = read_u16(buffer_.data() + 2U);
     const std::size_t frame_size =
-        channel ? 4U + length
+        channel ? ((4U + length + 3U) & ~std::size_t{3U})
                 : 20U + ((length + 3U) & ~std::size_t{3U});
     if (buffer_.size() < frame_size) return std::nullopt;
     std::vector<std::uint8_t> frame(buffer_.begin(),
@@ -418,8 +420,20 @@ void serve_turn(SocketLike& socket, FakeTurnState& state) {
     Endpoint from;
     const auto received =
         socket.receive_from(buffer.data(), buffer.size(), 100, &from);
-    if (received.status != IoStatus::kOk || received.bytes < 20U) continue;
-    const auto* data = reinterpret_cast<const std::uint8_t*>(buffer.data());
+    if (received.status != IoStatus::kOk || received.bytes < 4U) continue;
+    const auto* raw = reinterpret_cast<const std::uint8_t*>(buffer.data());
+    const std::uint16_t first_word = read_u16(raw);
+    if (first_word >= 0x4000U && first_word <= 0x4FFFU) {
+      const std::size_t dlen = read_u16(raw + 2U);
+      if (4U + dlen > static_cast<std::size_t>(received.bytes)) continue;
+      state.client_channel_data_count.fetch_add(1);
+      state.bound_channel_last.store(first_word);
+      std::vector<std::uint8_t> echo(raw, raw + 4U + dlen);
+      send_message(socket, from, echo);
+      continue;
+    }
+    if (received.bytes < 20U) continue;
+    const auto* data = raw;
     const std::uint16_t type = read_u16(data);
     std::array<std::uint8_t, 12> txid{};
     std::copy(data + 8U, data + 20U, txid.begin());
@@ -675,6 +689,36 @@ void exercise_turn_session(const Endpoint& server,
       APPARCH_CHECK_EQ(channel_data.value()->peer.host, peer.host);
     }
   }
+
+  const int cd_before = state.client_channel_data_count.load();
+  APPARCH_CHECK(session.send_channel(peer, "via-send-channel").ok());
+  auto echoed = session.receive(1000);
+  APPARCH_CHECK(echoed.ok() && echoed.value().has_value());
+  if (echoed.ok() && echoed.value().has_value()) {
+    APPARCH_CHECK_EQ(echoed.value()->payload, std::string("via-send-channel"));
+    APPARCH_CHECK_EQ(echoed.value()->peer.host, peer.host);
+  }
+  APPARCH_CHECK_EQ(state.client_channel_data_count.load(), cd_before + 1);
+  APPARCH_CHECK_EQ(state.bound_channel_last.load(), 0x4001);
+
+  // Auto-binding on a fresh peer allocates a channel in 0x4000..0x4FFF and
+  // reuses it on the next send_channel() call.
+  Endpoint peer2{"127.0.0.1", static_cast<std::uint16_t>(peer.port + 1U)};
+  APPARCH_CHECK(session.send_channel(peer2, "auto-1").ok());
+  APPARCH_CHECK(session.send_channel(peer2, "auto-2").ok());
+  auto auto1 = session.receive(1000);
+  auto auto2 = session.receive(1000);
+  APPARCH_CHECK(auto1.ok() && auto1.value().has_value() &&
+                auto2.ok() && auto2.value().has_value());
+  if (auto1.ok() && auto1.value().has_value() && auto2.ok() &&
+      auto2.value().has_value()) {
+    APPARCH_CHECK_EQ(auto1.value()->payload, std::string("auto-1"));
+    APPARCH_CHECK_EQ(auto2.value()->payload, std::string("auto-2"));
+    APPARCH_CHECK_EQ(auto1.value()->peer.port, peer2.port);
+    APPARCH_CHECK_EQ(auto2.value()->peer.port, peer2.port);
+  }
+  APPARCH_CHECK_EQ(state.client_channel_data_count.load(), cd_before + 3);
+  APPARCH_CHECK(!session.send_channel(peer2, std::string(70000U, 'x')).ok());
 
   APPARCH_CHECK(session.refresh(300).ok());
   APPARCH_CHECK(!state.transaction_id_reused.load());

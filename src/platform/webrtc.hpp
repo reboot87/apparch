@@ -19,8 +19,10 @@
 // - DTLS requires an OpenSSL DTLS backend (dtls_available()); on SChannel or
 //   no-TLS builds connect() returns kNotConfigured rather than using
 //   plaintext. SDP builders and demux helpers work on every build.
-// - Media runs over the bound UDP socket for host / peer-reflexive paths
-//   (TURN relay legs are not wired into WebRtcSession).
+// - Media runs over the bound UDP socket for host / peer-reflexive paths, or
+//   over an attached UDP TURN allocation (TurnSession ChannelData) when the
+//   selected ICE pair uses the local relay candidate. Both peers complete
+//   DTLS-SRTP through the relay. RFC 6062 TCP relay legs are not supported.
 // - On a shared RTP/SRTCP socket avoid RTP payload types 64..95 when marker
 //   bit 1 would put byte 1 in the RTCP range 192..223 (RFC 5764 section 5.1.2).
 // - SDP renegotiation with unchanged ICE ufrag/pwd and DTLS fingerprint reuses
@@ -153,6 +155,17 @@ struct WebRtcSessionOptions {
   // set_remote_rtx_ssrc() back to their original RTP sequence/SSRC.
   bool enable_rtx = false;
   std::size_t retransmission_cache_size = 64U;
+  // Optional owned TURN UDP relay: when turn_server.port != 0 and
+  // turn_options.username is non-empty, create() allocates a UDP relay and
+  // advertises its relayed endpoint as a kRelay local candidate alongside
+  // the host candidate. Alternatively call attach_turn_session() before
+  // create_offer()/create_answer().
+  Endpoint turn_server;
+  TurnOptions turn_options;
+  // Like WebRTC iceTransportPolicy="relay": omit the host candidate and only
+  // use the TURN relay candidate locally. Requires turn_server settings in
+  // create() or a subsequent attach_turn_session() before SDP creation.
+  bool relay_only = false;
 };
 
 enum class WebRtcInboundType { kRtp, kRtcp };
@@ -202,6 +215,18 @@ class WebRtcSession final {
   // SDP fingerprint, and derives directional SRTP keys for the negotiated
   // profile.
   foundation::Result<void> connect();
+
+  // Attaches a caller-owned UDP TURN allocation (non-owning; must outlive the
+  // session) and adds its relayed address as a kRelay local candidate. Must be
+  // called before create_offer()/create_answer() and connect(). ICE checks
+  // from the relay candidate and, once a relay pair is selected, DTLS-SRTP and
+  // SRTP/RTCP all run through TurnSession using ChannelData (and receive both
+  // ChannelData and Data Indications).
+  foundation::Result<void> attach_turn_session(TurnSession& turn);
+
+  // True when connect() selected a pair whose local candidate is the TURN
+  // relay allocation (false for direct host/srflx pairs or before connect()).
+  bool selected_via_relay() const noexcept;
 
   bool connected() const noexcept;
   bool ice_controlling() const noexcept;

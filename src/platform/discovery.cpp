@@ -623,12 +623,28 @@ class TurnTransport {
     auto sent = send(message);
     if (!sent) return sent.error();
     const std::int64_t deadline = now_ms() + std::max(1, timeout_ms);
+    // Non-matching frames (e.g. relayed Data/ChannelData arriving during a
+    // CreatePermission/Refresh transaction) must NOT be pushed straight back
+    // onto pending_ during the loop: poll_frame() reads pending_.front(), so
+    // doing so would spin on that same frame forever and starve the response
+    // still waiting on the transport. Defer them aside and restore order on
+    // exit.
+    std::deque<TurnFrame> deferred;
+    auto restore_deferred = [&]() {
+      std::deque<TurnFrame> merged = std::move(deferred);
+      for (TurnFrame& f : pending_) merged.push_back(std::move(f));
+      pending_ = std::move(merged);
+    };
     while (now_ms() < deadline) {
       const int remaining = static_cast<int>(
           std::min<std::int64_t>(deadline - now_ms(), 60000));
       auto waited = wait_frame(remaining);
-      if (!waited) return waited.error();
+      if (!waited) {
+        restore_deferred();
+        return waited.error();
+      }
       if (!waited.value().has_value()) {
+        restore_deferred();
         return io_error(__func__, "timed out waiting for TURN response");
       }
       TurnFrame candidate = std::move(waited.value().value());
@@ -641,10 +657,12 @@ class TurnTransport {
         StunResponse response;
         response.type = read_u16(data);
         response.data = std::move(candidate.data);
+        restore_deferred();
         return response;
       }
-      pending_.push_back(std::move(candidate));
+      deferred.push_back(std::move(candidate));
     }
+    restore_deferred();
     return io_error(__func__, "timed out waiting for TURN response");
   }
 
@@ -1236,6 +1254,54 @@ Result<void> TurnSession::send_to(const Endpoint& peer,
   auto sent = impl_->transport->send(indication);
   if (!sent) return sent.error();
   return {};
+}
+
+Result<void> TurnSession::send_channel(const Endpoint& peer,
+                                       std::string_view payload) {
+  if (!impl_ || !impl_->transport || !impl_->transport->open()) {
+    return invalid_error(__func__, "TURN session is not open");
+  }
+  if (impl_->allocation.relay_transport != TurnRelayTransport::kUdp) {
+    return invalid_error(__func__, "ChannelData requires a UDP allocation");
+  }
+  if (payload.size() > 0xFFFFU) {
+    return invalid_error(__func__, "ChannelData payload exceeds 65535 bytes");
+  }
+  if (encode_xor_address(peer, std::array<std::uint8_t, 12>{}).empty()) {
+    return invalid_error(__func__,
+                         "TURN ChannelData supports IPv4 or IPv6 peers");
+  }
+  std::optional<std::uint16_t> channel;
+  for (const auto& entry : impl_->channels) {
+    if (entry.second.host == peer.host && entry.second.port == peer.port) {
+      channel = entry.first;
+      break;
+    }
+  }
+  if (!channel.has_value()) {
+    std::uint16_t candidate = 0x4000U;
+    for (; candidate <= 0x4FFFU; ++candidate) {
+      if (impl_->channels.find(candidate) == impl_->channels.end()) break;
+    }
+    if (candidate > 0x4FFFU) {
+      return Error(ErrorCode::kUnsupported,
+                   "TURN channel number space is exhausted");
+    }
+    auto bound = bind_channel(peer, candidate);
+    if (!bound) return bound.error();
+    channel = candidate;
+  }
+
+  std::vector<std::uint8_t> frame;
+  frame.reserve(4U + payload.size());
+  const auto ch = channel.value();
+  frame.push_back(static_cast<std::uint8_t>(ch >> 8U));
+  frame.push_back(static_cast<std::uint8_t>(ch & 0xFFU));
+  const auto len = static_cast<std::uint16_t>(payload.size());
+  frame.push_back(static_cast<std::uint8_t>(len >> 8U));
+  frame.push_back(static_cast<std::uint8_t>(len & 0xFFU));
+  frame.insert(frame.end(), payload.begin(), payload.end());
+  return impl_->transport->send(frame);
 }
 
 Result<std::optional<TurnData>> TurnSession::receive(int timeout_ms) {

@@ -3,15 +3,20 @@
 #include "support/tls_fixture.hpp"
 
 #include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "foundation/diagnostics/test.hpp"
+#include "foundation/text/checksum.hpp"
 #include "platform/dtls.hpp"
 #include "platform/dtls_srtp.hpp"
 #include "platform/ice.hpp"
@@ -902,4 +907,562 @@ APPARCH_TEST_CASE("WebRtcSession NACK triggers RTX retransmission and PLI/FIR ke
   APPARCH_CHECK(!offerer.value().send_nack("unknown", primary_ssrc, {1U}).ok());
   APPARCH_CHECK(!offerer.value().send_pli("unknown", primary_ssrc).ok());
   APPARCH_CHECK(!offerer.value().send_fir("unknown", primary_ssrc).ok());
+}
+
+namespace mini_turn_fixture {
+
+constexpr std::array<std::uint8_t, 4> kMagic{0x21U, 0x12U, 0xA4U, 0x42U};
+
+std::uint16_t rd_u16(const std::uint8_t* data) {
+  return static_cast<std::uint16_t>(
+      (static_cast<std::uint16_t>(data[0]) << 8U) | data[1]);
+}
+
+void wr_u16(std::uint8_t* data, std::uint16_t value) {
+  data[0] = static_cast<std::uint8_t>(value >> 8U);
+  data[1] = static_cast<std::uint8_t>(value & 0xFFU);
+}
+
+struct Attr {
+  std::uint16_t type = 0U;
+  std::string_view value;
+};
+
+std::vector<Attr> attrs(const std::uint8_t* data, std::size_t size) {
+  std::vector<Attr> out;
+  std::size_t offset = 20U;
+  while (offset + 4U <= size) {
+    const std::uint16_t type = rd_u16(data + offset);
+    const std::size_t length = rd_u16(data + offset + 2U);
+    offset += 4U;
+    if (length > size - offset) break;
+    out.push_back(
+        {type, std::string_view(
+                   reinterpret_cast<const char*>(data + offset), length)});
+    offset += (length + 3U) & ~std::size_t{3U};
+  }
+  return out;
+}
+
+std::string_view attr_of(const std::vector<Attr>& list, std::uint16_t type) {
+  for (const Attr& a : list) {
+    if (a.type == type) return a.value;
+  }
+  return {};
+}
+
+std::vector<std::uint8_t> msg(
+    std::uint16_t type, const std::array<std::uint8_t, 12>& txid) {
+  std::vector<std::uint8_t> out(20U, 0U);
+  wr_u16(out.data(), type);
+  std::copy(kMagic.begin(), kMagic.end(), out.begin() + 4U);
+  std::copy(txid.begin(), txid.end(), out.begin() + 8U);
+  return out;
+}
+
+void add_attr(std::vector<std::uint8_t>* out, std::uint16_t type,
+              std::string_view value) {
+  const std::size_t pos = out->size();
+  out->resize(pos + 4U, 0U);
+  wr_u16(out->data() + pos, type);
+  wr_u16(out->data() + pos + 2U, static_cast<std::uint16_t>(value.size()));
+  out->insert(out->end(), value.begin(), value.end());
+  while ((out->size() - pos - 4U) % 4U != 0U) out->push_back(0U);
+  wr_u16(out->data() + 2U, static_cast<std::uint16_t>(out->size() - 20U));
+}
+
+void sign_msg(std::vector<std::uint8_t>* out, std::string_view key) {
+  wr_u16(out->data() + 2U, static_cast<std::uint16_t>(out->size() - 20U + 24U));
+  const auto mac = apparch::foundation::hmac_sha1(
+      key, std::string_view(reinterpret_cast<const char*>(out->data()),
+                            out->size()));
+  add_attr(out, 0x0008U, std::string_view(
+                            reinterpret_cast<const char*>(mac.bytes.data()),
+                            mac.bytes.size()));
+  wr_u16(out->data() + 2U, static_cast<std::uint16_t>(out->size() - 20U));
+}
+
+std::string key_for(std::string_view username, std::string_view realm,
+                    std::string_view password) {
+  std::string material(username);
+  material.push_back(':');
+  material.append(realm);
+  material.push_back(':');
+  material.append(password);
+  const auto digest = apparch::foundation::md5(material);
+  return std::string(reinterpret_cast<const char*>(digest.bytes.data()),
+                     digest.bytes.size());
+}
+
+std::string xor_addr(const Endpoint& endpoint) {
+  unsigned octets[4] = {0, 0, 0, 0};
+  std::size_t pos = 0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    unsigned value = 0;
+    while (pos < endpoint.host.size() && endpoint.host[pos] >= '0' &&
+           endpoint.host[pos] <= '9') {
+      value = value * 10U + static_cast<unsigned>(endpoint.host[pos] - '0');
+      ++pos;
+    }
+    octets[i] = value;
+    if (pos < endpoint.host.size() && endpoint.host[pos] == '.') {
+      ++pos;
+    }
+  }
+  const unsigned a = octets[0], b = octets[1], c = octets[2], d = octets[3];
+  std::string value(8U, '\0');
+  value[1] = 1;
+  wr_u16(reinterpret_cast<std::uint8_t*>(value.data()) + 2U,
+         static_cast<std::uint16_t>(
+             endpoint.port ^ (0x2112U)));
+  value[4] = static_cast<char>(a ^ kMagic[0]);
+  value[5] = static_cast<char>(b ^ kMagic[1]);
+  value[6] = static_cast<char>(c ^ kMagic[2]);
+  value[7] = static_cast<char>(d ^ kMagic[3]);
+  return value;
+}
+
+bool decode_xor_addr(std::string_view value, Endpoint* out,
+                     std::string* out_ip) {
+  if (value.size() < 8U || static_cast<unsigned char>(value[1]) != 1U) {
+    return false;
+  }
+  const auto* v = reinterpret_cast<const std::uint8_t*>(value.data());
+  out->host = std::to_string(v[4] ^ kMagic[0]) + "." +
+              std::to_string(v[5] ^ kMagic[1]) + "." +
+              std::to_string(v[6] ^ kMagic[2]) + "." +
+              std::to_string(v[7] ^ kMagic[3]);
+  out->port = static_cast<std::uint16_t>(rd_u16(v + 2U) ^ 0x2112U);
+  if (out_ip != nullptr) *out_ip = out->host;
+  return true;
+}
+
+std::string ep_key(const Endpoint& ep) {
+  return ep.host + ":" + std::to_string(ep.port);
+}
+
+// Multi-allocation mini TURN server on loopback. Supports long-term Allocate,
+// Refresh, CreatePermission, ChannelBind, Send Indication, ChannelData from
+// clients, and Data Indication / ChannelData delivery back to clients.
+class Server {
+ public:
+  Server(std::string_view username, std::string_view password)
+      : username_(username),
+        realm_("apparch.test"),
+        nonce_("wrtcnonce"),
+        key_(key_for(username, realm_, password)) {
+    server_ = UdpSocket::bind({"127.0.0.1", 0U}).take();
+    thread_ = std::thread([this] { run(); });
+  }
+
+  ~Server() {
+    done_.store(true);
+    if (thread_.joinable()) thread_.join();
+  }
+
+  Endpoint endpoint() const { return {"127.0.0.1", server_->port()}; }
+
+  std::atomic<int> channel_data_from_client{0};
+  std::atomic<int> channel_data_to_client{0};
+  std::atomic<int> send_indications_from_client{0};
+  std::atomic<int> allocations_created{0};
+
+ private:
+  struct Allocation {
+    Endpoint client;
+    std::unique_ptr<UdpSocket> relay;
+    std::set<std::string> permitted_ips;
+    std::map<std::uint16_t, Endpoint> channels;
+    std::map<std::string, std::uint16_t> peer_channels;
+  };
+
+  void send_stun(const Endpoint& to, const std::vector<std::uint8_t>& frame) {
+    (void)server_->send_to(to, frame.data(), frame.size());
+  }
+
+  void handle_server_datagram(const std::uint8_t* data, std::size_t size,
+                              const Endpoint& from) {
+    if (size < 4U) return;
+    const std::uint16_t type = rd_u16(data);
+    if (type >= 0x4000U && type <= 0x4FFFU) {
+      const std::size_t dlen = rd_u16(data + 2U);
+      auto it = allocs_.find(ep_key(from));
+      if (it == allocs_.end() || 4U + dlen > size) return;
+      const auto ch_it = it->second.channels.find(type);
+      if (ch_it == it->second.channels.end()) return;
+      channel_data_from_client.fetch_add(1);
+      (void)it->second.relay->send_to(
+          ch_it->second,
+          reinterpret_cast<const char*>(data + 4U), dlen);
+      return;
+    }
+    if (size < 20U || type == 0x0017U) return;
+    if (std::memcmp(data + 4U, kMagic.data(), kMagic.size()) != 0) return;
+    std::array<std::uint8_t, 12> txid{};
+    std::copy(data + 8U, data + 20U, txid.begin());
+    const auto list = attrs(data, size);
+
+    if (type == 0x0003U) {  // Allocate
+      std::vector<std::uint8_t> resp;
+      bool has_integrity = false;
+      for (const Attr& a : list) {
+        if (a.type == 0x0008U) has_integrity = true;
+      }
+      if (!has_integrity) {
+        resp = msg(0x0113U, txid);
+        std::string code(4U, '\0');
+        code[2] = 4;
+        code[3] = 1;
+        add_attr(&resp, 0x0009U, code);
+        add_attr(&resp, 0x0014U, realm_);
+        add_attr(&resp, 0x0015U, nonce_);
+        send_stun(from, resp);
+        return;
+      }
+      Allocation alloc;
+      alloc.client = from;
+      alloc.relay = UdpSocket::bind({"127.0.0.1", 0U}).take();
+      const Endpoint relayed = {"127.0.0.1", alloc.relay->port()};
+      allocs_[ep_key(from)] = std::move(alloc);
+      allocations_created.fetch_add(1);
+      resp = msg(0x0103U, txid);
+      add_attr(&resp, 0x0016U, xor_addr(relayed));
+      std::string lifetime(4U, '\0');
+      lifetime[2] = 0x02;
+      lifetime[3] = 0x58;
+      add_attr(&resp, 0x000DU, lifetime);
+      add_attr(&resp, 0x0014U, realm_);
+      add_attr(&resp, 0x0015U, nonce_);
+      sign_msg(&resp, key_);
+      send_stun(from, resp);
+      return;
+    }
+
+    auto it = allocs_.find(ep_key(from));
+    if (it == allocs_.end()) return;
+    Allocation& alloc = it->second;
+
+    if (type == 0x0008U) {  // CreatePermission
+      Endpoint peer;
+      std::string ip;
+      if (decode_xor_addr(attr_of(list, 0x0012U), &peer, &ip)) {
+        alloc.permitted_ips.insert(ip);
+      }
+      auto resp = msg(0x0108U, txid);
+      sign_msg(&resp, key_);
+      send_stun(from, resp);
+    } else if (type == 0x0009U) {  // ChannelBind
+      Endpoint peer;
+      std::string ip;
+      const std::string_view ch_attr = attr_of(list, 0x000CU);
+      if (decode_xor_addr(attr_of(list, 0x0012U), &peer, &ip) &&
+          ch_attr.size() >= 2U) {
+        const std::uint16_t ch = rd_u16(
+            reinterpret_cast<const std::uint8_t*>(ch_attr.data()));
+        alloc.permitted_ips.insert(ip);
+        alloc.channels[ch] = peer;
+        alloc.peer_channels[peer.host + ":" +
+                            std::to_string(peer.port)] = ch;
+      }
+      auto resp = msg(0x0109U, txid);
+      sign_msg(&resp, key_);
+      send_stun(from, resp);
+    } else if (type == 0x0004U) {  // Refresh
+      auto resp = msg(0x0104U, txid);
+      std::string lifetime(4U, '\0');
+      lifetime[2] = 0x02;
+      lifetime[3] = 0x58;
+      add_attr(&resp, 0x000DU, lifetime);
+      sign_msg(&resp, key_);
+      send_stun(from, resp);
+    } else if (type == 0x0016U) {  // Send Indication
+      Endpoint peer;
+      std::string ip;
+      if (decode_xor_addr(attr_of(list, 0x0012U), &peer, &ip) &&
+          alloc.permitted_ips.count(ip) != 0U) {
+        send_indications_from_client.fetch_add(1);
+        const std::string_view payload = attr_of(list, 0x0013U);
+        (void)alloc.relay->send_to(peer, payload.data(), payload.size());
+      }
+    }
+  }
+
+  void run() {
+    while (!done_.load()) {
+      std::array<char, 65536> buffer{};
+      Endpoint from;
+      const IoResult received =
+          server_->receive_from(buffer.data(), buffer.size(), 5, &from);
+      if (received.status == IoStatus::kOk && received.bytes >= 4U) {
+        handle_server_datagram(
+            reinterpret_cast<const std::uint8_t*>(buffer.data()),
+            received.bytes, from);
+      }
+
+      // Forward peer datagrams from each allocation's relayed socket back to
+      // that allocation's TURN client (ChannelData when bound, else Data
+      // Indication).
+      for (auto& entry : allocs_) {
+        Allocation& alloc = entry.second;
+        for (int k = 0; k < 8; ++k) {
+          Endpoint peer_from;
+          const IoResult r = alloc.relay->receive_from(
+              buffer.data(), buffer.size(), 0, &peer_from);
+          if (r.status != IoStatus::kOk || r.bytes == 0U) break;
+          const std::string_view payload(buffer.data(), r.bytes);
+          const std::string pkey = peer_from.host + ":" +
+                                   std::to_string(peer_from.port);
+          const auto pc = alloc.peer_channels.find(pkey);
+          if (pc != alloc.peer_channels.end()) {
+            std::vector<std::uint8_t> cd;
+            cd.reserve(4U + payload.size());
+            cd.push_back(static_cast<std::uint8_t>(pc->second >> 8U));
+            cd.push_back(static_cast<std::uint8_t>(pc->second & 0xFFU));
+            cd.push_back(0U);
+            cd.push_back(0U);
+            wr_u16(cd.data() + 2U,
+                   static_cast<std::uint16_t>(payload.size()));
+            cd.insert(cd.end(), payload.begin(), payload.end());
+            send_stun(alloc.client, cd);
+            channel_data_to_client.fetch_add(1);
+          } else {
+            auto ind = msg(0x0017U, std::array<std::uint8_t, 12>{});
+            add_attr(&ind, 0x0012U, xor_addr(peer_from));
+            add_attr(&ind, 0x0013U, payload);
+            send_stun(alloc.client, ind);
+          }
+        }
+      }
+    }
+  }
+
+  std::string username_;
+  std::string realm_;
+  std::string nonce_;
+  std::string key_;
+  std::unique_ptr<UdpSocket> server_;
+  std::map<std::string, Allocation> allocs_;
+  std::atomic<bool> done_{false};
+  std::thread thread_;
+};
+
+}  // namespace mini_turn_fixture
+
+namespace {
+
+TurnOptions mini_turn_client_options() {
+  TurnOptions options;
+  options.username = "turnuser";
+  options.password = "turnpass";
+  options.timeout_ms = 2000;
+  options.auto_refresh_margin_seconds = 60;
+  return options;
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("WebRtcSession TURN relay pair runs ICE, DTLS-SRTP GCM, SRTP and RTCP over ChannelData") {
+  if (!dtls_available()) return;
+
+  mini_turn_fixture::Server turn_server("turnuser", "turnpass");
+  const Endpoint server_ep = turn_server.endpoint();
+
+  // Offerer uses owned TURN settings in WebRtcSessionOptions.
+  WebRtcSessionOptions offerer_opts;
+  offerer_opts.dtls = test_webrtc_dtls_options();
+  offerer_opts.controlling = true;
+  offerer_opts.ice_timeout_ms = 4000;
+  offerer_opts.ice_rto_ms = 200;
+  offerer_opts.ice_ta_ms = 10;
+  offerer_opts.relay_only = true;
+  offerer_opts.turn_server = server_ep;
+  offerer_opts.turn_options = mini_turn_client_options();
+  offerer_opts.srtp_suites = {SrtpSuite::kAeadAes128Gcm,
+                              SrtpSuite::kAes128CmSha1_80};
+
+  // Answerer attaches an externally allocated TurnSession (non-owning).
+  auto ext_turn_r = TurnSession::allocate(server_ep, mini_turn_client_options());
+  APPARCH_CHECK(ext_turn_r.ok());
+  if (!ext_turn_r.ok()) return;
+  TurnSession ext_turn = std::move(ext_turn_r).take();
+
+  WebRtcSessionOptions answerer_opts;
+  answerer_opts.dtls = test_webrtc_dtls_options();
+  answerer_opts.controlling = false;
+  answerer_opts.ice_timeout_ms = 4000;
+  answerer_opts.ice_rto_ms = 200;
+  answerer_opts.ice_ta_ms = 10;
+  answerer_opts.relay_only = true;
+  answerer_opts.srtp_suites = {SrtpSuite::kAeadAes128Gcm};
+
+  auto offerer = WebRtcSession::create(offerer_opts);
+  auto answerer = WebRtcSession::create(answerer_opts);
+  APPARCH_CHECK(offerer.ok() && answerer.ok());
+  if (!offerer.ok() || !answerer.ok()) return;
+  APPARCH_CHECK(answerer.value().attach_turn_session(ext_turn).ok());
+  APPARCH_CHECK(!answerer.value().selected_via_relay());
+
+  APPARCH_CHECK_EQ(offerer.value().local_candidates().size(), 1U);
+  APPARCH_CHECK_EQ(answerer.value().local_candidates().size(), 1U);
+  APPARCH_CHECK(offerer.value().local_candidates()[0].type ==
+                IceCandidateType::kRelay);
+  WebRtcSdpOptions sdp_opts;
+  sdp_opts.dtls = test_webrtc_dtls_options();
+  auto offer = offerer.value().create_offer({audio_section()}, sdp_opts);
+  APPARCH_CHECK(offer.ok());
+  if (!offer.ok()) return;
+  auto answer = answerer.value().create_answer(offer.value(), {audio_section()}, sdp_opts);
+  APPARCH_CHECK(answer.ok());
+  if (!answer.ok()) return;
+  APPARCH_CHECK(offerer.value().set_remote_description(answer.value()).ok());
+
+  APPARCH_CHECK(connect_webrtc_pair(offerer.value(), answerer.value()));
+  APPARCH_CHECK(offerer.value().connected() && answerer.value().connected());
+  APPARCH_CHECK(offerer.value().selected_via_relay());
+  APPARCH_CHECK(answerer.value().selected_via_relay());
+  APPARCH_CHECK(offerer.value().srtp_suite() == SrtpSuite::kAeadAes128Gcm);
+  APPARCH_CHECK(answerer.value().srtp_suite() == SrtpSuite::kAeadAes128Gcm);
+
+  // ICE checks and DTLS-SRTP already went through ChannelData on the TURN leg.
+  APPARCH_CHECK(turn_server.channel_data_from_client.load() > 0);
+  APPARCH_CHECK(turn_server.channel_data_to_client.load() > 0);
+
+  RtpPacket rtp;
+  rtp.ssrc = 0x11223344U;
+  rtp.sequence = 42U;
+  rtp.timestamp = 9600U;
+  rtp.payload = "relay-srtp-payload-abcdefghijklmnop";
+  APPARCH_CHECK(offerer.value().send_rtp("0", rtp).ok());
+  auto got_rtp = receive_until(answerer.value(), WebRtcInboundType::kRtp, 3000);
+  APPARCH_CHECK(got_rtp.has_value());
+  if (got_rtp.has_value()) {
+    APPARCH_CHECK_EQ(got_rtp->mid, std::string("0"));
+    APPARCH_CHECK_EQ(got_rtp->rtp.payload, rtp.payload);
+    APPARCH_CHECK_EQ(got_rtp->rtp.sequence, 42U);
+  }
+
+  // Reverse direction through the relay.
+  RtpPacket rtp2;
+  rtp2.ssrc = 0x55667788U;
+  rtp2.sequence = 7U;
+  rtp2.timestamp = 12345U;
+  rtp2.payload = "reverse-relay-srtp-0123456789abcdef";
+  APPARCH_CHECK(answerer.value().send_rtp("0", rtp2).ok());
+  auto got_rtp2 = receive_until(offerer.value(), WebRtcInboundType::kRtp, 3000);
+  APPARCH_CHECK(got_rtp2.has_value());
+  if (got_rtp2.has_value()) {
+    APPARCH_CHECK_EQ(got_rtp2->rtp.payload, rtp2.payload);
+  }
+
+  APPARCH_CHECK(answerer.value().send_pli("0", rtp.ssrc).ok());
+  auto got_pli = receive_until(offerer.value(), WebRtcInboundType::kRtcp, 3000);
+  APPARCH_CHECK(got_pli.has_value());
+  if (got_pli.has_value()) {
+    APPARCH_CHECK_EQ(got_pli->rtcp.size(), 1U);
+    APPARCH_CHECK(got_pli->rtcp[0].packet_type == kRtcpTypePsfb);
+    APPARCH_CHECK(got_pli->rtcp[0].subtype_or_fmt == kRtcpFmtPli);
+  }
+
+  // External STUN Binding Request sent via answerer's relay leg to offerer:
+  // offerer's receive() answers it via ChannelData and skips STUN.
+  IceCredentials stun_creds;
+  stun_creds.local_ufrag = answerer.value().local_ice_ufrag();
+  stun_creds.remote_ufrag = offerer.value().local_ice_ufrag();
+  stun_creds.remote_password = offerer.value().local_ice_password();
+  IceCheckOptions stun_opts;
+  stun_opts.controlling = true;
+  stun_opts.use_candidate = false;
+  std::array<std::uint8_t, 12> stun_txid{};
+  auto stun_req = ice_build_binding_request_packet(1694498815U, stun_creds,
+                                                   stun_opts, &stun_txid);
+  APPARCH_CHECK(stun_req.ok());
+  if (!stun_req.ok()) return;
+  const Endpoint answerer_relayed =
+      answerer.value().local_candidates()[0].endpoint;
+  const auto before_stun_cd = turn_server.channel_data_from_client.load();
+  APPARCH_CHECK(ext_turn.send_channel(answerer_relayed, stun_req.value()).ok());
+  auto skipped = offerer.value().receive(150);
+  APPARCH_CHECK(skipped.ok() && !skipped.value().has_value());
+  APPARCH_CHECK(turn_server.channel_data_from_client.load() > before_stun_cd);
+
+  // Validation: relay_only without any TURN session rejects SDP creation.
+  WebRtcSessionOptions bad_opts;
+  bad_opts.relay_only = true;
+  auto bad = WebRtcSession::create(bad_opts);
+  APPARCH_CHECK(bad.ok());
+  if (bad.ok()) {
+    APPARCH_CHECK(!bad.value().create_offer({audio_section()}, sdp_opts).ok());
+  }
+}
+
+APPARCH_TEST_CASE("WebRtcSession mixed TURN relay answerer with direct host offerer") {
+  if (!dtls_available()) return;
+
+  mini_turn_fixture::Server turn_server("turnuser", "turnpass");
+  auto ext_turn_r = TurnSession::allocate(
+      turn_server.endpoint(), mini_turn_client_options());
+  APPARCH_CHECK(ext_turn_r.ok());
+  if (!ext_turn_r.ok()) return;
+  TurnSession ext_turn = std::move(ext_turn_r).take();
+
+  WebRtcSessionOptions offerer_opts;
+  offerer_opts.dtls = test_webrtc_dtls_options();
+  offerer_opts.controlling = true;
+  offerer_opts.ice_timeout_ms = 4000;
+  offerer_opts.ice_rto_ms = 200;
+  offerer_opts.ice_ta_ms = 10;
+
+  WebRtcSessionOptions answerer_opts;
+  answerer_opts.dtls = test_webrtc_dtls_options();
+  answerer_opts.controlling = false;
+  answerer_opts.ice_timeout_ms = 4000;
+  answerer_opts.ice_rto_ms = 200;
+  answerer_opts.ice_ta_ms = 10;
+  answerer_opts.relay_only = true;
+
+  auto offerer = WebRtcSession::create(offerer_opts);
+  auto answerer = WebRtcSession::create(answerer_opts);
+  APPARCH_CHECK(offerer.ok() && answerer.ok());
+  if (!offerer.ok() || !answerer.ok()) return;
+  APPARCH_CHECK(answerer.value().attach_turn_session(ext_turn).ok());
+
+  WebRtcSdpOptions sdp_opts;
+  sdp_opts.dtls = test_webrtc_dtls_options();
+  auto offer = offerer.value().create_offer({audio_section()}, sdp_opts);
+  APPARCH_CHECK(offer.ok());
+  if (!offer.ok()) return;
+  auto answer = answerer.value().create_answer(offer.value(), {audio_section()}, sdp_opts);
+  APPARCH_CHECK(answer.ok());
+  if (!answer.ok()) return;
+  // Answerer SDP already contains only its relay candidate; offerer keeps its
+  // host candidate and reaches that relay endpoint directly from its socket.
+  APPARCH_CHECK(offerer.value().set_remote_description(answer.value()).ok());
+  APPARCH_CHECK(connect_webrtc_pair(offerer.value(), answerer.value()));
+  APPARCH_CHECK(offerer.value().connected());
+  APPARCH_CHECK(!offerer.value().selected_via_relay());
+  APPARCH_CHECK(answerer.value().selected_via_relay());
+  APPARCH_CHECK(offerer.value().selected_remote().host ==
+                answerer.value().local_candidates()[0].endpoint.host);
+  APPARCH_CHECK_EQ(offerer.value().selected_remote().port,
+                   answerer.value().local_candidates()[0].endpoint.port);
+
+  RtpPacket rtp;
+  rtp.ssrc = 0x99AABBCCU;
+  rtp.sequence = 5U;
+  rtp.timestamp = 5000U;
+  rtp.payload = "mixed-mode-relay-leg-srtp-payload";
+  APPARCH_CHECK(offerer.value().send_rtp("0", rtp).ok());
+  auto got_rtp = receive_until(answerer.value(), WebRtcInboundType::kRtp, 3000);
+  APPARCH_CHECK(got_rtp.has_value());
+  if (got_rtp.has_value()) APPARCH_CHECK_EQ(got_rtp->rtp.payload, rtp.payload);
+
+  RtpPacket rtp2;
+  rtp2.ssrc = 0xDDEEFF00U;
+  rtp2.sequence = 9U;
+  rtp2.timestamp = 9000U;
+  rtp2.payload = "mixed-mode-return-srtp-payload-xyz";
+  APPARCH_CHECK(answerer.value().send_rtp("0", rtp2).ok());
+  auto got_rtp2 = receive_until(offerer.value(), WebRtcInboundType::kRtp, 3000);
+  APPARCH_CHECK(got_rtp2.has_value());
+  if (got_rtp2.has_value()) APPARCH_CHECK_EQ(got_rtp2->rtp.payload, rtp2.payload);
 }

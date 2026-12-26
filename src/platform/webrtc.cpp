@@ -692,6 +692,9 @@ struct WebRtcSession::Impl {
 
   WebRtcSessionOptions options;
   std::unique_ptr<UdpSocket> socket;
+  std::unique_ptr<TurnSession> owned_turn;
+  TurnSession* turn = nullptr;  // non-owning; owned_turn or attach_turn_session
+  bool selected_via_relay_flag = false;
   IceLocalCredentials local_ice;
   std::vector<IceCandidate> local_candidates;
   std::string local_sdp;
@@ -748,6 +751,56 @@ struct WebRtcSession::Impl {
            static_cast<std::uint32_t>(local_rtx_ssrcs.size() + 1U);
   }
 
+  Result<void> add_relay_candidate_from_turn() {
+    if (turn == nullptr) {
+      return state_error(__func__, "no TURN session attached");
+    }
+    if (turn->allocation().relay_transport != TurnRelayTransport::kUdp) {
+      return invalid_error(__func__,
+                           "WebRTC TURN relay requires a UDP allocation");
+    }
+    const Endpoint& relayed = turn->allocation().relayed;
+    if (relayed.host.empty() || relayed.port == 0U) {
+      return invalid_error(__func__, "TURN allocation has no relayed address");
+    }
+    for (const IceCandidate& candidate : local_candidates) {
+      if (candidate.type == IceCandidateType::kRelay) return {};
+    }
+    IceCandidate relay_candidate;
+    relay_candidate.type = IceCandidateType::kRelay;
+    relay_candidate.foundation = "2";
+    relay_candidate.component = 1;
+    relay_candidate.endpoint = relayed;
+    relay_candidate.base = local_candidates.empty()
+                              ? Endpoint{options.bind_address,
+                                         socket->port()}
+                              : local_candidates.front().endpoint;
+    relay_candidate.priority =
+        ice_candidate_priority(IceCandidateType::kRelay, 65535U, 1);
+    local_candidates.push_back(std::move(relay_candidate));
+    return {};
+  }
+
+  Result<void> send_leg(const Endpoint& to, std::string_view data,
+                        bool via_relay) {
+    if (via_relay) {
+      if (turn == nullptr) {
+        return state_error(__func__, "relay leg requested without TURN");
+      }
+      return turn->send_channel(to, data);
+    }
+    auto sent = socket->send_to(to, data.data(), data.size());
+    if (!sent) return sent.error();
+    if (sent.value() != data.size()) {
+      return Error(ErrorCode::kIo, "short datagram write");
+    }
+    return {};
+  }
+
+  Result<void> send_media(std::string_view data) {
+    return send_leg(selected_remote, data, selected_via_relay_flag);
+  }
+
   // Retransmits one cached RTP packet over its mid's RTX SSRC (RFC 4588).
   // Cache misses are ignored; returns errors from encoding/protection/sending.
   Result<void> retransmit_one(std::uint32_t primary_ssrc,
@@ -783,12 +836,8 @@ struct WebRtcSession::Impl {
     auto protected_packet =
         inserted.first->second.protect_rtp(wire.value());
     if (!protected_packet) return protected_packet.error();
-    auto sent = socket->send_to(selected_remote, protected_packet.value().data(),
-                                protected_packet.value().size());
+    auto sent = send_media(protected_packet.value());
     if (!sent) return sent.error();
-    if (sent.value() != protected_packet.value().size()) {
-      return Error(ErrorCode::kIo, "short SRTP RTX datagram write");
-    }
     ++retransmitted_packets;
     return {};
   }
@@ -896,6 +945,8 @@ struct WebRtcSession::Impl {
       bool in_flight = false;
       bool nomination = false;
       bool valid = false;
+      bool via_relay = false;
+      std::uint32_t local_priority = 0U;
       std::int64_t next_send_ms = 0U;
     };
 
@@ -905,25 +956,33 @@ struct WebRtcSession::Impl {
     const int rto_ms = std::max(20, options.ice_rto_ms);
     const std::int64_t deadline =
         start + std::max(200, options.ice_timeout_ms);
-    for (std::size_t i = 0U; i < endpoints.value().size(); ++i) {
-      ActiveCheck check;
-      check.remote = endpoints.value()[i];
-      check.next_send_ms = start + static_cast<std::int64_t>(i) * ta_ms;
-      checks.push_back(check);
+    for (const Endpoint& remote : endpoints.value()) {
+      for (const IceCandidate& lc : local_candidates) {
+        if (lc.type != IceCandidateType::kHost &&
+            lc.type != IceCandidateType::kRelay) {
+          continue;
+        }
+        if (lc.type == IceCandidateType::kRelay && turn == nullptr) continue;
+        ActiveCheck check;
+        check.remote = remote;
+        check.via_relay = (lc.type == IceCandidateType::kRelay);
+        check.local_priority =
+            lc.priority != 0U
+                ? lc.priority
+                : ice_candidate_priority(lc.type, 65535U, 1);
+        check.next_send_ms =
+            start + static_cast<std::int64_t>(checks.size()) * ta_ms;
+        checks.push_back(check);
+      }
     }
 
-    const std::uint32_t local_priority =
-        local_candidates.empty()
-            ? ice_candidate_priority(IceCandidateType::kHost, 65535U, 1)
-            : local_candidates.front().priority;
     IceCredentials creds = ice_credentials;
-
     bool is_controlling = options.controlling;
     ActiveCheck nomination;
     bool nomination_in_flight = false;
 
     std::optional<Endpoint> chosen;
-    std::array<char, 65536> buffer{};
+    bool chosen_via_relay = false;
 
     auto reset_for_role_flip = [&]() {
       is_controlling = !is_controlling;
@@ -944,15 +1003,72 @@ struct WebRtcSession::Impl {
       check_options.tie_breaker = tie_breaker;
       check_options.use_candidate = use_candidate;
       auto packet = ice_build_binding_request_packet(
-          local_priority, creds, check_options, &check.txid);
+          check.local_priority, creds, check_options, &check.txid);
       if (!packet) return packet.error();
-      auto sent = socket->send_to(check.remote, packet.value().data(),
-                                  packet.value().size());
+      auto sent = send_leg(check.remote, packet.value(), check.via_relay);
       if (!sent) return sent.error();
       check.in_flight = true;
       check.nomination = use_candidate;
       check.next_send_ms = steady_ms() + rto_ms;
       return Result<void>();
+    };
+
+    auto handle_datagram = [&](std::string_view datagram, const Endpoint& from,
+                               bool via_relay) -> Result<void> {
+      if (!ice_is_stun(datagram)) return {};
+      auto inbound = ice_process_binding_datagram(
+          datagram, from, creds, is_controlling, tie_breaker);
+      if (!inbound) return inbound.error();
+      if (inbound.value().has_value()) {
+        const IceBindingPacket& packet = inbound.value().value();
+        auto replied = send_leg(packet.inbound.from, packet.reply, via_relay);
+        if (!replied) return replied.error();
+        if (packet.inbound.role_flip) reset_for_role_flip();
+        if (packet.inbound.use_candidate && !is_controlling &&
+            !packet.inbound.role_flip) {
+          chosen = packet.inbound.from;
+          chosen_via_relay = via_relay;
+        }
+        return {};
+      }
+      bool role_flipped = false;
+      for (ActiveCheck& check : checks) {
+        if (!check.in_flight || check.via_relay != via_relay) continue;
+        auto classified = ice_classify_binding_response_packet(
+            datagram, from, check.remote, check.txid, creds);
+        if (!classified || !classified.value().has_value()) continue;
+        const IceCheckResult& result = classified.value().value();
+        if (result.role_conflict) {
+          reset_for_role_flip();
+          role_flipped = true;
+          break;
+        }
+        if (result.succeeded) {
+          check.valid = true;
+          check.in_flight = false;
+          if (check.nomination && is_controlling) {
+            chosen = check.remote;
+            chosen_via_relay = via_relay;
+          }
+        }
+        break;
+      }
+      if (role_flipped || !nomination_in_flight ||
+          nomination.via_relay != via_relay) {
+        return {};
+      }
+      auto nom_classified = ice_classify_binding_response_packet(
+          datagram, from, nomination.remote, nomination.txid, creds);
+      if (nom_classified && nom_classified.value().has_value()) {
+        const IceCheckResult& result = nom_classified.value().value();
+        if (result.role_conflict) {
+          reset_for_role_flip();
+        } else if (result.succeeded && is_controlling) {
+          chosen = nomination.remote;
+          chosen_via_relay = nomination.via_relay;
+        }
+      }
+      return {};
     };
 
     while (!chosen.has_value() && steady_ms() < deadline) {
@@ -971,12 +1087,12 @@ struct WebRtcSession::Impl {
       }
       if (is_controlling && !options.aggressive_nomination &&
           !nomination_in_flight) {
-        // Regular nomination: nominate the highest-priority (earliest sorted)
-        // valid pair once checks have proved it reachable.
         for (const ActiveCheck& check : checks) {
           if (!check.valid) continue;
           nomination = ActiveCheck{};
           nomination.remote = check.remote;
+          nomination.via_relay = check.via_relay;
+          nomination.local_priority = check.local_priority;
           nomination.next_send_ms = now;
           nomination_in_flight = true;
           break;
@@ -989,71 +1105,39 @@ struct WebRtcSession::Impl {
         }
       }
 
-      // 2. Read one datagram (short timeout keeps timers ticking).
+      // 2. Read one datagram from either the direct socket or TURN relay.
       const std::int64_t remaining = deadline - steady_ms();
       if (remaining <= 0) break;
       const int wait_ms = static_cast<int>(std::min<std::int64_t>(remaining, 5));
+      std::array<char, 65536> buffer{};
       Endpoint from;
-      const IoResult received = socket->receive_from(
-          buffer.data(), buffer.size(), wait_ms, &from);
-      if (received.status != IoStatus::kOk || received.bytes == 0U) continue;
-      const std::string_view datagram(buffer.data(), received.bytes);
-
-      if (ice_is_stun(datagram)) {
-        auto inbound = ice_process_binding_datagram(
-            datagram, from, creds, is_controlling, tie_breaker);
-        if (!inbound) return inbound.error();
-        if (inbound.value().has_value()) {
-          const IceBindingPacket& packet = inbound.value().value();
-          auto replied = socket->send_to(packet.inbound.from,
-                                         packet.reply.data(),
-                                         packet.reply.size());
-          if (!replied) return replied.error();
-          if (packet.inbound.role_flip) reset_for_role_flip();
-          if (packet.inbound.use_candidate && !is_controlling &&
-              !packet.inbound.role_flip) {
-            chosen = packet.inbound.from;
-            break;
-          }
-          continue;
+      if (turn == nullptr) {
+        const IoResult received = socket->receive_from(
+            buffer.data(), buffer.size(), wait_ms, &from);
+        if (received.status == IoStatus::kOk && received.bytes > 0U) {
+          auto handled = handle_datagram(
+              std::string_view(buffer.data(), received.bytes), from, false);
+          if (!handled) return handled.error();
         }
-        // Not a Binding Request for us; check whether it answers our check.
-        bool role_flipped = false;
-        for (ActiveCheck& check : checks) {
-          if (!check.in_flight) continue;
-          auto classified = ice_classify_binding_response_packet(
-              datagram, from, check.remote, check.txid, creds);
-          if (!classified || !classified.value().has_value()) continue;
-          const IceCheckResult& result = classified.value().value();
-          if (result.role_conflict) {
-            reset_for_role_flip();
-            role_flipped = true;
-            break;
-          }
-          if (result.succeeded) {
-            check.valid = true;
-            check.in_flight = false;
-            if (check.nomination && is_controlling) {
-              chosen = check.remote;
-            }
-          }
-          break;
+      } else {
+        const IoResult received = socket->receive_from(
+            buffer.data(), buffer.size(), 0, &from);
+        if (received.status == IoStatus::kOk && received.bytes > 0U) {
+          auto handled = handle_datagram(
+              std::string_view(buffer.data(), received.bytes), from, false);
+          if (!handled) return handled.error();
         }
-        if (role_flipped) continue;
-        if (!nomination_in_flight) continue;
-        auto nom_classified = ice_classify_binding_response_packet(
-            datagram, from, nomination.remote, nomination.txid, creds);
-        if (nom_classified && nom_classified.value().has_value()) {
-          const IceCheckResult& result = nom_classified.value().value();
-          if (result.role_conflict) {
-            reset_for_role_flip();
-          } else if (result.succeeded && is_controlling) {
-            chosen = nomination.remote;
+        if (!chosen.has_value()) {
+          auto relayed = turn->receive(std::max(1, wait_ms));
+          if (!relayed) return relayed.error();
+          if (relayed.value().has_value() &&
+              !relayed.value()->payload.empty()) {
+            auto handled = handle_datagram(
+                relayed.value()->payload, relayed.value()->peer, true);
+            if (!handled) return handled.error();
           }
         }
       }
-      // Non-STUN datagrams before ICE completes are ignored; DTLS starts once
-      // a pair has been nominated.
     }
 
     if (!chosen.has_value()) {
@@ -1062,6 +1146,7 @@ struct WebRtcSession::Impl {
     }
     this->controlling = is_controlling;
     selected_remote = *chosen;
+    selected_via_relay_flag = chosen_via_relay;
     return {};
   }
 
@@ -1074,9 +1159,36 @@ struct WebRtcSession::Impl {
     if (dtls_options.handshake_timeout_ms <= 0) {
       dtls_options.handshake_timeout_ms = 5000;
     }
-    auto negotiated_dtls = dtls_srtp_handshake(
-        *socket, selected_remote, local_sdp, remote_sdp, dtls_options,
-        options.srtp_suites);
+    foundation::Result<DtlsSrtpSession> negotiated_dtls =
+        Error(ErrorCode::kNotConfigured, "uninitialized DTLS handshake");
+    if (selected_via_relay_flag) {
+      if (turn == nullptr) {
+        return state_error(__func__, "relay pair selected without TURN");
+      }
+      DtlsDatagramTransport transport;
+      transport.send = [this](const Endpoint& to,
+                              std::string_view data) -> Result<void> {
+        return turn->send_channel(to, data);
+      };
+      transport.receive = [this](int timeout_ms)
+          -> Result<std::optional<std::pair<std::string, Endpoint>>> {
+        auto received = turn->receive(timeout_ms);
+        if (!received) return received.error();
+        if (!received.value().has_value()) {
+          return std::optional<std::pair<std::string, Endpoint>>{};
+        }
+        return std::optional<std::pair<std::string, Endpoint>>{
+            std::make_pair(std::move(received.value()->payload),
+                           received.value()->peer)};
+      };
+      negotiated_dtls = dtls_srtp_handshake(
+          transport, selected_remote, local_sdp, remote_sdp, dtls_options,
+          options.srtp_suites);
+    } else {
+      negotiated_dtls = dtls_srtp_handshake(
+          *socket, selected_remote, local_sdp, remote_sdp, dtls_options,
+          options.srtp_suites);
+    }
     if (!negotiated_dtls) return negotiated_dtls.error();
     DtlsSrtpSession session = std::move(negotiated_dtls).take();
     const Endpoint dtls_peer = session.dtls.peer();
@@ -1149,7 +1261,24 @@ Result<WebRtcSession> WebRtcSession::create(
                          session.impl_->socket->port()};
   host_candidate.priority =
       ice_candidate_priority(IceCandidateType::kHost, 65535U, 1);
-  session.impl_->local_candidates.push_back(std::move(host_candidate));
+  if (!options.relay_only) {
+    session.impl_->local_candidates.push_back(std::move(host_candidate));
+  }
+  if (options.turn_server.port != 0U &&
+      !options.turn_options.username.empty()) {
+    if (options.turn_options.relay_transport != TurnRelayTransport::kUdp) {
+      return invalid_error(__func__,
+                           "WebRTC TURN relay requires a UDP allocation");
+    }
+    auto allocated = TurnSession::allocate(options.turn_server,
+                                           options.turn_options);
+    if (!allocated) return allocated.error();
+    session.impl_->owned_turn =
+        std::make_unique<TurnSession>(std::move(allocated).take());
+    session.impl_->turn = session.impl_->owned_turn.get();
+    auto added = session.impl_->add_relay_candidate_from_turn();
+    if (!added) return added.error();
+  }
   return session;
 }
 
@@ -1158,6 +1287,12 @@ Result<std::string> WebRtcSession::create_offer(
     const WebRtcSdpOptions& sdp_options) {
   if (impl_->has_local) {
     return state_error(__func__, "local offer was already created");
+  }
+  if (impl_->options.relay_only && impl_->turn == nullptr) {
+    return state_error(__func__, "relay_only requires a TURN session");
+  }
+  if (impl_->local_candidates.empty()) {
+    return state_error(__func__, "no local ICE candidates available");
   }
   WebRtcSdpOptions opts = sdp_options;
   opts.dtls = sdp_options.dtls;
@@ -1168,7 +1303,9 @@ Result<std::string> WebRtcSession::create_offer(
     opts.connection_address = impl_->local_candidates.front().endpoint.host;
   }
   // Advertise the actual bound socket port (BUNDLE transport port).
-  opts.port = impl_->socket->port();
+  opts.port = impl_->options.relay_only
+                  ? impl_->local_candidates.front().endpoint.port
+                  : impl_->socket->port();
   auto offer = webrtc_make_offer(sections, opts);
   if (!offer) return offer.error();
   impl_->local_sdp = offer.value();
@@ -1183,6 +1320,12 @@ Result<std::string> WebRtcSession::create_answer(
   if (impl_->has_local) {
     return state_error(__func__, "local description was already created");
   }
+  if (impl_->options.relay_only && impl_->turn == nullptr) {
+    return state_error(__func__, "relay_only requires a TURN session");
+  }
+  if (impl_->local_candidates.empty()) {
+    return state_error(__func__, "no local ICE candidates available");
+  }
   WebRtcSdpOptions opts = sdp_options;
   opts.dtls = sdp_options.dtls;
   opts.answer_setup = impl_->options.answer_setup;
@@ -1192,7 +1335,9 @@ Result<std::string> WebRtcSession::create_answer(
   if (opts.connection_address.empty()) {
     opts.connection_address = impl_->local_candidates.front().endpoint.host;
   }
-  opts.port = impl_->socket->port();
+  opts.port = impl_->options.relay_only
+                  ? impl_->local_candidates.front().endpoint.port
+                  : impl_->socket->port();
   auto answer = webrtc_make_answer(offer_sdp, local_sections, opts);
   if (!answer) return answer.error();
 
@@ -1241,9 +1386,30 @@ Result<void> WebRtcSession::connect() {
       impl_->ice_credentials.remote_password.empty()) {
     return invalid_error(__func__, "remote ICE credentials are incomplete");
   }
+  if (impl_->options.relay_only && impl_->turn == nullptr) {
+    return state_error(__func__, "relay_only requires a TURN session");
+  }
   auto ice = impl_->run_ice();
   if (!ice) return ice.error();
   return impl_->run_dtls_and_keys();
+}
+
+foundation::Result<void> WebRtcSession::attach_turn_session(
+    TurnSession& turn) {
+  if (impl_->connected || impl_->has_local) {
+    return state_error(__func__,
+                       "attach_turn_session must run before SDP creation");
+  }
+  if (turn.allocation().relay_transport != TurnRelayTransport::kUdp) {
+    return invalid_error(__func__,
+                         "WebRTC TURN relay requires a UDP allocation");
+  }
+  impl_->turn = &turn;
+  return impl_->add_relay_candidate_from_turn();
+}
+
+bool WebRtcSession::selected_via_relay() const noexcept {
+  return impl_->selected_via_relay_flag;
 }
 
 bool WebRtcSession::connected() const noexcept { return impl_->connected; }
@@ -1459,14 +1625,7 @@ Result<void> WebRtcSession::send_rtp(const std::string& mid, RtpPacket packet) {
       packet.ssrc, impl_->srtp_session->send_keys, impl_->srtp_session->suite);
   auto protected_packet = inserted.first->second.protect_rtp(wire.value());
   if (!protected_packet) return protected_packet.error();
-  auto sent = impl_->socket->send_to(
-      impl_->selected_remote, protected_packet.value().data(),
-      protected_packet.value().size());
-  if (!sent) return sent.error();
-  if (sent.value() != protected_packet.value().size()) {
-    return Error(ErrorCode::kIo, "short SRTP datagram write");
-  }
-  return {};
+  return impl_->send_media(protected_packet.value());
 }
 
 Result<void> WebRtcSession::send_rtcp(std::string_view mid,
@@ -1483,11 +1642,7 @@ Result<void> WebRtcSession::send_rtcp(std::string_view mid,
   }
   auto protected_packet = impl_->rtcp_send_ctx->protect_rtcp(plain_rtcp);
   if (!protected_packet) return protected_packet.error();
-  auto sent = impl_->socket->send_to(
-      impl_->selected_remote, protected_packet.value().data(),
-      protected_packet.value().size());
-  if (!sent) return sent.error();
-  return {};
+  return impl_->send_media(protected_packet.value());
 }
 
 Result<std::optional<WebRtcInboundPacket>> WebRtcSession::receive(
@@ -1497,6 +1652,7 @@ Result<std::optional<WebRtcInboundPacket>> WebRtcSession::receive(
   }
   const std::int64_t deadline = steady_ms() + std::max(0, timeout_ms);
   std::vector<char> buffer(65536U);
+  std::string relay_storage;
   for (;;) {
     const std::int64_t remaining = deadline - steady_ms();
     const int wait_ms =
@@ -1506,13 +1662,34 @@ Result<std::optional<WebRtcInboundPacket>> WebRtcSession::receive(
                               : static_cast<int>(
                                     std::min<std::int64_t>(remaining, 60000)));
     Endpoint from;
-    const IoResult received = impl_->socket->receive_from(
-        buffer.data(), buffer.size(), wait_ms, &from);
-    if (received.status != IoStatus::kOk) {
-      return std::optional<WebRtcInboundPacket>(std::nullopt);
+    std::string_view datagram;
+    if (impl_->selected_via_relay_flag && impl_->turn != nullptr) {
+      auto relayed = impl_->turn->receive(wait_ms);
+      if (!relayed) return relayed.error();
+      if (!relayed.value().has_value() ||
+          relayed.value()->payload.size() < 2U) {
+        if (timeout_ms <= 0 || steady_ms() >= deadline) {
+          return std::optional<WebRtcInboundPacket>(std::nullopt);
+        }
+        continue;
+      }
+      relay_storage = std::move(relayed.value()->payload);
+      from = relayed.value()->peer;
+      datagram = relay_storage;
+    } else {
+      const IoResult received = impl_->socket->receive_from(
+          buffer.data(), buffer.size(), wait_ms, &from);
+      if (received.status != IoStatus::kOk) {
+        return std::optional<WebRtcInboundPacket>(std::nullopt);
+      }
+      if (received.bytes < 2U) {
+        if (timeout_ms <= 0) {
+          return std::optional<WebRtcInboundPacket>(std::nullopt);
+        }
+        continue;
+      }
+      datagram = std::string_view(buffer.data(), received.bytes);
     }
-    if (received.bytes < 2U) continue;
-    const std::string_view datagram(buffer.data(), received.bytes);
     const std::uint8_t b0 = static_cast<std::uint8_t>(datagram[0]);
     const std::uint8_t b1 = static_cast<std::uint8_t>(datagram[1]);
 
@@ -1522,8 +1699,8 @@ Result<std::optional<WebRtcInboundPacket>> WebRtcSession::receive(
           impl_->tie_breaker);
       if (inbound && inbound.value().has_value()) {
         const IceBindingPacket& packet = inbound.value().value();
-        auto replied = impl_->socket->send_to(
-            packet.inbound.from, packet.reply.data(), packet.reply.size());
+        auto replied = impl_->send_leg(
+            packet.inbound.from, packet.reply, impl_->selected_via_relay_flag);
         if (!replied) return replied.error();
         if (packet.inbound.role_flip) impl_->controlling = !impl_->controlling;
       }

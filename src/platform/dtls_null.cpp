@@ -29,6 +29,27 @@ foundation::Result<void> DtlsSession::accept(UdpSocket&, const DtlsOptions&) {
   return unsupported_error();
 }
 
+foundation::Result<void> DtlsSession::connect(
+    const DtlsDatagramTransport&, const Endpoint&, const DtlsOptions&) {
+  return unsupported_error();
+}
+
+foundation::Result<void> DtlsSession::accept(
+    const DtlsDatagramTransport&, const DtlsOptions&) {
+  return unsupported_error();
+}
+
+foundation::Result<void> DtlsSession::connect_impl(
+    UdpSocket*, const DtlsDatagramTransport*, const Endpoint&,
+    const DtlsOptions&) {
+  return unsupported_error();
+}
+
+foundation::Result<void> DtlsSession::accept_impl(
+    UdpSocket*, const DtlsDatagramTransport*, const DtlsOptions&) {
+  return unsupported_error();
+}
+
 foundation::Result<void> DtlsSession::send(std::string_view) {
   return unsupported_error();
 }

@@ -25,6 +25,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -67,6 +68,7 @@ std::string ssl_error_text() {
 
 struct DtlsBioState {
   UdpSocket* socket = nullptr;
+  DtlsDatagramTransport custom;
   Endpoint peer;
   bool has_peer = false;
   int read_timeout_ms = 100;
@@ -74,9 +76,19 @@ struct DtlsBioState {
 
 int bio_write(BIO* bio, const char* data, int size) {
   auto* state = static_cast<DtlsBioState*>(BIO_get_data(bio));
-  if (state == nullptr || state->socket == nullptr || size <= 0) return -1;
+  if (state == nullptr || size <= 0) return -1;
   BIO_clear_retry_flags(bio);
   if (!state->has_peer) return -1;
+  if (state->custom.send) {
+    auto sent = state->custom.send(
+        state->peer, std::string_view(data, static_cast<std::size_t>(size)));
+    if (!sent) {
+      BIO_set_retry_write(bio);
+      return -1;
+    }
+    return size;
+  }
+  if (state->socket == nullptr) return -1;
   auto sent = state->socket->send_to(state->peer, data,
                                      static_cast<std::size_t>(size));
   if (!sent || sent.value() != static_cast<std::size_t>(size)) {
@@ -97,7 +109,8 @@ bool is_dtls_record(const char* data, std::size_t size) {
 
 int bio_read(BIO* bio, char* data, int size) {
   auto* state = static_cast<DtlsBioState*>(BIO_get_data(bio));
-  if (state == nullptr || state->socket == nullptr || size <= 0) return -1;
+  if (state == nullptr || size <= 0) return -1;
+  if (state->socket == nullptr && !state->custom.receive) return -1;
   BIO_clear_retry_flags(bio);
   const int budget_ms = std::max(0, state->read_timeout_ms);
   const std::int64_t deadline = now_ms() + budget_ms;
@@ -107,6 +120,22 @@ int bio_read(BIO* bio, char* data, int size) {
             ? 0
             : static_cast<int>(std::max<std::int64_t>(
                   0, std::min<std::int64_t>(deadline - now_ms(), 60000)));
+    if (state->custom.receive) {
+      auto got = state->custom.receive(wait_ms);
+      if (!got || !got.value().has_value()) break;
+      const std::string& payload = got.value().value().first;
+      if (payload.size() > static_cast<std::size_t>(size) ||
+          !is_dtls_record(payload.data(), payload.size())) {
+        if (budget_ms == 0 || now_ms() >= deadline) break;
+        continue;
+      }
+      if (!state->has_peer) {
+        state->peer = got.value().value().second;
+        state->has_peer = true;
+      }
+      std::memcpy(data, payload.data(), payload.size());
+      return static_cast<int>(payload.size());
+    }
     Endpoint from;
     const IoResult result = state->socket->receive_from(
         data, static_cast<std::size_t>(size), wait_ms, &from);
@@ -446,6 +475,21 @@ DtlsSession& DtlsSession::operator=(DtlsSession&&) noexcept = default;
 foundation::Result<void> DtlsSession::connect(UdpSocket& socket,
                                               const Endpoint& peer,
                                               const DtlsOptions& options) {
+  return connect_impl(&socket, nullptr, peer, options);
+}
+
+foundation::Result<void> DtlsSession::connect(
+    const DtlsDatagramTransport& transport, const Endpoint& peer,
+    const DtlsOptions& options) {
+  if (!transport.send || !transport.receive) {
+    return invalid_error(__func__, "custom DTLS transport is incomplete");
+  }
+  return connect_impl(nullptr, &transport, peer, options);
+}
+
+foundation::Result<void> DtlsSession::connect_impl(
+    UdpSocket* socket, const DtlsDatagramTransport* custom,
+    const Endpoint& peer, const DtlsOptions& options) {
   close();
   if (peer.host.empty() || peer.port == 0U) {
     return invalid_error(__func__, "invalid DTLS peer endpoint");
@@ -461,7 +505,8 @@ foundation::Result<void> DtlsSession::connect(UdpSocket& socket,
     return io_error(__func__, "BIO_new failed: " + ssl_error_text());
   }
   auto* state = new DtlsBioState();
-  state->socket = &socket;
+  state->socket = socket;
+  if (custom != nullptr) state->custom = *custom;
   state->peer = peer;
   state->has_peer = true;
   state->read_timeout_ms = 100;
@@ -481,6 +526,20 @@ foundation::Result<void> DtlsSession::connect(UdpSocket& socket,
 
 foundation::Result<void> DtlsSession::accept(UdpSocket& socket,
                                              const DtlsOptions& options) {
+  return accept_impl(&socket, nullptr, options);
+}
+
+foundation::Result<void> DtlsSession::accept(
+    const DtlsDatagramTransport& transport, const DtlsOptions& options) {
+  if (!transport.send || !transport.receive) {
+    return invalid_error(__func__, "custom DTLS transport is incomplete");
+  }
+  return accept_impl(nullptr, &transport, options);
+}
+
+foundation::Result<void> DtlsSession::accept_impl(
+    UdpSocket* socket, const DtlsDatagramTransport* custom,
+    const DtlsOptions& options) {
   close();
   auto impl = std::make_unique<Impl>();
   auto context = configure_context(&impl->context, DtlsMode::kServer, options);
@@ -493,7 +552,8 @@ foundation::Result<void> DtlsSession::accept(UdpSocket& socket,
     return io_error(__func__, "BIO_new failed: " + ssl_error_text());
   }
   auto* state = new DtlsBioState();
-  state->socket = &socket;
+  state->socket = socket;
+  if (custom != nullptr) state->custom = *custom;
   state->has_peer = false;
   state->read_timeout_ms = 100;
   BIO_set_data(bio, state);

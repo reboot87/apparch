@@ -73,4 +73,10 @@ foundation::Result<DtlsSrtpSession> dtls_srtp_handshake(
     std::string_view remote_sdp, const DtlsOptions& options,
     std::vector<SrtpSuite> suites = {});
 
+// Same handshake over a custom datagram transport (e.g. a TURN relay leg).
+foundation::Result<DtlsSrtpSession> dtls_srtp_handshake(
+    const DtlsDatagramTransport& transport, const Endpoint& peer,
+    std::string_view local_sdp, std::string_view remote_sdp,
+    const DtlsOptions& options, std::vector<SrtpSuite> suites = {});
+
 }  // namespace apparch::platform

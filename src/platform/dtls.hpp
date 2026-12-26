@@ -13,10 +13,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "foundation/core/result.hpp"
@@ -49,6 +51,18 @@ struct DtlsOptions {
   std::vector<std::string> srtp_profiles;
 };
 
+// Custom datagram transport for running DTLS over an indirect leg such as a
+// TURN relay instead of a directly bound UDP socket. Both callbacks must be
+// non-empty for the transport overloads. `receive` waits up to timeout_ms and
+// returns (payload, source_endpoint), or nullopt on timeout.
+struct DtlsDatagramTransport {
+  std::function<foundation::Result<void>(const Endpoint&, std::string_view)>
+      send;
+  std::function<foundation::Result<
+      std::optional<std::pair<std::string, Endpoint>>>(int timeout_ms)>
+      receive;
+};
+
 // True when a real DTLS backend was compiled in.
 bool dtls_available() noexcept;
 const char* dtls_backend_name() noexcept;
@@ -72,6 +86,15 @@ class DtlsSession final {
   // records that peer, and completes the handshake.
   foundation::Result<void> accept(UdpSocket& socket,
                                   const DtlsOptions& options);
+
+  // Overloads for indirect datagram transports (e.g. TURN relay). Non-DTLS
+  // datagrams received via `transport` (first byte outside 20..63) are skipped
+  // just like on a shared UDP socket. The transport must outlive the session.
+  foundation::Result<void> connect(
+      const DtlsDatagramTransport& transport, const Endpoint& peer,
+      const DtlsOptions& options);
+  foundation::Result<void> accept(
+      const DtlsDatagramTransport& transport, const DtlsOptions& options);
 
   // Sends one application datagram through SSL_write. Payloads larger than the
   // configured MTU are rejected rather than fragmented.
@@ -105,6 +128,13 @@ class DtlsSession final {
   void close();
 
  private:
+  foundation::Result<void> connect_impl(UdpSocket* socket,
+                                        const DtlsDatagramTransport* transport,
+                                        const Endpoint& peer,
+                                        const DtlsOptions& options);
+  foundation::Result<void> accept_impl(UdpSocket* socket,
+                                       const DtlsDatagramTransport* transport,
+                                       const DtlsOptions& options);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

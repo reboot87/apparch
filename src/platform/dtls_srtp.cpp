@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -225,8 +226,12 @@ Result<std::string> dtls_srtp_make_answer(std::string_view offer_sdp,
   return encode_sdp(answer);
 }
 
-Result<DtlsSrtpSession> dtls_srtp_handshake(
-    UdpSocket& socket, const Endpoint& peer, std::string_view local_sdp,
+namespace {
+using DtlsStartFn =
+    std::function<Result<void>(DtlsSession&, bool client, const DtlsOptions&)>;
+
+Result<DtlsSrtpSession> dtls_srtp_handshake_via(
+    const DtlsStartFn& start, std::string_view local_sdp,
     std::string_view remote_sdp, const DtlsOptions& options,
     std::vector<SrtpSuite> suites) {
   if (suites.empty()) suites.push_back(SrtpSuite::kAes128CmSha1_80);
@@ -287,13 +292,8 @@ Result<DtlsSrtpSession> dtls_srtp_handshake(
   DtlsOptions dtls_options = options;
   dtls_options.srtp_profiles = profile_names;
   if (!session.client) dtls_options.request_client_cert = true;
-  if (session.client) {
-    auto connected = session.dtls.connect(socket, peer, dtls_options);
-    if (!connected) return connected.error();
-  } else {
-    auto accepted = session.dtls.accept(socket, dtls_options);
-    if (!accepted) return accepted.error();
-  }
+  auto started = start(session.dtls, session.client, dtls_options);
+  if (!started) return started.error();
   auto peer_fingerprint =
       session.dtls.peer_certificate_fingerprint_sha256();
   if (!peer_fingerprint) return peer_fingerprint.error();
@@ -333,6 +333,36 @@ Result<DtlsSrtpSession> dtls_srtp_handshake(
     session.receive_keys = client_keys.value();
   }
   return session;
+}
+}  // namespace
+
+Result<DtlsSrtpSession> dtls_srtp_handshake(
+    UdpSocket& socket, const Endpoint& peer, std::string_view local_sdp,
+    std::string_view remote_sdp, const DtlsOptions& options,
+    std::vector<SrtpSuite> suites) {
+  return dtls_srtp_handshake_via(
+      [&](DtlsSession& dtls, bool client,
+          const DtlsOptions& opts) -> Result<void> {
+        if (client) return dtls.connect(socket, peer, opts);
+        return dtls.accept(socket, opts);
+      },
+      local_sdp, remote_sdp, options, std::move(suites));
+}
+
+Result<DtlsSrtpSession> dtls_srtp_handshake(
+    const DtlsDatagramTransport& transport, const Endpoint& peer,
+    std::string_view local_sdp, std::string_view remote_sdp,
+    const DtlsOptions& options, std::vector<SrtpSuite> suites) {
+  if (!transport.send || !transport.receive) {
+    return invalid_error(__func__, "custom DTLS transport is incomplete");
+  }
+  return dtls_srtp_handshake_via(
+      [&](DtlsSession& dtls, bool client,
+          const DtlsOptions& opts) -> Result<void> {
+        if (client) return dtls.connect(transport, peer, opts);
+        return dtls.accept(transport, opts);
+      },
+      local_sdp, remote_sdp, options, std::move(suites));
 }
 
 }  // namespace apparch::platform
