@@ -39,6 +39,12 @@
 // (`QuicTlsOptions::coalesce_packets`), in addition to receiving coalesced
 // long-header packets plus a trailing short-header packet.
 //
+// Supports RFC 9000 section 9 connection migration and path validation on the
+// 1-RTT session (`migrate_to`, `on_peer_address_change`, `path_validated`,
+// `rebinding_detected`, `issue_connection_id`, `retire_connection_id`,
+// `rotate_peer_dcid`, `peer_connection_ids`). Servers proactively issue spare
+// local CIDs once 1-RTT is ready so the peer can migrate to a fresh DCID.
+//
 // Boundaries: TLS_AES_128_GCM_SHA256 only; CRYPTO and 1-RTT ACK/loss state are
 // tracked per encryption level with simple PTO backoff for handshake CRYPTO
 // retransmission (not full RFC 9002 PTO for Initial/Handshake spaces).
@@ -168,6 +174,11 @@ struct QuicTlsOptions {
   // Version Negotiation packets always end their datagram.
   bool coalesce_packets = false;
   std::size_t max_datagram_size = 0;
+  // RFC 9000 section 5.1.1 / 9.3: server automatically issues spare local
+  // connection IDs via NEW_CONNECTION_ID once 1-RTT is ready, so the client
+  // has a fresh CID available for active migration. Set false to manage CID
+  // issuance entirely through issue_connection_id().
+  bool proactive_connection_ids = true;
 };
 
 // Caller-driven TLS 1.3 + QUIC handshake and 1-RTT stream session.
@@ -236,6 +247,29 @@ class QuicTlsSession final {
   bool key_phase() const noexcept;           // current 1-RTT send Key Phase bit
   bool key_update_pending() const noexcept;  // awaiting ACK of current phase
   std::uint64_t key_update_count() const noexcept;  // completed KU generations
+
+  // RFC 9000 section 9 / 5.1: 1-RTT connection migration, path validation and
+  // Connection ID management. Callers drive UDP endpoints explicitly: deliver
+  // returned datagrams to the peer, and call on_peer_address_change() when a
+  // datagram arrives from a changed peer address with the same DCID (NAT
+  // rebinding). Do not switch the UDP destination address until
+  // path_validated() becomes true after the matching PATH_RESPONSE arrives.
+  foundation::Result<std::vector<std::string>> migrate_to(
+      std::string new_dcid);
+  foundation::Result<std::optional<std::string>> on_peer_address_change();
+  bool rebinding_detected() const noexcept;
+  bool path_validated() const noexcept;
+  foundation::Result<std::vector<std::string>> issue_connection_id(
+      std::string connection_id, std::string reset_token,
+      std::uint64_t retire_prior_to = 0U);
+  foundation::Result<std::vector<std::string>> retire_connection_id(
+      std::uint64_t sequence_number);
+  foundation::Result<std::vector<std::string>> rotate_peer_dcid();
+  std::uint64_t current_peer_dcid_sequence() const noexcept;
+  // Active peer CIDs usable as migrate_to() targets (after NEW_CONNECTION_ID
+  // frames from the peer have been received) and current local CIDs.
+  std::vector<std::string> peer_connection_ids() const noexcept;
+  std::vector<std::string> local_connection_ids() const noexcept;
 
   // RFC 9221 DATAGRAM over 1-RTT (requires max_datagram_frame_size configured
   // on both peers' transport parameters). Never retransmitted.

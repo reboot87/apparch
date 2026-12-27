@@ -398,6 +398,9 @@ struct QuicTlsEngine {
 
   std::unique_ptr<QuicConnection> one_rtt;
   std::deque<std::string> early_one_rtt;
+  // Datagrams generated during setup_one_rtt_if_ready() (e.g. proactive
+  // NEW_CONNECTION_ID frames), drained by finish_datagrams().
+  std::vector<std::string> pending_local_packets;
 
   ~QuicTlsEngine() {
     if (ssl != nullptr) SSL_free(ssl);  // also frees bio via SSL_set_bio
@@ -1229,7 +1232,12 @@ struct QuicTlsEngine {
   // when they fit and carry the same DCID; short-header/Retry/VN packets
   // always terminate a datagram.
   Result<std::vector<std::string>> finish_datagrams(
-      std::vector<std::string> in) const {
+      std::vector<std::string> in) {
+    if (!pending_local_packets.empty()) {
+      in.insert(in.begin(), pending_local_packets.begin(),
+                pending_local_packets.end());
+      pending_local_packets.clear();
+    }
     if (!options.coalesce_packets || in.empty()) return in;
     const std::size_t limit = options.max_datagram_size != 0U
                                   ? options.max_datagram_size
@@ -1584,6 +1592,24 @@ struct QuicTlsEngine {
       if (!rec.ok()) return rec.error();
     }
     early_one_rtt.clear();
+    // RFC 9000 section 5.1.1 / 9.3: give the peer spare local connection IDs
+    // so it can initiate an active migration to a fresh DCID. Respect both the
+    // peer's advertised active_connection_id_limit and our own so the peer's
+    // NEW_CONNECTION_ID validation never rejects the frames.
+    if (options.is_server && options.proactive_connection_ids) {
+      const std::uint64_t cid_limit = std::min<std::uint64_t>(
+          std::max<std::uint64_t>(2U, peer_tp->active_connection_id_limit),
+          std::max<std::uint64_t>(2U, local_tp.active_connection_id_limit));
+      const std::size_t spare =
+          std::min<std::size_t>(2U, static_cast<std::size_t>(cid_limit - 1U));
+      for (std::size_t i = 0U; i < spare; ++i) {
+        auto issued = one_rtt->issue_connection_id(
+            random_cid(local_scid.size()), random_cid(16U));
+        if (issued.ok()) {
+          pending_local_packets.push_back(std::move(issued).take());
+        }
+      }
+    }
     return {};
   }
 
@@ -2752,6 +2778,106 @@ std::uint64_t QuicTlsSession::key_update_count() const noexcept {
   return impl_ && impl_->engine.one_rtt
              ? impl_->engine.one_rtt->key_update_count()
              : 0U;
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::migrate_to(
+    std::string new_dcid) {
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (!eng.connected_flag || !eng.one_rtt) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC migration requires an established 1-RTT session");
+  }
+  auto out = eng.one_rtt->migrate_to(std::move(new_dcid));
+  if (!out.ok()) return out.error();
+  std::vector<std::string> list{std::move(out).take()};
+  eng.drain_one_rtt_aux(&list);
+  return eng.finish_datagrams(std::move(list));
+}
+
+foundation::Result<std::optional<std::string>>
+QuicTlsSession::on_peer_address_change() {
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (!eng.connected_flag || !eng.one_rtt) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC path validation requires an established 1-RTT session");
+  }
+  return eng.one_rtt->on_peer_address_change();
+}
+
+bool QuicTlsSession::rebinding_detected() const noexcept {
+  return impl_ && impl_->engine.one_rtt &&
+         impl_->engine.one_rtt->rebinding_detected();
+}
+
+bool QuicTlsSession::path_validated() const noexcept {
+  return impl_ && impl_->engine.one_rtt &&
+         impl_->engine.one_rtt->path_validated();
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::issue_connection_id(
+    std::string connection_id, std::string reset_token,
+    std::uint64_t retire_prior_to) {
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (!eng.connected_flag || !eng.one_rtt) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC NEW_CONNECTION_ID requires an established 1-RTT session");
+  }
+  auto out = eng.one_rtt->issue_connection_id(
+      std::move(connection_id), std::move(reset_token), retire_prior_to);
+  if (!out.ok()) return out.error();
+  std::vector<std::string> list{std::move(out).take()};
+  eng.drain_one_rtt_aux(&list);
+  return eng.finish_datagrams(std::move(list));
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::retire_connection_id(
+    std::uint64_t sequence_number) {
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (!eng.connected_flag || !eng.one_rtt) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC RETIRE_CONNECTION_ID requires an established 1-RTT session");
+  }
+  auto out = eng.one_rtt->retire_connection_id(sequence_number);
+  if (!out.ok()) return out.error();
+  std::vector<std::string> list;
+  eng.drain_one_rtt_aux(&list);
+  return eng.finish_datagrams(std::move(list));
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::rotate_peer_dcid() {
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (!eng.connected_flag || !eng.one_rtt) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC DCID rotation requires an established 1-RTT session");
+  }
+  auto out = eng.one_rtt->rotate_peer_dcid();
+  if (!out.ok()) return out.error();
+  std::vector<std::string> list;
+  eng.drain_one_rtt_aux(&list);
+  return eng.finish_datagrams(std::move(list));
+}
+
+std::uint64_t QuicTlsSession::current_peer_dcid_sequence() const noexcept {
+  return impl_ && impl_->engine.one_rtt
+             ? impl_->engine.one_rtt->current_peer_dcid_sequence()
+             : 0U;
+}
+
+std::vector<std::string> QuicTlsSession::peer_connection_ids() const noexcept {
+  return impl_ && impl_->engine.one_rtt
+             ? impl_->engine.one_rtt->peer_connection_ids()
+             : std::vector<std::string>{};
+}
+
+std::vector<std::string> QuicTlsSession::local_connection_ids() const noexcept {
+  return impl_ && impl_->engine.one_rtt
+             ? impl_->engine.one_rtt->issued_connection_ids()
+             : std::vector<std::string>{};
 }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::send_datagram(

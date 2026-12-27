@@ -324,6 +324,56 @@ bool Http3TlsClient::peer_closed() const noexcept {
   return impl_ && impl_->tls.peer_closed();
 }
 
+Result<std::vector<std::string>> Http3TlsClient::migrate_to(
+    std::string new_dcid) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.migrate_to(std::move(new_dcid));
+}
+
+Result<std::optional<std::string>> Http3TlsClient::on_peer_address_change() {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.on_peer_address_change();
+}
+
+bool Http3TlsClient::rebinding_detected() const noexcept {
+  return impl_ && impl_->tls.rebinding_detected();
+}
+
+bool Http3TlsClient::path_validated() const noexcept {
+  return impl_ && impl_->tls.path_validated();
+}
+
+Result<std::vector<std::string>> Http3TlsClient::issue_connection_id(
+    std::string connection_id, std::string reset_token,
+    std::uint64_t retire_prior_to) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.issue_connection_id(
+      std::move(connection_id), std::move(reset_token), retire_prior_to);
+}
+
+Result<std::vector<std::string>> Http3TlsClient::retire_connection_id(
+    std::uint64_t sequence_number) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.retire_connection_id(sequence_number);
+}
+
+Result<std::vector<std::string>> Http3TlsClient::rotate_peer_dcid() {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.rotate_peer_dcid();
+}
+
+std::uint64_t Http3TlsClient::current_peer_dcid_sequence() const noexcept {
+  return impl_ ? impl_->tls.current_peer_dcid_sequence() : 0U;
+}
+
+std::vector<std::string> Http3TlsClient::peer_connection_ids() const noexcept {
+  return impl_ ? impl_->tls.peer_connection_ids() : std::vector<std::string>{};
+}
+
+std::vector<std::string> Http3TlsClient::local_connection_ids() const noexcept {
+  return impl_ ? impl_->tls.local_connection_ids() : std::vector<std::string>{};
+}
+
 QuicTlsSession& Http3TlsClient::transport() noexcept { return impl_->tls; }
 const QuicTlsSession& Http3TlsClient::transport() const noexcept {
   return impl_->tls;
@@ -447,6 +497,56 @@ bool Http3TlsServer::peer_closed() const noexcept {
 
 bool Http3TlsServer::early_data_accepted() const noexcept {
   return impl_ && impl_->tls.early_data_accepted();
+}
+
+Result<std::vector<std::string>> Http3TlsServer::migrate_to(
+    std::string new_dcid) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.migrate_to(std::move(new_dcid));
+}
+
+Result<std::optional<std::string>> Http3TlsServer::on_peer_address_change() {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.on_peer_address_change();
+}
+
+bool Http3TlsServer::rebinding_detected() const noexcept {
+  return impl_ && impl_->tls.rebinding_detected();
+}
+
+bool Http3TlsServer::path_validated() const noexcept {
+  return impl_ && impl_->tls.path_validated();
+}
+
+Result<std::vector<std::string>> Http3TlsServer::issue_connection_id(
+    std::string connection_id, std::string reset_token,
+    std::uint64_t retire_prior_to) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.issue_connection_id(
+      std::move(connection_id), std::move(reset_token), retire_prior_to);
+}
+
+Result<std::vector<std::string>> Http3TlsServer::retire_connection_id(
+    std::uint64_t sequence_number) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.retire_connection_id(sequence_number);
+}
+
+Result<std::vector<std::string>> Http3TlsServer::rotate_peer_dcid() {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.rotate_peer_dcid();
+}
+
+std::uint64_t Http3TlsServer::current_peer_dcid_sequence() const noexcept {
+  return impl_ ? impl_->tls.current_peer_dcid_sequence() : 0U;
+}
+
+std::vector<std::string> Http3TlsServer::peer_connection_ids() const noexcept {
+  return impl_ ? impl_->tls.peer_connection_ids() : std::vector<std::string>{};
+}
+
+std::vector<std::string> Http3TlsServer::local_connection_ids() const noexcept {
+  return impl_ ? impl_->tls.local_connection_ids() : std::vector<std::string>{};
 }
 
 QuicTlsSession& Http3TlsServer::transport() noexcept { return impl_->tls; }

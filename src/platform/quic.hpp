@@ -497,6 +497,12 @@ class QuicConnection final {
   foundation::Result<std::string> rotate_peer_dcid();
 
   std::uint64_t current_peer_dcid_sequence() const noexcept;
+  // Active peer-issued CIDs available for migration (RFC 9000 section 9.3),
+  // ordered by sequence number; retired CIDs are excluded.
+  std::vector<std::string> peer_connection_ids() const noexcept;
+  // Active locally issued CIDs (seq 0 = initial SCID first), including CIDs
+  // the remote peer may use as the Destination Connection ID when migrating.
+  std::vector<std::string> issued_connection_ids() const noexcept;
 
   QuicCongestionStats congestion_stats() const noexcept;
   QuicEcnStats ecn_stats() const noexcept;

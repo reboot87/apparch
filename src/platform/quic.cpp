@@ -2928,6 +2928,23 @@ std::uint64_t QuicConnection::current_peer_dcid_sequence() const noexcept {
   return impl_ ? impl_->peer_dcid_seq : 0U;
 }
 
+std::vector<std::string> QuicConnection::peer_connection_ids() const noexcept {
+  std::vector<std::string> ids;
+  if (!impl_) return ids;
+  ids.reserve(impl_->peer_cids.size());
+  for (const auto& entry : impl_->peer_cids) ids.push_back(entry.cid);
+  return ids;
+}
+
+std::vector<std::string> QuicConnection::issued_connection_ids() const noexcept {
+  std::vector<std::string> ids;
+  if (!impl_) return ids;
+  for (const auto& entry : impl_->issued_cids) {
+    if (!entry.second.retired) ids.push_back(entry.second.cid);
+  }
+  return ids;
+}
+
 QuicCongestionStats QuicConnection::congestion_stats() const noexcept {
   QuicCongestionStats stats;
   if (!impl_) return stats;

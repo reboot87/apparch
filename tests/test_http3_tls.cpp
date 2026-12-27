@@ -989,3 +989,102 @@ APPARCH_TEST_CASE("HTTP/3 0-RTT replay rejection resets streams and retries in 1
     APPARCH_CHECK(!client.take_response(early.value().stream_id).value().has_value());
   }
 }
+
+APPARCH_TEST_CASE(
+    "HTTP/3 over QUIC TLS 1.3 survives active migration and NAT rebinding") {
+  if (!quic_tls_available()) return;
+
+  auto cr = QuicTlsSession::create(make_client_options(true));
+  auto sr = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client_r = Http3TlsClient::create(std::move(cr).take());
+  auto server_r = Http3TlsServer::create(std::move(sr).take());
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  std::int64_t now = 1000;
+  auto c0 = client.start(now);
+  APPARCH_CHECK(c0.ok());
+  if (!c0.ok()) return;
+  APPARCH_CHECK(pump_http3_handshake(now, client, server,
+                                     std::move(c0).take(), {}));
+  APPARCH_CHECK(client.connected() && server.connected());
+
+  auto exchange = [&](const std::string& path, const std::string& body,
+                      const std::string& resp_body) -> bool {
+    Http3Request req;
+    req.authority = "localhost";
+    req.path = path;
+    req.body = body;
+    const std::uint64_t sid = client.next_stream_id();
+    auto sent = client.submit(req, now);
+    if (!sent.ok()) return false;
+    std::vector<std::string> c2s = std::move(sent).take();
+    std::vector<std::string> s2c;
+    bool answered = false;
+    bool got_response = false;
+    for (int round = 0; round < 200 && !got_response; ++round) {
+      now += 4;
+      exchange_once(client, server, now, c2s, s2c);
+      if (!answered) {
+        for (auto id : server.pending_request_streams()) {
+          if (id != sid) continue;
+          auto got = server.take_request(id);
+          if (!got.ok() || !got.value().has_value()) continue;
+          if (got.value().value().path != path ||
+              got.value().value().body != body) {
+            return false;
+          }
+          auto resp = server.submit_response(id, 200, resp_body, {}, now);
+          if (!resp.ok()) return false;
+          for (auto& p : resp.value()) s2c.push_back(std::move(p));
+          answered = true;
+        }
+      }
+      auto result = client.take_response(sid);
+      if (result.ok() && result.value().has_value() &&
+          result.value().value().status == 200 &&
+          result.value().value().body == resp_body) {
+        got_response = true;
+      }
+    }
+    return answered && got_response;
+  };
+
+  APPARCH_CHECK(exchange("/before", {}, "before-ok"));
+
+  // Server's proactive NEW_CONNECTION_ID gives the client a spare CID for
+  // active migration; HTTP/3 streams continue on the new path.
+  auto peer_ids = client.peer_connection_ids();
+  APPARCH_CHECK(peer_ids.size() >= 2U);
+  if (peer_ids.size() < 2U) return;
+  const std::string spare = peer_ids[1];
+  APPARCH_CHECK(spare != client.transport().current_dcid());
+
+  auto mig = client.migrate_to(spare);
+  APPARCH_CHECK(mig.ok());
+  if (!mig.ok()) return;
+  APPARCH_CHECK_EQ(client.transport().current_dcid(), spare);
+  APPARCH_CHECK(!client.path_validated());
+  APPARCH_CHECK(pump_http3_handshake(now, client, server,
+                                     std::move(mig).take(), {}));
+  APPARCH_CHECK(client.path_validated());
+  APPARCH_CHECK(exchange("/migrated", "migrated-body", "migrated-ok"));
+
+  // NAT rebinding on the server side (new client source address, same DCID):
+  // PATH_CHALLENGE / PATH_RESPONSE validates the path while HTTP/3 continues.
+  APPARCH_CHECK(!server.rebinding_detected());
+  auto challenge = server.on_peer_address_change();
+  APPARCH_CHECK(challenge.ok());
+  APPARCH_CHECK(challenge.value().has_value());
+  APPARCH_CHECK(server.rebinding_detected());
+  APPARCH_CHECK(!server.path_validated());
+  APPARCH_CHECK(pump_http3_handshake(now, client, server, {},
+                                     {*challenge.value()}));
+  APPARCH_CHECK(server.path_validated());
+  APPARCH_CHECK(exchange("/rebound", {}, "rebound-ok"));
+  APPARCH_CHECK(!client.closed() && !server.closed());
+}

@@ -171,6 +171,57 @@ bool QuicTlsSession::key_update_pending() const noexcept { return false; }
 
 std::uint64_t QuicTlsSession::key_update_count() const noexcept { return 0U; }
 
+foundation::Result<std::vector<std::string>> QuicTlsSession::migrate_to(
+    std::string new_dcid) {
+  (void)new_dcid;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+foundation::Result<std::optional<std::string>>
+QuicTlsSession::on_peer_address_change() {
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+bool QuicTlsSession::rebinding_detected() const noexcept { return false; }
+
+bool QuicTlsSession::path_validated() const noexcept { return false; }
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::issue_connection_id(
+    std::string connection_id, std::string reset_token,
+    std::uint64_t retire_prior_to) {
+  (void)connection_id;
+  (void)reset_token;
+  (void)retire_prior_to;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::retire_connection_id(
+    std::uint64_t sequence_number) {
+  (void)sequence_number;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::rotate_peer_dcid() {
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+std::uint64_t QuicTlsSession::current_peer_dcid_sequence() const noexcept {
+  return 0U;
+}
+
+std::vector<std::string> QuicTlsSession::peer_connection_ids() const noexcept {
+  return {};
+}
+
+std::vector<std::string> QuicTlsSession::local_connection_ids() const noexcept {
+  return {};
+}
+
 const QuicTransportParameters& QuicTlsSession::local_transport_parameters()
     const noexcept {
   static const QuicTransportParameters kDefault;

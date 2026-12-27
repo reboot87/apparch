@@ -1704,3 +1704,118 @@ APPARCH_TEST_CASE("QuicTlsSession packet coalescing respects max_datagram_size")
     if (limit == 2400U) APPARCH_CHECK(coalesced > 0U);
   }
 }
+
+APPARCH_TEST_CASE(
+    "QuicTlsSession RFC 9000 connection migration, path validation and CID renewal") {
+  if (!quic_tls_available()) return;
+
+  auto cr = QuicTlsSession::create(make_client_options());
+  auto sr = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+
+  // Migration requires an established 1-RTT session.
+  APPARCH_CHECK(!client.migrate_to("whatever").ok());
+  APPARCH_CHECK(!client.on_peer_address_change().ok());
+  APPARCH_CHECK(!client.rebinding_detected());
+  APPARCH_CHECK(!client.path_validated());
+
+  APPARCH_CHECK(pump_handshake(client, server, 1000));
+  APPARCH_CHECK(client.connected() && server.connected());
+  APPARCH_CHECK(!client.path_validated());
+  APPARCH_CHECK(!client.rebinding_detected());
+
+  // Server proactively issued a spare local CID; client learned it through
+  // NEW_CONNECTION_ID so it has a fresh DCID for active migration.
+  auto peer_ids = client.peer_connection_ids();
+  auto local_ids = server.local_connection_ids();
+  APPARCH_CHECK_EQ(peer_ids.size(), std::size_t(2U));
+  APPARCH_CHECK_EQ(local_ids.size(), std::size_t(2U));
+  if (peer_ids.size() < 2U || local_ids.size() < 2U) return;
+  const std::string spare = peer_ids[1];
+  APPARCH_CHECK(spare != client.current_dcid());
+
+  bool ok = true;
+  std::vector<std::string> to_server;
+  std::vector<std::string> to_client;
+
+  // Client actively migrates to the spare DCID and validates the new path.
+  auto mig = client.migrate_to(spare);
+  APPARCH_CHECK(mig.ok());
+  if (!mig.ok()) return;
+  APPARCH_CHECK_EQ(client.current_dcid(), spare);
+  APPARCH_CHECK(!client.path_validated());
+  to_server = std::move(mig).take();
+  deliver_all(server, to_server, 1200, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  deliver_all(client, to_client, 1205, &to_server, &ok);
+  APPARCH_CHECK(ok);
+  APPARCH_CHECK(client.path_validated());
+
+  // 1-RTT STREAM data continues over the migrated DCID.
+  auto sent = client.send_stream(0U, "after-migration", true, 1210);
+  APPARCH_CHECK(sent.ok());
+  if (!sent.ok()) return;
+  deliver_all(server, sent.value(), 1215, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  auto got = server.read_stream(0U);
+  APPARCH_CHECK(got.ok());
+  APPARCH_CHECK_EQ(got.value().data, std::string("after-migration"));
+
+  // NAT rebinding: server observes packets from a new peer address with the
+  // same DCID and emits a PATH_CHALLENGE (RFC 9000 section 9.2).
+  auto rebinding = server.on_peer_address_change();
+  APPARCH_CHECK(rebinding.ok());
+  APPARCH_CHECK(rebinding.value().has_value());
+  APPARCH_CHECK(server.rebinding_detected());
+  APPARCH_CHECK(!server.path_validated());
+  auto duplicate = server.on_peer_address_change();
+  APPARCH_CHECK(duplicate.ok());
+  APPARCH_CHECK(!duplicate.value().has_value());
+  deliver_all(client, {*rebinding.value()}, 1225, &to_server, &ok);
+  APPARCH_CHECK(ok);
+  deliver_all(server, to_server, 1230, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  APPARCH_CHECK(server.path_validated());
+
+  // CID rotation at the TLS layer: client switches to another valid peer CID,
+  // retires the previous DCID and receives a replacement CID from the server.
+  auto rotated = client.rotate_peer_dcid();
+  APPARCH_CHECK(rotated.ok());
+  if (!rotated.ok()) return;
+  APPARCH_CHECK(client.current_dcid() != spare);
+  std::vector<std::string> client_out;
+  deliver_all(server, rotated.value(), 1240, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  deliver_all(client, to_client, 1245, &client_out, &ok);
+  APPARCH_CHECK(ok);
+  deliver_all(server, client_out, 1250, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  APPARCH_CHECK_EQ(client.peer_connection_ids().size(), std::size_t(2U));
+
+  // Client issues a fresh local CID so the server can migrate in reverse.
+  const std::string client_spare = "CliSpare01";
+  auto issued = client.issue_connection_id(
+      client_spare, std::string(16U, 'k'));
+  APPARCH_CHECK(issued.ok());
+  if (!issued.ok()) return;
+  deliver_all(server, issued.value(), 1260, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  bool has_client_spare = false;
+  for (const auto& id : server.peer_connection_ids()) {
+    if (id == client_spare) has_client_spare = true;
+  }
+  APPARCH_CHECK(has_client_spare);
+
+  auto srv_mig = server.migrate_to(client_spare);
+  APPARCH_CHECK(srv_mig.ok());
+  if (!srv_mig.ok()) return;
+  APPARCH_CHECK_EQ(server.current_dcid(), client_spare);
+  deliver_all(client, srv_mig.value(), 1270, &to_server, &ok);
+  APPARCH_CHECK(ok);
+  deliver_all(server, to_server, 1275, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  APPARCH_CHECK(server.path_validated());
+}

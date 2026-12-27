@@ -107,6 +107,24 @@ class Http3TlsClient final {
   bool closed() const noexcept;
   bool peer_closed() const noexcept;
 
+  // RFC 9000 section 9 connection migration / path validation on the 1-RTT
+  // transport of this HTTP/3 session. Deliver returned datagrams to the peer;
+  // HTTP/3 control/QPACK/request streams continue unchanged across migration.
+  foundation::Result<std::vector<std::string>> migrate_to(
+      std::string new_dcid);
+  foundation::Result<std::optional<std::string>> on_peer_address_change();
+  bool rebinding_detected() const noexcept;
+  bool path_validated() const noexcept;
+  foundation::Result<std::vector<std::string>> issue_connection_id(
+      std::string connection_id, std::string reset_token,
+      std::uint64_t retire_prior_to = 0U);
+  foundation::Result<std::vector<std::string>> retire_connection_id(
+      std::uint64_t sequence_number);
+  foundation::Result<std::vector<std::string>> rotate_peer_dcid();
+  std::uint64_t current_peer_dcid_sequence() const noexcept;
+  std::vector<std::string> peer_connection_ids() const noexcept;
+  std::vector<std::string> local_connection_ids() const noexcept;
+
   // Direct access to the underlying TLS / QUIC session (ALPN, peer certificate
   // fingerprint, transport parameters, congestion stats via 1-RTT options).
   QuicTlsSession& transport() noexcept;
@@ -161,6 +179,22 @@ class Http3TlsServer final {
   bool closed() const noexcept;
   bool peer_closed() const noexcept;
   bool early_data_accepted() const noexcept;
+
+  // RFC 9000 section 9 connection migration / path validation passthroughs.
+  foundation::Result<std::vector<std::string>> migrate_to(
+      std::string new_dcid);
+  foundation::Result<std::optional<std::string>> on_peer_address_change();
+  bool rebinding_detected() const noexcept;
+  bool path_validated() const noexcept;
+  foundation::Result<std::vector<std::string>> issue_connection_id(
+      std::string connection_id, std::string reset_token,
+      std::uint64_t retire_prior_to = 0U);
+  foundation::Result<std::vector<std::string>> retire_connection_id(
+      std::uint64_t sequence_number);
+  foundation::Result<std::vector<std::string>> rotate_peer_dcid();
+  std::uint64_t current_peer_dcid_sequence() const noexcept;
+  std::vector<std::string> peer_connection_ids() const noexcept;
+  std::vector<std::string> local_connection_ids() const noexcept;
 
   QuicTlsSession& transport() noexcept;
   const QuicTlsSession& transport() const noexcept;
