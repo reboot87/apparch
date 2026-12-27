@@ -344,6 +344,10 @@ bool Http3TlsClient::path_validated() const noexcept {
   return impl_ && impl_->tls.path_validated();
 }
 
+bool Http3TlsClient::stateless_reset_received() const noexcept {
+  return impl_ && impl_->tls.stateless_reset_received();
+}
+
 Result<std::vector<std::string>> Http3TlsClient::issue_connection_id(
     std::string connection_id, std::string reset_token,
     std::uint64_t retire_prior_to, std::int64_t now_ms) {
@@ -518,6 +522,10 @@ bool Http3TlsServer::rebinding_detected() const noexcept {
 
 bool Http3TlsServer::path_validated() const noexcept {
   return impl_ && impl_->tls.path_validated();
+}
+
+bool Http3TlsServer::stateless_reset_received() const noexcept {
+  return impl_ && impl_->tls.stateless_reset_received();
 }
 
 Result<std::vector<std::string>> Http3TlsServer::issue_connection_id(

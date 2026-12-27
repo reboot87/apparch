@@ -321,6 +321,7 @@ struct QuicTlsEngine {
   std::string original_dcid;  // ODCID: first client Initial DCID (Retry tag/TP)
   std::string local_scid;
   std::string peer_scid;
+  std::string local_reset_token;  // 16-byte Stateless Reset token for our SCID
   std::string retry_scid;     // server Retry SCID / client's expected retry_source_connection_id
   std::string retry_token;    // address validation token (server issued / client echoed)
   bool retry_used = false;    // Retry exchanged on this session
@@ -393,6 +394,7 @@ struct QuicTlsEngine {
   bool connected_flag = false;
   bool closed_flag = false;
   bool peer_closed_flag = false;
+  bool stateless_reset_received_flag = false;
   bool started = false;
   std::int64_t start_ms = 0;
 
@@ -527,6 +529,13 @@ struct QuicTlsEngine {
       return 0;
     }
     QuicTransportParameters tp = std::move(parsed).take();
+    if (eng->options.is_server && tp.stateless_reset_token.has_value()) {
+      // RFC 9000 section 18.2: only servers may send 0x02.
+      eng->tp_error =
+          "stateless_reset_token transport parameter is server-only";
+      if (al != nullptr) *al = 47;  // illegal_parameter
+      return 0;
+    }
     if (!tp.initial_source_connection_id.has_value() ||
         (eng->peer_scid.empty() ||
          *tp.initial_source_connection_id != eng->peer_scid)) {
@@ -1577,6 +1586,9 @@ struct QuicTlsEngine {
     // 0-RTT and 1-RTT share one packet number space (RFC 9000 section 12.3).
     qo.initial_packet_number = options.is_server ? 0U : early_next_pn;
     qo.ecn_enabled = options.ecn_enabled;
+    qo.stateless_reset_token = local_reset_token;
+    qo.peer_stateless_reset_token =
+        peer_tp->stateless_reset_token.value_or(std::string{});
     auto conn = QuicConnection::create(std::move(qo));
     if (conn.ok() && options.ecn_enabled) {
       conn.value().note_early_ecn_counts(early_ecn.ect0, early_ecn.ect1,
@@ -2379,7 +2391,23 @@ struct QuicTlsEngine {
         if (one_rtt) {
           auto r = one_rtt->receive_packet(short_bytes, now_arg, ecn);
           if (!r.ok()) return r.error();
+          if (one_rtt->stateless_reset_received()) {
+            // RFC 9000 section 10.3.2: stop sending and discard the session.
+            stateless_reset_received_flag = true;
+            peer_closed_flag = true;
+            closed_flag = true;
+            return std::vector<std::string>{};
+          }
         } else {
+          if (peer_tp.has_value() &&
+              peer_tp->stateless_reset_token.has_value() &&
+              quic_is_stateless_reset(
+                  short_bytes, *peer_tp->stateless_reset_token)) {
+            stateless_reset_received_flag = true;
+            peer_closed_flag = true;
+            closed_flag = true;
+            return std::vector<std::string>{};
+          }
           if (early_one_rtt.size() < 64U) early_one_rtt.push_back(short_bytes);
         }
         pos = datagram.size();
@@ -2571,6 +2599,25 @@ foundation::Result<QuicTlsSession> QuicTlsSession::create(QuicTlsOptions options
   eng.options = std::move(options);
   if (eng.options.scid.empty()) eng.options.scid = random_cid(8U);
   eng.local_scid = eng.options.scid;
+  if (!eng.options.stateless_reset_token.empty() &&
+      eng.options.stateless_reset_token.size() != 16U) {
+    return invalid_error("stateless_reset_token must be 16 bytes");
+  }
+  if (!eng.options.stateless_reset_token.empty()) {
+    eng.local_reset_token = eng.options.stateless_reset_token;
+  } else if (!eng.options.stateless_reset_key.empty()) {
+    eng.local_reset_token = quic_derive_stateless_reset_token(
+        eng.options.stateless_reset_key, eng.local_scid);
+  } else {
+    eng.local_reset_token = random_cid(16U);
+  }
+  if (eng.options.is_server) {
+    // RFC 9000 section 18.2: only servers advertise 0x02 for their SCID.
+    eng.options.transport_parameters.stateless_reset_token =
+        eng.local_reset_token;
+  } else {
+    eng.options.transport_parameters.stateless_reset_token.reset();
+  }
   eng.local_tp = eng.options.transport_parameters;
   eng.local_tp.initial_source_connection_id = eng.local_scid;
   auto st = eng.setup_ssl();
@@ -2872,6 +2919,33 @@ std::size_t QuicTlsSession::pending_cid_frames() const noexcept {
   return impl_ && impl_->engine.one_rtt
              ? impl_->engine.one_rtt->pending_cid_frames()
              : 0U;
+}
+
+bool QuicTlsSession::stateless_reset_received() const noexcept {
+  return impl_ && (impl_->engine.stateless_reset_received_flag ||
+                   (impl_->engine.one_rtt &&
+                    impl_->engine.one_rtt->stateless_reset_received()));
+}
+
+std::string QuicTlsSession::local_stateless_reset_token() const {
+  return impl_ ? impl_->engine.local_reset_token : std::string{};
+}
+
+foundation::Result<std::optional<std::string>>
+QuicTlsSession::stateless_reset_for(std::string_view triggering_packet) const {
+  if (!impl_) return invalid_error("session not created");
+  const auto& eng = impl_->engine;
+  if (eng.one_rtt) return eng.one_rtt->stateless_reset_for(triggering_packet);
+  if (triggering_packet.size() < 22U) return std::optional<std::string>{};
+  const auto first = static_cast<unsigned char>(triggering_packet[0]);
+  if ((first & 0xC0U) != 0x40U) return std::optional<std::string>{};
+  if (eng.local_reset_token.size() != 16U) {
+    return std::optional<std::string>{};
+  }
+  auto pkt = quic_encode_stateless_reset(eng.local_reset_token,
+                                         triggering_packet.size() - 1U);
+  if (!pkt.ok()) return pkt.error();
+  return std::optional<std::string>(std::move(pkt).take());
 }
 
 std::uint64_t QuicTlsSession::current_peer_dcid_sequence() const noexcept {

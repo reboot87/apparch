@@ -194,6 +194,17 @@ int QuicTlsSession::path_challenge_retries() const noexcept { return 0; }
 
 std::size_t QuicTlsSession::pending_cid_frames() const noexcept { return 0U; }
 
+bool QuicTlsSession::stateless_reset_received() const noexcept { return false; }
+
+std::string QuicTlsSession::local_stateless_reset_token() const { return {}; }
+
+foundation::Result<std::optional<std::string>>
+QuicTlsSession::stateless_reset_for(std::string_view triggering_packet) const {
+  (void)triggering_packet;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
 foundation::Result<std::vector<std::string>> QuicTlsSession::issue_connection_id(
     std::string connection_id, std::string reset_token,
     std::uint64_t retire_prior_to, std::int64_t now_ms) {

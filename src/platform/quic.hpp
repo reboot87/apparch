@@ -53,6 +53,11 @@
 // NEW_/RETIRE_CONNECTION_ID frames are tracked for PTO retransmission until
 // acknowledged (or, for NEW_CONNECTION_ID, retired by the peer), and pending
 // PATH_CHALLENGE frames are re-sent on PTO backoff until PATH_RESPONSE arrives.
+// RFC 9000 section 10.3 Stateless Reset: undecryptable short-header packets
+// whose trailing 16 bytes match a known peer reset token close the connection;
+// stateless_reset_for() builds a reset packet from the local token for a
+// triggering short-header packet, and quic_derive_stateless_reset_token()
+// derives HMAC-SHA-256 based tokens from a static key and connection ID.
 
 #include <cstddef>
 #include <cstdint>
@@ -258,6 +263,22 @@ struct QuicVersionNegotiationPacket {
 foundation::Result<QuicVersionNegotiationPacket> quic_decode_version_negotiation(
     std::string_view packet);
 
+// RFC 9000 section 10.3 Stateless Reset wire helpers. A Stateless Reset is a
+// short-header packet (fixed bit set) of at least 21 bytes whose last 16 bytes
+// are a Stateless Reset Token; the preceding bytes are unpredictable.
+// `quic_derive_stateless_reset_token()` computes the recommended token as
+// HMAC-SHA-256(static_key, connection_id) truncated to 16 bytes.
+std::string quic_derive_stateless_reset_token(std::string_view static_key,
+                                              std::string_view connection_id);
+// `packet_size == 0` emits the minimum 21-byte packet; smaller non-zero sizes
+// are rejected.
+foundation::Result<std::string> quic_encode_stateless_reset(
+    std::string_view reset_token, std::size_t packet_size = 0U);
+// True when `packet` has Stateless Reset form and its trailing 16 bytes match
+// `reset_token` in constant time.
+bool quic_is_stateless_reset(std::string_view packet,
+                             std::string_view reset_token) noexcept;
+
 // Congestion controller selection (RFC 9002 NewReno, RFC 9438 CUBIC or BBR).
 enum class QuicCongestionAlgorithm : std::uint8_t {
   kNewReno = 0,
@@ -360,6 +381,12 @@ struct QuicConnectionOptions {
   // marking on outgoing packets (see outgoing_ecn_codepoint()) and RFC 9002
   // section 7.4 congestion response to peer-reported ECN-CE counts.
   bool ecn_enabled = false;
+  // RFC 9000 section 10.3 Stateless Reset. `stateless_reset_token` is the
+  // 16-byte token for our initial SCID (random when empty);
+  // `peer_stateless_reset_token` is the peer's token for its initial SCID
+  // (from its transport parameters) used to detect a Stateless Reset.
+  std::string stateless_reset_token;
+  std::string peer_stateless_reset_token;
 };
 
 // Read-only snapshot of RFC 9000 section 4 flow-control state.
@@ -489,6 +516,19 @@ class QuicConnection final {
   int path_challenge_retries() const noexcept;
   // Unacknowledged NEW_/RETIRE_CONNECTION_ID frames tracked for PTO.
   std::size_t pending_cid_frames() const noexcept;
+
+  // RFC 9000 section 10.3 Stateless Reset. receive_packet() detects an
+  // undecryptable short-header packet whose trailing 16 bytes match a known
+  // peer reset token, silently closes the connection and reports success with
+  // 0 frames; stateless_reset_received() then returns true.
+  bool stateless_reset_received() const noexcept;
+  // 16-byte Stateless Reset token assigned to our initial SCID.
+  std::string local_stateless_reset_token() const noexcept;
+  // RFC 9000 section 10.3.1: builds a Stateless Reset packet in response to an
+  // undecryptable short-header `triggering_packet`. Returns nullopt when the
+  // triggering packet is too short (<= 21 bytes) or not short-header form.
+  foundation::Result<std::optional<std::string>> stateless_reset_for(
+      std::string_view triggering_packet) const;
 
   // RFC 9000 section 5.1.1: issues a new local connection ID to the peer via
   // NEW_CONNECTION_ID (sequence numbers start at 1; seq 0 is the initial

@@ -61,6 +61,9 @@ using apparch::platform::quic_protect;
 using apparch::platform::quic_protect_packet;
 using apparch::platform::quic_unprotect;
 using apparch::platform::quic_unprotect_packet;
+using apparch::platform::quic_derive_stateless_reset_token;
+using apparch::platform::quic_encode_stateless_reset;
+using apparch::platform::quic_is_stateless_reset;
 
 std::string unhex(std::string_view text) {
   auto digit = [](char c) -> int {
@@ -2651,4 +2654,142 @@ APPARCH_TEST_CASE(
   auto no_chal = client.value().retransmit(2000 + 8 * pto);
   APPARCH_CHECK(no_chal.ok());
   APPARCH_CHECK(no_chal.value().empty());
+}
+
+APPARCH_TEST_CASE("QUIC Stateless Reset codec, detection and response") {
+  // Token derivation: HMAC-SHA-256(static_key, connection_id)[0..16).
+  const std::string token =
+      quic_derive_stateless_reset_token("static-key", "conn-id-1");
+  APPARCH_CHECK_EQ(token.size(), std::size_t(16U));
+  APPARCH_CHECK_EQ(
+      token, unhex(apparch::foundation::hmac_sha256_hex("static-key",
+                                                        "conn-id-1")
+                       .substr(0, 32)));
+  APPARCH_CHECK(token !=
+                quic_derive_stateless_reset_token("static-key", "conn-id-2"));
+  APPARCH_CHECK(token !=
+                quic_derive_stateless_reset_token("other-key", "conn-id-1"));
+
+  // Codec: minimum 21 bytes, short-header form with fixed bit, trailing token.
+  auto encoded = quic_encode_stateless_reset(token);
+  APPARCH_CHECK(encoded.ok());
+  if (!encoded.ok()) return;
+  APPARCH_CHECK_EQ(encoded.value().size(), std::size_t(21U));
+  APPARCH_CHECK_EQ(static_cast<unsigned char>(encoded.value()[0]) & 0xC0U,
+                   std::size_t(0x40U));
+  APPARCH_CHECK(quic_is_stateless_reset(encoded.value(), token));
+  APPARCH_CHECK(
+      !quic_is_stateless_reset(encoded.value(), std::string(16U, 'x')));
+  auto longer = quic_encode_stateless_reset(token, 48U);
+  APPARCH_CHECK(longer.ok());
+  APPARCH_CHECK_EQ(longer.value().size(), std::size_t(48U));
+  APPARCH_CHECK(quic_is_stateless_reset(longer.value(), token));
+  APPARCH_CHECK(!quic_encode_stateless_reset(token, 20U).ok());
+  APPARCH_CHECK(!quic_encode_stateless_reset(std::string(15U, 't')).ok());
+  std::string tampered = encoded.value();
+  tampered.back() = static_cast<char>(tampered.back() ^ 0x01);
+  APPARCH_CHECK(!quic_is_stateless_reset(tampered, token));
+  std::string no_fixed = encoded.value();
+  no_fixed[0] = 0x00;
+  APPARCH_CHECK(!quic_is_stateless_reset(no_fixed, token));
+  std::string long_form = encoded.value();
+  long_form[0] = static_cast<char>(0xC0U);
+  APPARCH_CHECK(!quic_is_stateless_reset(long_form, token));
+  APPARCH_CHECK(!quic_is_stateless_reset(std::string(20U, 's'), token));
+
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client_opts = make_peer_options(true, c2s, s2c);
+  client_opts.peer_stateless_reset_token = std::string(16U, 'S');
+  auto client = QuicConnection::create(client_opts);
+  APPARCH_CHECK(client.ok());
+  if (!client.ok()) return;
+  auto server_opts = make_peer_options(false, c2s, s2c);
+  server_opts.stateless_reset_token = std::string(16U, 'R');
+  auto server = QuicConnection::create(server_opts);
+  APPARCH_CHECK(server.ok());
+  if (!server.ok()) return;
+  APPARCH_CHECK_EQ(server.value().local_stateless_reset_token(),
+                   std::string(16U, 'R'));
+  auto bad_opts = make_peer_options(true, c2s, s2c);
+  bad_opts.peer_stateless_reset_token = std::string(15U, 'b');
+  APPARCH_CHECK(!QuicConnection::create(bad_opts).ok());
+
+  // A mismatching token is just an undecryptable packet (error, still open).
+  auto mismatched = quic_encode_stateless_reset(std::string(16U, 'X'), 32U);
+  APPARCH_CHECK(mismatched.ok());
+  if (mismatched.ok()) {
+    APPARCH_CHECK(!client.value().receive_packet(mismatched.value(), 1000).ok());
+    APPARCH_CHECK(!client.value().stateless_reset_received());
+    APPARCH_CHECK(!client.value().closed());
+  }
+  // A long-header packet ending in the token is not a Stateless Reset.
+  std::string long_with_token(32U, 'L');
+  long_with_token[0] = static_cast<char>(0xC0U);
+  long_with_token.replace(16U, 16U, std::string(16U, 'S'));
+  APPARCH_CHECK(!client.value().receive_packet(long_with_token, 1010).ok());
+  APPARCH_CHECK(!client.value().stateless_reset_received());
+
+  // Matching token on an undecryptable short-header packet terminates the
+  // connection silently and suppresses any further output.
+  auto reset = quic_encode_stateless_reset(std::string(16U, 'S'), 32U);
+  APPARCH_CHECK(reset.ok());
+  if (!reset.ok()) return;
+  auto processed = client.value().receive_packet(reset.value(), 1020);
+  APPARCH_CHECK(processed.ok());
+  APPARCH_CHECK_EQ(processed.value(), std::size_t(0U));
+  APPARCH_CHECK(client.value().stateless_reset_received());
+  APPARCH_CHECK(client.value().closed());
+  APPARCH_CHECK(!client.value().peer_closed());
+  APPARCH_CHECK(!client.value().send_stream(0U, "x", true, 1030).ok());
+  auto no_ack = client.value().take_ack();
+  APPARCH_CHECK(no_ack.ok());
+  APPARCH_CHECK(!no_ack.value().has_value());
+  auto no_ctrl = client.value().take_control();
+  APPARCH_CHECK(no_ctrl.ok());
+  APPARCH_CHECK(!no_ctrl.value().has_value());
+  auto no_retx = client.value().retransmit(1030);
+  APPARCH_CHECK(no_retx.ok());
+  APPARCH_CHECK(no_retx.value().empty());
+
+  // A token learned from NEW_CONNECTION_ID also triggers detection.
+  auto client2 = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  APPARCH_CHECK(client2.ok());
+  if (!client2.ok()) return;
+  auto iss = server.value().issue_connection_id(
+      "srv-reset-cid", std::string(16U, 'N'), 0U, 1100);
+  APPARCH_CHECK(iss.ok());
+  if (!iss.ok()) return;
+  APPARCH_CHECK(client2.value().receive_packet(iss.value(), 1110).ok());
+  auto learned = quic_encode_stateless_reset(std::string(16U, 'N'), 40U);
+  APPARCH_CHECK(learned.ok());
+  if (learned.ok()) {
+    auto r2 = client2.value().receive_packet(learned.value(), 1120);
+    APPARCH_CHECK(r2.ok());
+    APPARCH_CHECK(client2.value().stateless_reset_received());
+  }
+
+  // Sending side: answer a long enough short-header trigger with a smaller
+  // reset packet carrying our local token; too-short or long-header triggers
+  // produce nothing.
+  std::string trigger(40U, 'q');
+  trigger[0] = 0x40;
+  auto reply = server.value().stateless_reset_for(trigger);
+  APPARCH_CHECK(reply.ok());
+  APPARCH_CHECK(reply.value().has_value());
+  if (reply.ok() && reply.value().has_value()) {
+    APPARCH_CHECK_EQ(reply.value()->size(), std::size_t(39U));
+    APPARCH_CHECK(
+        quic_is_stateless_reset(*reply.value(), std::string(16U, 'R')));
+  }
+  std::string tiny(21U, 'q');
+  tiny[0] = 0x40;
+  auto none = server.value().stateless_reset_for(tiny);
+  APPARCH_CHECK(none.ok());
+  APPARCH_CHECK(!none.value().has_value());
+  std::string long_trigger = trigger;
+  long_trigger[0] = static_cast<char>(0xC0U);
+  auto none2 = server.value().stateless_reset_for(long_trigger);
+  APPARCH_CHECK(none2.ok());
+  APPARCH_CHECK(!none2.value().has_value());
 }

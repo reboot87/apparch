@@ -45,6 +45,11 @@
 // `rotate_peer_dcid`, `peer_connection_ids`). Servers proactively issue spare
 // local CIDs once 1-RTT is ready so the peer can migrate to a fresh DCID.
 //
+// Supports RFC 9000 section 10.3 Stateless Reset: the server advertises its
+// initial-SCID reset token in transport parameter 0x02, undecryptable
+// short-header packets matching a known peer token close the session, and
+// stateless_reset_for() builds a reset packet from the local token.
+//
 // Boundaries: TLS_AES_128_GCM_SHA256 only; CRYPTO and 1-RTT ACK/loss state are
 // tracked per encryption level with simple PTO backoff for handshake CRYPTO
 // retransmission (not full RFC 9002 PTO for Initial/Handshake spaces).
@@ -179,6 +184,13 @@ struct QuicTlsOptions {
   // has a fresh CID available for active migration. Set false to manage CID
   // issuance entirely through issue_connection_id().
   bool proactive_connection_ids = true;
+  // RFC 9000 section 10.3 Stateless Reset. `stateless_reset_key` (optional
+  // shared secret) derives our initial-SCID reset token as
+  // HMAC-SHA-256(key, scid)[0..16); `stateless_reset_token` sets the 16-byte
+  // token explicitly. When both are empty a random token is generated.
+  // Servers advertise their token in transport parameter 0x02.
+  std::string stateless_reset_key;
+  std::string stateless_reset_token;
 };
 
 // Caller-driven TLS 1.3 + QUIC handshake and 1-RTT stream session.
@@ -268,6 +280,18 @@ class QuicTlsSession final {
   foundation::Result<std::vector<std::string>> rotate_peer_dcid();
   int path_challenge_retries() const noexcept;
   std::size_t pending_cid_frames() const noexcept;
+
+  // RFC 9000 section 10.3 Stateless Reset: true when an undecryptable
+  // short-header packet matched a peer reset token and terminated the session
+  // (closed() also becomes true; no further packets are sent).
+  bool stateless_reset_received() const noexcept;
+  // 16-byte Stateless Reset token assigned to our initial SCID.
+  std::string local_stateless_reset_token() const;
+  // Builds a Stateless Reset packet for an undecryptable short-header
+  // `triggering_packet` (nullopt when the packet is too short or not
+  // short-header form).
+  foundation::Result<std::optional<std::string>> stateless_reset_for(
+      std::string_view triggering_packet) const;
   std::uint64_t current_peer_dcid_sequence() const noexcept;
   // Active peer CIDs usable as migrate_to() targets (after NEW_CONNECTION_ID
   // frames from the peer have been received) and current local CIDs.

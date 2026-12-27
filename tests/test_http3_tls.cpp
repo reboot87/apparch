@@ -1088,3 +1088,40 @@ APPARCH_TEST_CASE(
   APPARCH_CHECK(exchange("/rebound", {}, "rebound-ok"));
   APPARCH_CHECK(!client.closed() && !server.closed());
 }
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS observes peer Stateless Reset") {
+  if (!quic_tls_available()) return;
+  auto server_opts = make_server_options();
+  server_opts.stateless_reset_key = "h3-reset-key";
+  auto cr = QuicTlsSession::create(make_client_options(false));
+  auto sr = QuicTlsSession::create(server_opts);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client_r = Http3TlsClient::create(std::move(cr).take());
+  auto server_r = Http3TlsServer::create(std::move(sr).take());
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+  std::int64_t now = 4000;
+  auto c0 = client.start(now);
+  APPARCH_CHECK(c0.ok());
+  if (!c0.ok()) return;
+  APPARCH_CHECK(pump_http3_handshake(now, client, server,
+                                     std::move(c0).take(), {}));
+  APPARCH_CHECK(client.connected() && server.connected());
+  APPARCH_CHECK(!client.stateless_reset_received());
+
+  const std::string token =
+      server.transport().local_stateless_reset_token();
+  APPARCH_CHECK_EQ(token.size(), std::size_t(16U));
+  auto reset = quic_encode_stateless_reset(token, 40U);
+  APPARCH_CHECK(reset.ok());
+  if (!reset.ok()) return;
+  auto r = client.receive(reset.value(), now + 10);
+  APPARCH_CHECK(r.ok());
+  if (r.ok()) APPARCH_CHECK(r.value().empty());
+  APPARCH_CHECK(client.stateless_reset_received());
+  APPARCH_CHECK(client.closed());
+  APPARCH_CHECK(client.peer_closed());
+}

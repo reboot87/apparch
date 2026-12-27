@@ -1899,3 +1899,120 @@ APPARCH_TEST_CASE(
   APPARCH_CHECK(got.ok());
   APPARCH_CHECK_EQ(got.value().data, std::string("tls-after-loss-recovery"));
 }
+
+APPARCH_TEST_CASE(
+    "QuicTlsSession Stateless Reset token advertisement, detection and response") {
+  if (!quic_tls_available()) return;
+
+  // Server derives its initial-SCID token from the shared static key and
+  // advertises it in transport parameter 0x02; the client learns it.
+  auto server_opts = make_server_options();
+  server_opts.stateless_reset_key = "server-reset-secret";
+  auto cr = QuicTlsSession::create(make_client_options());
+  auto sr = QuicTlsSession::create(server_opts);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+  const std::string expected_token =
+      quic_derive_stateless_reset_token("server-reset-secret", "Sscid123");
+  APPARCH_CHECK_EQ(server.local_stateless_reset_token(), expected_token);
+  APPARCH_CHECK_EQ(server.local_stateless_reset_token().size(),
+                   std::size_t(16U));
+  APPARCH_CHECK(pump_handshake(client, server, 1000));
+  APPARCH_CHECK(client.connected() && server.connected());
+  auto peer_tp = client.peer_transport_parameters();
+  APPARCH_CHECK(peer_tp.has_value());
+  if (peer_tp.has_value()) {
+    APPARCH_CHECK(peer_tp->stateless_reset_token.has_value());
+    if (peer_tp->stateless_reset_token.has_value()) {
+      APPARCH_CHECK_EQ(*peer_tp->stateless_reset_token, expected_token);
+    }
+  }
+  APPARCH_CHECK(!client.stateless_reset_received());
+
+  // A Stateless Reset matching the server token closes the client session
+  // silently and suppresses any further output.
+  auto reset = quic_encode_stateless_reset(expected_token, 40U);
+  APPARCH_CHECK(reset.ok());
+  if (!reset.ok()) return;
+  auto r = client.receive(reset.value(), 1500);
+  APPARCH_CHECK(r.ok());
+  if (r.ok()) APPARCH_CHECK(r.value().empty());
+  APPARCH_CHECK(client.stateless_reset_received());
+  APPARCH_CHECK(client.closed());
+  APPARCH_CHECK(client.peer_closed());
+  auto retx = client.retransmit(1510);
+  APPARCH_CHECK(!retx.ok());
+  auto sent = client.send_stream(0U, "after-reset", true, 1520);
+  APPARCH_CHECK(!sent.ok());
+
+  // The server answers a long enough short-header trigger with a smaller
+  // reset packet carrying its local token; short triggers get nothing.
+  std::string trigger(48U, 'z');
+  trigger[0] = 0x40;
+  auto reply = server.stateless_reset_for(trigger);
+  APPARCH_CHECK(reply.ok());
+  APPARCH_CHECK(reply.value().has_value());
+  if (reply.ok() && reply.value().has_value()) {
+    APPARCH_CHECK_EQ(reply.value()->size(), std::size_t(47U));
+    APPARCH_CHECK(quic_is_stateless_reset(*reply.value(), expected_token));
+  }
+  std::string tiny(21U, 'z');
+  tiny[0] = 0x40;
+  auto none = server.stateless_reset_for(tiny);
+  APPARCH_CHECK(none.ok());
+  APPARCH_CHECK(!none.value().has_value());
+
+  // A reset carrying an unknown token is rejected as an undecryptable packet.
+  auto cr2 = QuicTlsSession::create(make_client_options());
+  auto sr2 = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(cr2.ok() && sr2.ok());
+  if (!cr2.ok() || !sr2.ok()) return;
+  auto client2 = std::move(cr2).take();
+  auto server2 = std::move(sr2).take();
+  APPARCH_CHECK(pump_handshake(client2, server2, 2000));
+  auto bogus = quic_encode_stateless_reset(std::string(16U, 'B'), 40U);
+  APPARCH_CHECK(bogus.ok());
+  if (bogus.ok()) {
+    auto bad = client2.receive(bogus.value(), 2500);
+    APPARCH_CHECK(!bad.ok());
+    APPARCH_CHECK(!client2.stateless_reset_received());
+    APPARCH_CHECK(!client2.closed());
+  }
+
+  // Explicit token override and client TP sanitisation (clients must not send
+  // the server-only 0x02 parameter).
+  auto server_opts3 = make_server_options();
+  server_opts3.stateless_reset_token = std::string(16U, 'T');
+  auto client_opts3 = make_client_options();
+  client_opts3.transport_parameters.stateless_reset_token =
+      std::string(16U, 'C');
+  auto cr3 = QuicTlsSession::create(client_opts3);
+  auto sr3 = QuicTlsSession::create(server_opts3);
+  APPARCH_CHECK(cr3.ok() && sr3.ok());
+  if (!cr3.ok() || !sr3.ok()) return;
+  auto client3 = std::move(cr3).take();
+  auto server3 = std::move(sr3).take();
+  APPARCH_CHECK_EQ(server3.local_stateless_reset_token(),
+                   std::string(16U, 'T'));
+  APPARCH_CHECK_EQ(client3.local_stateless_reset_token().size(),
+                   std::size_t(16U));
+  APPARCH_CHECK(pump_handshake(client3, server3, 3000));
+  auto srv_tp = server3.peer_transport_parameters();
+  APPARCH_CHECK(srv_tp.has_value());
+  if (srv_tp.has_value()) {
+    APPARCH_CHECK(!srv_tp->stateless_reset_token.has_value());
+  }
+  auto cli_tp = client3.peer_transport_parameters();
+  APPARCH_CHECK(cli_tp.has_value());
+  if (cli_tp.has_value()) {
+    APPARCH_CHECK(cli_tp->stateless_reset_token.has_value());
+    if (cli_tp->stateless_reset_token.has_value()) {
+      APPARCH_CHECK_EQ(*cli_tp->stateless_reset_token, std::string(16U, 'T'));
+    }
+  }
+  auto bad_opts = make_server_options();
+  bad_opts.stateless_reset_token = std::string(15U, 'x');
+  APPARCH_CHECK(!QuicTlsSession::create(bad_opts).ok());
+}

@@ -1005,6 +1005,7 @@ struct QuicConnection::Impl {
   struct IssuedCid {
     std::string cid;
     bool retired = false;
+    std::string reset_token;
   };
   std::vector<PeerCid> peer_cids;                  // active, sorted by seq
   std::map<std::uint64_t, IssuedCid> issued_cids;  // our CIDs; seq 0 = SCID
@@ -1037,6 +1038,7 @@ struct QuicConnection::Impl {
   std::int64_t last_activity_ms = 0;
   bool activity_seen = false;
   bool peer_closed_flag = false;
+  bool stateless_reset_received_flag = false;
   std::uint64_t close_error_code_val = 0U;
   std::string close_reason_val;
 
@@ -1118,8 +1120,13 @@ struct QuicConnection::Impl {
   explicit Impl(QuicConnectionOptions o)
       : options(std::move(o)), rx_max_data(options.max_data) {
     init_congestion();
-    issued_cids.emplace(0U, IssuedCid{options.scid, false});
-    peer_cids.push_back(PeerCid{0U, options.dcid, {}});
+    if (options.stateless_reset_token.empty()) {
+      options.stateless_reset_token = random_cid_bytes(16U);
+    }
+    issued_cids.emplace(0U, IssuedCid{options.scid, false,
+                                       options.stateless_reset_token});
+    peer_cids.push_back(
+        PeerCid{0U, options.dcid, options.peer_stateless_reset_token});
     last_rx_dcid_len = options.scid.size();
     next_pn = options.initial_packet_number;
     ecn_active = options.ecn_enabled;
@@ -2282,15 +2289,16 @@ struct QuicConnection::Impl {
   void queue_issue_new_cid(std::size_t length) {
     if (length == 0U || length > 20U) return;
     const std::uint64_t seq = next_issue_seq++;
-    IssuedCid issued{random_cid_bytes(length), false};
+    IssuedCid issued{random_cid_bytes(length), false, random_cid_bytes(16U)};
     const std::string cid = issued.cid;
+    const std::string token = issued.reset_token;
     issued_cids.emplace(seq, std::move(issued));
     QuicFrame frame;
     frame.type = static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId);
     frame.sequence_number = seq;
     frame.retire_prior_to = retire_prior_to_sent;
     frame.data = cid;
-    frame.reset_token = random_cid_bytes(16U);
+    frame.reset_token = token;
     pending_control.push_back(std::move(frame));
   }
 
@@ -2412,6 +2420,10 @@ Result<QuicConnection> QuicConnection::create(QuicConnectionOptions options) {
       options.write_keys.iv.size() != 12U ||
       options.read_keys.hp.size() != 16U ||
       options.write_keys.hp.size() != 16U ||
+      (!options.stateless_reset_token.empty() &&
+       options.stateless_reset_token.size() != 16U) ||
+      (!options.peer_stateless_reset_token.empty() &&
+       options.peer_stateless_reset_token.size() != 16U) ||
       options.max_packet_payload < 64U) {
     return Error(ErrorCode::kInvalidArgument, "QUIC: invalid connection options");
   }
@@ -2510,7 +2522,22 @@ Result<std::size_t> QuicConnection::receive_packet(
       matched_dcid_len = prev_trial.second;
     }
   }
-  if (!decoded) return decoded.error();
+  if (!decoded) {
+    // RFC 9000 section 10.3.2: an undecryptable short-header packet whose
+    // trailing 16 bytes match a peer-issued Stateless Reset Token terminates
+    // the connection silently (no further packets are sent).
+    if (short_header) {
+      for (const auto& entry : s.peer_cids) {
+        if (quic_is_stateless_reset(packet, entry.reset_token)) {
+          s.stateless_reset_received_flag = true;
+          s.is_closed = true;
+          s.note_activity(now_ms);
+          return std::size_t(0);
+        }
+      }
+    }
+    return decoded.error();
+  }
   // RFC 9000 section 13.4.1: count ECN markings once per processed QUIC
   // packet so peer ACK_ECN frames can report them.
   if (s.options.ecn_enabled) {
@@ -2594,7 +2621,9 @@ std::vector<std::uint64_t> QuicConnection::inbound_streams() const noexcept {
 }
 
 Result<std::optional<std::string>> QuicConnection::take_ack() {
-  if (!impl_ || impl_->pending_ack_pns.empty()) return std::optional<std::string>{};
+  if (!impl_ || impl_->is_closed || impl_->pending_ack_pns.empty()) {
+    return std::optional<std::string>{};
+  }
   auto& s = *impl_;
   std::uint64_t largest = 0U;
   std::uint64_t smallest = std::numeric_limits<std::uint64_t>::max();
@@ -2622,7 +2651,7 @@ Result<std::optional<std::string>> QuicConnection::take_ack() {
 
 Result<std::optional<std::string>> QuicConnection::take_control(
     std::int64_t now_ms) {
-  if (!impl_ || impl_->pending_control.empty()) {
+  if (!impl_ || impl_->is_closed || impl_->pending_control.empty()) {
     return std::optional<std::string>{};
   }
   auto& s = *impl_;
@@ -2982,7 +3011,7 @@ Result<std::string> QuicConnection::issue_connection_id(
     return Error(ErrorCode::kInvalidArgument,
                  "QUIC: retire_prior_to exceeds sequence number");
   }
-  s.issued_cids[seq] = Impl::IssuedCid{connection_id, false};
+  s.issued_cids[seq] = Impl::IssuedCid{connection_id, false, reset_token};
   if (retire_prior_to > s.retire_prior_to_sent) {
     s.retire_prior_to_sent = retire_prior_to;
   }
@@ -3196,6 +3225,32 @@ Result<std::vector<std::string>> QuicConnection::close(
 
 bool QuicConnection::peer_closed() const noexcept {
   return impl_ && impl_->peer_closed_flag;
+}
+
+bool QuicConnection::stateless_reset_received() const noexcept {
+  return impl_ && impl_->stateless_reset_received_flag;
+}
+
+std::string QuicConnection::local_stateless_reset_token() const noexcept {
+  return impl_ ? impl_->options.stateless_reset_token : std::string{};
+}
+
+Result<std::optional<std::string>> QuicConnection::stateless_reset_for(
+    std::string_view triggering_packet) const {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "QUIC: no connection");
+  const auto& s = *impl_;
+  // RFC 9000 section 10.3.1: only answer a short-header packet long enough to
+  // produce a strictly smaller Stateless Reset packet (at least 21 bytes).
+  if (triggering_packet.size() < 22U) return std::optional<std::string>{};
+  const auto first = static_cast<unsigned char>(triggering_packet[0]);
+  if ((first & 0xC0U) != 0x40U) return std::optional<std::string>{};
+  if (s.options.stateless_reset_token.size() != 16U) {
+    return std::optional<std::string>{};
+  }
+  auto pkt = quic_encode_stateless_reset(s.options.stateless_reset_token,
+                                         triggering_packet.size() - 1U);
+  if (!pkt) return pkt.error();
+  return std::optional<std::string>(std::move(pkt).take());
 }
 
 std::uint64_t QuicConnection::close_error_code() const noexcept {
@@ -3487,6 +3542,47 @@ Result<QuicVersionNegotiationPacket> quic_decode_version_negotiation(
     pos += 4U;
   }
   return out;
+}
+
+std::string quic_derive_stateless_reset_token(std::string_view static_key,
+                                              std::string_view connection_id) {
+  const auto digest = foundation::hmac_sha256(static_key, connection_id);
+  return std::string(reinterpret_cast<const char*>(digest.bytes.data()), 16U);
+}
+
+Result<std::string> quic_encode_stateless_reset(std::string_view reset_token,
+                                                std::size_t packet_size) {
+  if (reset_token.size() != 16U) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: Stateless Reset token must be 16 bytes");
+  }
+  const std::size_t size = packet_size == 0U ? 21U : packet_size;
+  if (size < 21U) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: Stateless Reset packet must be at least 21 bytes");
+  }
+  std::random_device rd;
+  std::mt19937 gen(rd());
+  std::uniform_int_distribution<int> dist(0, 255);
+  std::string packet(size, '\0');
+  // Short-header form (bit 7 clear), fixed bit set (0x40), remaining bits and
+  // prefix bytes unpredictable (RFC 9000 section 10.3).
+  packet[0] =
+      static_cast<char>(0x40U | (static_cast<unsigned>(dist(gen)) & 0x3FU));
+  for (std::size_t i = 1U; i + 16U < size; ++i) {
+    packet[i] = static_cast<char>(dist(gen));
+  }
+  packet.replace(size - 16U, 16U, reset_token);
+  return packet;
+}
+
+bool quic_is_stateless_reset(std::string_view packet,
+                             std::string_view reset_token) noexcept {
+  if (reset_token.size() != 16U || packet.size() < 21U) return false;
+  const auto first = static_cast<unsigned char>(packet[0]);
+  if ((first & 0xC0U) != 0x40U) return false;
+  return foundation::constant_time_equal(
+      packet.substr(packet.size() - 16U), reset_token);
 }
 
 }  // namespace apparch::platform

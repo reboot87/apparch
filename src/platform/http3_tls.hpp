@@ -116,6 +116,9 @@ class Http3TlsClient final {
       std::int64_t now_ms = -1);
   bool rebinding_detected() const noexcept;
   bool path_validated() const noexcept;
+  // RFC 9000 section 10.3: true when an undecryptable short-header packet
+  // matched a peer Stateless Reset token and terminated the session.
+  bool stateless_reset_received() const noexcept;
   foundation::Result<std::vector<std::string>> issue_connection_id(
       std::string connection_id, std::string reset_token,
       std::uint64_t retire_prior_to = 0U, std::int64_t now_ms = -1);
@@ -188,6 +191,9 @@ class Http3TlsServer final {
       std::int64_t now_ms = -1);
   bool rebinding_detected() const noexcept;
   bool path_validated() const noexcept;
+  // RFC 9000 section 10.3: true when an undecryptable short-header packet
+  // matched a peer Stateless Reset token and terminated the session.
+  bool stateless_reset_received() const noexcept;
   foundation::Result<std::vector<std::string>> issue_connection_id(
       std::string connection_id, std::string reset_token,
       std::uint64_t retire_prior_to = 0U, std::int64_t now_ms = -1);
