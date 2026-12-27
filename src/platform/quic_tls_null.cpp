@@ -172,14 +172,16 @@ bool QuicTlsSession::key_update_pending() const noexcept { return false; }
 std::uint64_t QuicTlsSession::key_update_count() const noexcept { return 0U; }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::migrate_to(
-    std::string new_dcid) {
+    std::string new_dcid, std::int64_t now_ms) {
   (void)new_dcid;
+  (void)now_ms;
   return foundation::Error(foundation::ErrorCode::kNotConfigured,
                            "QUIC TLS 1.3 is not available");
 }
 
 foundation::Result<std::optional<std::string>>
-QuicTlsSession::on_peer_address_change() {
+QuicTlsSession::on_peer_address_change(std::int64_t now_ms) {
+  (void)now_ms;
   return foundation::Error(foundation::ErrorCode::kNotConfigured,
                            "QUIC TLS 1.3 is not available");
 }
@@ -188,12 +190,17 @@ bool QuicTlsSession::rebinding_detected() const noexcept { return false; }
 
 bool QuicTlsSession::path_validated() const noexcept { return false; }
 
+int QuicTlsSession::path_challenge_retries() const noexcept { return 0; }
+
+std::size_t QuicTlsSession::pending_cid_frames() const noexcept { return 0U; }
+
 foundation::Result<std::vector<std::string>> QuicTlsSession::issue_connection_id(
     std::string connection_id, std::string reset_token,
-    std::uint64_t retire_prior_to) {
+    std::uint64_t retire_prior_to, std::int64_t now_ms) {
   (void)connection_id;
   (void)reset_token;
   (void)retire_prior_to;
+  (void)now_ms;
   return foundation::Error(foundation::ErrorCode::kNotConfigured,
                            "QUIC TLS 1.3 is not available");
 }

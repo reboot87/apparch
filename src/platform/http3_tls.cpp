@@ -325,14 +325,15 @@ bool Http3TlsClient::peer_closed() const noexcept {
 }
 
 Result<std::vector<std::string>> Http3TlsClient::migrate_to(
-    std::string new_dcid) {
+    std::string new_dcid, std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
-  return impl_->tls.migrate_to(std::move(new_dcid));
+  return impl_->tls.migrate_to(std::move(new_dcid), now_ms);
 }
 
-Result<std::optional<std::string>> Http3TlsClient::on_peer_address_change() {
+Result<std::optional<std::string>> Http3TlsClient::on_peer_address_change(
+    std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
-  return impl_->tls.on_peer_address_change();
+  return impl_->tls.on_peer_address_change(now_ms);
 }
 
 bool Http3TlsClient::rebinding_detected() const noexcept {
@@ -345,10 +346,10 @@ bool Http3TlsClient::path_validated() const noexcept {
 
 Result<std::vector<std::string>> Http3TlsClient::issue_connection_id(
     std::string connection_id, std::string reset_token,
-    std::uint64_t retire_prior_to) {
+    std::uint64_t retire_prior_to, std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
   return impl_->tls.issue_connection_id(
-      std::move(connection_id), std::move(reset_token), retire_prior_to);
+      std::move(connection_id), std::move(reset_token), retire_prior_to, now_ms);
 }
 
 Result<std::vector<std::string>> Http3TlsClient::retire_connection_id(
@@ -500,14 +501,15 @@ bool Http3TlsServer::early_data_accepted() const noexcept {
 }
 
 Result<std::vector<std::string>> Http3TlsServer::migrate_to(
-    std::string new_dcid) {
+    std::string new_dcid, std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
-  return impl_->tls.migrate_to(std::move(new_dcid));
+  return impl_->tls.migrate_to(std::move(new_dcid), now_ms);
 }
 
-Result<std::optional<std::string>> Http3TlsServer::on_peer_address_change() {
+Result<std::optional<std::string>> Http3TlsServer::on_peer_address_change(
+    std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
-  return impl_->tls.on_peer_address_change();
+  return impl_->tls.on_peer_address_change(now_ms);
 }
 
 bool Http3TlsServer::rebinding_detected() const noexcept {
@@ -520,10 +522,10 @@ bool Http3TlsServer::path_validated() const noexcept {
 
 Result<std::vector<std::string>> Http3TlsServer::issue_connection_id(
     std::string connection_id, std::string reset_token,
-    std::uint64_t retire_prior_to) {
+    std::uint64_t retire_prior_to, std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
   return impl_->tls.issue_connection_id(
-      std::move(connection_id), std::move(reset_token), retire_prior_to);
+      std::move(connection_id), std::move(reset_token), retire_prior_to, now_ms);
 }
 
 Result<std::vector<std::string>> Http3TlsServer::retire_connection_id(

@@ -2493,3 +2493,162 @@ APPARCH_TEST_CASE("QUIC RFC 9000 send-side packet coalescing and splitting") {
   APPARCH_CHECK(!quic_split_coalesced_datagram(initial.value() + "junk", 0U)
                      .ok());
 }
+
+APPARCH_TEST_CASE(
+    "QUIC NEW_/RETIRE_CONNECTION_ID loss recovery and PATH_CHALLENGE retransmission") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client.ok() && server.ok());
+  if (!client.ok() || !server.ok()) return;
+  const std::int64_t pto = client.value().congestion_stats().pto_ms;
+  APPARCH_CHECK(pto > 0);
+  const std::size_t spare_dcid_len = std::string("srv-cid-reliable-1").size();
+
+  // Server issues seq 1; the packet carrying NEW_CONNECTION_ID is lost.
+  auto issued = server.value().issue_connection_id(
+      "srv-cid-reliable-1", std::string(16U, 'r'), 0U, 1000);
+  APPARCH_CHECK(issued.ok());
+  APPARCH_CHECK_EQ(server.value().pending_cid_frames(), std::size_t(1U));
+  auto early = server.value().retransmit(1000 + pto - 1);
+  APPARCH_CHECK(early.ok());
+  APPARCH_CHECK(early.value().empty());
+  auto resend = server.value().retransmit(1000 + pto);
+  APPARCH_CHECK(resend.ok());
+  APPARCH_CHECK_EQ(resend.value().size(), 1U);
+  if (!resend.ok() || resend.value().empty()) return;
+  auto dec = quic_unprotect(s2c, resend.value().front(), 11U, 0U);
+  APPARCH_CHECK(dec.ok());
+  if (!dec.ok()) return;
+  auto frames = quic_decode_frames(dec.value().payload);
+  APPARCH_CHECK(frames.ok());
+  APPARCH_CHECK_EQ(frames.value().size(), 1U);
+  APPARCH_CHECK_EQ(frames.value().front().type,
+                   static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId));
+  APPARCH_CHECK_EQ(frames.value().front().sequence_number, 1U);
+  APPARCH_CHECK_EQ(frames.value().front().data,
+                   std::string("srv-cid-reliable-1"));
+  APPARCH_CHECK_EQ(frames.value().front().reset_token, std::string(16U, 'r'));
+
+  // The recovered frame is idempotent at the client and provides a new DCID.
+  APPARCH_CHECK(client.value().receive_packet(resend.value().front(), 1010).ok());
+  bool has_spare = false;
+  for (const auto& id : client.value().peer_connection_ids()) {
+    if (id == "srv-cid-reliable-1") has_spare = true;
+  }
+  APPARCH_CHECK(has_spare);
+
+  // ACK of the retransmitted packet stops NEW_CONNECTION_ID retransmission.
+  auto ack_to_server = client.value().take_ack();
+  APPARCH_CHECK(ack_to_server.ok());
+  APPARCH_CHECK(ack_to_server.value().has_value());
+  APPARCH_CHECK(server.value()
+                    .receive_packet(ack_to_server.value().value(), 1020)
+                    .ok());
+  APPARCH_CHECK_EQ(server.value().pending_cid_frames(), std::size_t(0U));
+  auto no_resend = server.value().retransmit(1000 + 2 * pto);
+  APPARCH_CHECK(no_resend.ok());
+  APPARCH_CHECK(no_resend.value().empty());
+
+  // Client rotates to the spare CID; RETIRE_CONNECTION_ID is lost and
+  // recovered on PTO, then stopped once the server ACKs it.
+  auto rot = client.value().rotate_peer_dcid();
+  APPARCH_CHECK(rot.ok());
+  APPARCH_CHECK_EQ(rot.value(), std::string("srv-cid-reliable-1"));
+  auto retire = client.value().take_control(1100);
+  APPARCH_CHECK(retire.ok());
+  APPARCH_CHECK(retire.value().has_value());
+  APPARCH_CHECK_EQ(client.value().pending_cid_frames(), std::size_t(1U));
+  auto early_retire = client.value().retransmit(1100 + pto - 1);
+  APPARCH_CHECK(early_retire.ok());
+  APPARCH_CHECK(early_retire.value().empty());
+  auto retire_resend = client.value().retransmit(1100 + pto);
+  APPARCH_CHECK(retire_resend.ok());
+  APPARCH_CHECK_EQ(retire_resend.value().size(), 1U);
+  if (!retire_resend.ok() || retire_resend.value().empty()) return;
+  auto rdec = quic_unprotect(c2s, retire_resend.value().front(),
+                             spare_dcid_len, 0U);
+  APPARCH_CHECK(rdec.ok());
+  if (!rdec.ok()) return;
+  auto rframes = quic_decode_frames(rdec.value().payload);
+  APPARCH_CHECK(rframes.ok());
+  if (!rframes.ok()) return;
+  std::vector<QuicFrame> non_padding;
+  for (const auto& f : rframes.value()) {
+    if (f.type != static_cast<std::uint64_t>(QuicFrameType::kPadding)) {
+      non_padding.push_back(f);
+    }
+  }
+  APPARCH_CHECK_EQ(non_padding.size(), 1U);
+  APPARCH_CHECK_EQ(
+      non_padding.front().type,
+      static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId));
+  APPARCH_CHECK_EQ(non_padding.front().sequence_number, 0U);
+  APPARCH_CHECK(server.value()
+                    .receive_packet(retire_resend.value().front(), 1110)
+                    .ok());
+  auto ack_to_client = server.value().take_ack();
+  APPARCH_CHECK(ack_to_client.ok());
+  APPARCH_CHECK(ack_to_client.value().has_value());
+  APPARCH_CHECK(client.value()
+                    .receive_packet(ack_to_client.value().value(), 1120)
+                    .ok());
+  APPARCH_CHECK_EQ(client.value().pending_cid_frames(), std::size_t(0U));
+
+  // Active migration: initial PATH_CHALLENGE and the first PATH_RESPONSE are
+  // lost, so the same challenge is re-sent on PTO backoff (RFC 9000 9.4) until
+  // a matching PATH_RESPONSE arrives.
+  auto mig = client.value().migrate_to("srv-cid-reliable-1", 2000);
+  APPARCH_CHECK(mig.ok());
+  APPARCH_CHECK_EQ(client.value().path_challenge_retries(), 0);
+  auto early_chal = client.value().retransmit(2000 + pto - 1);
+  APPARCH_CHECK(early_chal.ok());
+  APPARCH_CHECK(early_chal.value().empty());
+  auto chal1 = client.value().retransmit(2000 + pto);
+  APPARCH_CHECK(chal1.ok());
+  APPARCH_CHECK_EQ(chal1.value().size(), 1U);
+  APPARCH_CHECK_EQ(client.value().path_challenge_retries(), 1);
+  if (!chal1.ok() || chal1.value().empty()) return;
+  auto cdec = quic_unprotect(c2s, chal1.value().front(), spare_dcid_len, 0U);
+  APPARCH_CHECK(cdec.ok());
+  if (!cdec.ok()) return;
+  auto cframes = quic_decode_frames(cdec.value().payload);
+  APPARCH_CHECK(cframes.ok());
+  APPARCH_CHECK_EQ(cframes.value().size(), 1U);
+  APPARCH_CHECK_EQ(cframes.value().front().type,
+                   static_cast<std::uint64_t>(QuicFrameType::kPathChallenge));
+  const std::string challenge = cframes.value().front().data;
+  APPARCH_CHECK_EQ(challenge.size(), 8U);
+  APPARCH_CHECK(!client.value().path_validated());
+
+  APPARCH_CHECK(server.value().receive_packet(chal1.value().front(), 2010).ok());
+  auto resp1 = server.value().take_control(2015);
+  APPARCH_CHECK(resp1.ok());
+  APPARCH_CHECK(resp1.value().has_value());
+  // Drop resp1; the next PTO backoff is 2 * pto.
+  auto chal2 = client.value().retransmit(2000 + pto + 2 * pto);
+  APPARCH_CHECK(chal2.ok());
+  APPARCH_CHECK_EQ(chal2.value().size(), 1U);
+  APPARCH_CHECK_EQ(client.value().path_challenge_retries(), 2);
+  if (!chal2.ok() || chal2.value().empty()) return;
+  auto cdec2 = quic_unprotect(c2s, chal2.value().front(), spare_dcid_len, 0U);
+  APPARCH_CHECK(cdec2.ok());
+  if (cdec2.ok()) {
+    auto cframes2 = quic_decode_frames(cdec2.value().payload);
+    APPARCH_CHECK(cframes2.ok());
+    APPARCH_CHECK_EQ(cframes2.value().front().data, challenge);
+  }
+  APPARCH_CHECK(server.value().receive_packet(chal2.value().front(), 2020).ok());
+  auto resp2 = server.value().take_control(2025);
+  APPARCH_CHECK(resp2.ok());
+  APPARCH_CHECK(resp2.value().has_value());
+  APPARCH_CHECK(client.value()
+                    .receive_packet(resp2.value().value(), 2030)
+                    .ok());
+  APPARCH_CHECK(client.value().path_validated());
+  APPARCH_CHECK_EQ(client.value().path_challenge_retries(), 0);
+  auto no_chal = client.value().retransmit(2000 + 8 * pto);
+  APPARCH_CHECK(no_chal.ok());
+  APPARCH_CHECK(no_chal.value().empty());
+}

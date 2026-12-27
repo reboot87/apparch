@@ -255,16 +255,19 @@ class QuicTlsSession final {
   // rebinding). Do not switch the UDP destination address until
   // path_validated() becomes true after the matching PATH_RESPONSE arrives.
   foundation::Result<std::vector<std::string>> migrate_to(
-      std::string new_dcid);
-  foundation::Result<std::optional<std::string>> on_peer_address_change();
+      std::string new_dcid, std::int64_t now_ms = -1);
+  foundation::Result<std::optional<std::string>> on_peer_address_change(
+      std::int64_t now_ms = -1);
   bool rebinding_detected() const noexcept;
   bool path_validated() const noexcept;
   foundation::Result<std::vector<std::string>> issue_connection_id(
       std::string connection_id, std::string reset_token,
-      std::uint64_t retire_prior_to = 0U);
+      std::uint64_t retire_prior_to = 0U, std::int64_t now_ms = -1);
   foundation::Result<std::vector<std::string>> retire_connection_id(
       std::uint64_t sequence_number);
   foundation::Result<std::vector<std::string>> rotate_peer_dcid();
+  int path_challenge_retries() const noexcept;
+  std::size_t pending_cid_frames() const noexcept;
   std::uint64_t current_peer_dcid_sequence() const noexcept;
   // Active peer CIDs usable as migrate_to() targets (after NEW_CONNECTION_ID
   // frames from the peer have been received) and current local CIDs.

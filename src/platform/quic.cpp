@@ -834,6 +834,14 @@ struct QuicConnection::Impl {
     std::int64_t sent_at_ms = 0;
     int retries = 0;
   };
+  // RFC 9000 section 5.1: NEW_/RETIRE_CONNECTION_ID frames are ack-eliciting
+  // and must be retransmitted after a PTO if their packet is lost.
+  struct PendingCidFrame {
+    std::uint64_t packet_number = 0;
+    QuicFrame frame;
+    std::int64_t sent_at_ms = 0;
+    int retries = 0;
+  };
 
   QuicConnectionOptions options;
   bool is_closed = false;
@@ -982,6 +990,8 @@ struct QuicConnection::Impl {
   std::string path_challenge;
   bool path_validated = false;
   bool rebinding_detected_flag = false;
+  std::int64_t path_challenge_sent_at_ms = 0;
+  int path_challenge_retries = 0;
 
   // RFC 9221 unreliable DATAGRAM payloads received in arrival order.
   std::deque<std::string> received_datagrams;
@@ -1003,6 +1013,7 @@ struct QuicConnection::Impl {
   std::uint64_t retire_prior_to_received = 0U;
   std::uint64_t retire_prior_to_sent = 0U;
   std::vector<std::uint64_t> queued_retire_seqs;
+  std::vector<PendingCidFrame> unacked_cid_frames;
   std::size_t last_rx_dcid_len = 0U;
   std::string last_rx_dcid;
 
@@ -1512,7 +1523,28 @@ struct QuicConnection::Impl {
     return 1U + options.dcid.size() + pn_len + frame_bytes + kQuicAeadTagSize;
   }
 
-  Result<std::vector<std::string>> emit_frame(const QuicFrame& frame) {
+  std::int64_t send_timestamp(std::int64_t now_ms) const {
+    return effective_now(now_ms < 0 ? (activity_seen ? last_activity_ms : -1)
+                                    : now_ms);
+  }
+
+  void record_cid_frame(const QuicFrame& frame, std::uint64_t pn,
+                        std::int64_t now_ms) {
+    const auto kNew =
+        static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId);
+    const auto kRetire =
+        static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId);
+    if (frame.type != kNew && frame.type != kRetire) return;
+    PendingCidFrame entry;
+    entry.packet_number = pn;
+    entry.frame = frame;
+    entry.sent_at_ms = now_ms;
+    unacked_cid_frames.push_back(std::move(entry));
+  }
+
+  Result<std::vector<std::string>> emit_frame(const QuicFrame& frame,
+                                              bool track_cid = true,
+                                              std::int64_t now_ms = -1) {
     auto encoded = quic_encode_frame(frame);
     if (!encoded) return encoded.error();
     std::string payload = std::move(encoded.value());
@@ -1522,6 +1554,7 @@ struct QuicConnection::Impl {
     header.key_phase = write_phase;
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
+    if (track_cid) record_cid_frame(frame, pn, send_timestamp(now_ms));
     if (ecn_active) sent_pn_ecn[pn] = QuicEcnCodepoint::kEct0;
     if (sent_pn_ecn.size() > 4096U) {
       const std::uint64_t cutoff = pn > 4096U ? pn - 4096U : 0U;
@@ -1936,6 +1969,25 @@ struct QuicConnection::Impl {
       }
       unacked_control = std::move(kept_ctrl);
     }
+    if (!unacked_cid_frames.empty()) {
+      std::vector<PendingCidFrame> kept_cid;
+      kept_cid.reserve(unacked_cid_frames.size());
+      for (const auto& cid : unacked_cid_frames) {
+        bool acked = false;
+        for (const auto& range : frame.ack_ranges) {
+          const std::uint64_t low =
+              range.largest >= range.ack_range_length
+                  ? range.largest - range.ack_range_length
+                  : 0U;
+          if (cid.packet_number >= low && cid.packet_number <= range.largest) {
+            acked = true;
+            break;
+          }
+        }
+        if (!acked) kept_cid.push_back(cid);
+      }
+      unacked_cid_frames = std::move(kept_cid);
+    }
     if (ku_awaiting_confirm && next_pn > ku_lowest_write_pn) {
       for (const auto& range : frame.ack_ranges) {
         const std::uint64_t low =
@@ -1994,6 +2046,19 @@ struct QuicConnection::Impl {
     return {};
   }
 
+  // RFC 9000 section 9.4: re-sends the active PATH_CHALLENGE on the current
+  // path (using the current outgoing DCID) and resets the PTO timer.
+  Result<std::string> emit_path_challenge(std::int64_t ts) {
+    QuicFrame frame;
+    frame.type = static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
+    frame.data = path_challenge;
+    auto emitted = emit_frame(frame, true, ts);
+    if (!emitted) return emitted.error();
+    path_challenge_sent_at_ms = ts;
+    largest_sent_pn = std::max(largest_sent_pn, next_pn - 1U);
+    return std::move(emitted.value().front());
+  }
+
   Result<void> handle_frame(const QuicFrame& frame, std::int64_t now_ms) {
     const auto kPadding = static_cast<std::uint64_t>(QuicFrameType::kPadding);
     const auto kPing = static_cast<std::uint64_t>(QuicFrameType::kPing);
@@ -2030,6 +2095,8 @@ struct QuicConnection::Impl {
       if (!path_challenge.empty() && frame.data == path_challenge) {
         path_validated = true;
         path_challenge.clear();
+        path_challenge_sent_at_ms = 0;
+        path_challenge_retries = 0;
       }
       return {};
     }
@@ -2157,8 +2224,9 @@ struct QuicConnection::Impl {
 
   // Builds and protects one short-header control packet from `frames`.
   Result<std::pair<std::string, std::uint64_t>> emit_control_packet(
-      const std::vector<QuicFrame>& frames) {
+      const std::vector<QuicFrame>& frames, std::int64_t now_ms = -1) {
     std::string payload;
+    std::vector<const QuicFrame*> included;
     for (const auto& frame : frames) {
       auto encoded = quic_encode_frame(frame);
       if (!encoded) return encoded.error();
@@ -2167,6 +2235,7 @@ struct QuicConnection::Impl {
         break;
       }
       payload.append(encoded.value());
+      included.push_back(&frame);
     }
     QuicHeader header;
     header.long_header = false;
@@ -2174,6 +2243,8 @@ struct QuicConnection::Impl {
     header.key_phase = write_phase;
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
+    const std::int64_t ts = send_timestamp(now_ms);
+    for (const QuicFrame* frame : included) record_cid_frame(*frame, pn, ts);
     if (ecn_active) sent_pn_ecn[pn] = QuicEcnCodepoint::kEct0;
     if (sent_pn_ecn.size() > 4096U) {
       const std::uint64_t cutoff = pn > 4096U ? pn - 4096U : 0U;
@@ -2233,20 +2304,25 @@ struct QuicConnection::Impl {
       return Error(ErrorCode::kFormat,
                    "QUIC: NEW_CONNECTION_ID with zero-length DCID");
     }
+    bool duplicate_known = false;
     for (const auto& existing : peer_cids) {
       if (existing.sequence_number == frame.sequence_number) {
-        if (existing.cid == frame.data &&
-            existing.reset_token == frame.reset_token) {
-          return {};  // idempotent retransmission
+        if (existing.cid != frame.data ||
+            existing.reset_token != frame.reset_token) {
+          return Error(ErrorCode::kFormat,
+                       "QUIC: conflicting NEW_CONNECTION_ID sequence");
         }
-        return Error(ErrorCode::kFormat,
-                     "QUIC: conflicting NEW_CONNECTION_ID sequence");
+        duplicate_known = true;  // idempotent retransmission
+        break;
       }
       if (existing.cid == frame.data ||
           existing.reset_token == frame.reset_token) {
         return Error(ErrorCode::kFormat,
                      "QUIC: duplicate CID/reset token in NEW_CONNECTION_ID");
       }
+    }
+    if (duplicate_known && frame.retire_prior_to <= retire_prior_to_received) {
+      return {};
     }
     if (frame.retire_prior_to > retire_prior_to_received) {
       retire_prior_to_received = frame.retire_prior_to;
@@ -2275,6 +2351,7 @@ struct QuicConnection::Impl {
       queue_retire_frame(frame.sequence_number);
       return {};
     }
+    if (duplicate_known) return {};
     if (peer_cids.size() + 1U > options.active_connection_id_limit) {
       return Error(ErrorCode::kInvalidState,
                    "QUIC: active_connection_id_limit exceeded");
@@ -2303,6 +2380,18 @@ struct QuicConnection::Impl {
                    "QUIC: RETIRE_CONNECTION_ID refers to packet DCID");
     }
     it->second.retired = true;
+    // The peer can only retire this CID after receiving our NEW_CONNECTION_ID
+    // for that sequence; stop retransmitting it (RFC 9000 section 5.1.2).
+    const auto kNew =
+        static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId);
+    unacked_cid_frames.erase(
+        std::remove_if(unacked_cid_frames.begin(), unacked_cid_frames.end(),
+                       [&](const PendingCidFrame& entry) {
+                         return entry.frame.type == kNew &&
+                                entry.frame.sequence_number ==
+                                    frame.sequence_number;
+                       }),
+        unacked_cid_frames.end());
     // RFC 9000 section 5.1.1 SHOULD: supply a fresh replacement CID. Use the
     // initial SCID length so receive-side CID-length matching stays bounded.
     queue_issue_new_cid(options.scid.size());
@@ -2531,11 +2620,14 @@ Result<std::optional<std::string>> QuicConnection::take_ack() {
   return std::optional<std::string>(std::move(emitted.value().front()));
 }
 
-Result<std::optional<std::string>> QuicConnection::take_control() {
+Result<std::optional<std::string>> QuicConnection::take_control(
+    std::int64_t now_ms) {
   if (!impl_ || impl_->pending_control.empty()) {
     return std::optional<std::string>{};
   }
   auto& s = *impl_;
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.send_timestamp(now_ms);
   std::vector<QuicFrame> batch;
   std::vector<QuicFrame> credit_frames;
   const auto kMaxData = static_cast<std::uint64_t>(QuicFrameType::kMaxData);
@@ -2559,14 +2651,13 @@ Result<std::optional<std::string>> QuicConnection::take_control() {
   s.pending_control.erase(
       s.pending_control.begin(),
       s.pending_control.begin() + static_cast<std::ptrdiff_t>(batch.size()));
-  auto emitted = s.emit_control_packet(batch);
+  auto emitted = s.emit_control_packet(batch, ts);
   if (!emitted) return emitted.error();
   if (!credit_frames.empty()) {
     Impl::SentControl sent;
     sent.packet_number = emitted.value().second;
     sent.frames = std::move(credit_frames);
-    sent.sent_at_ms = s.effective_now(
-        s.activity_seen ? s.last_activity_ms : -1);
+    sent.sent_at_ms = ts;
     s.unacked_control.push_back(std::move(sent));
   }
   return std::optional<std::string>(std::move(emitted.value().first));
@@ -2613,6 +2704,43 @@ Result<std::vector<std::string>> QuicConnection::retransmit(
     ++ctrl.retries;
     out.push_back(std::move(emitted.value().first));
     ++ctrl_retransmitted;
+  }
+  // RFC 9000 section 5.1: retransmit unacknowledged NEW_/RETIRE_CONNECTION_ID
+  // frames after PTO backoff. NEW_CONNECTION_ID carries the current
+  // retire_prior_to so retransmissions never regress peer CID retirement.
+  std::size_t cid_retransmitted = 0U;
+  for (auto& entry : s.unacked_cid_frames) {
+    if (cid_retransmitted >= 8U) break;
+    const std::int64_t backoff =
+        s.pto_ms * (1LL << std::min(entry.retries, 4));
+    if (ts - entry.sent_at_ms < backoff) continue;
+    QuicFrame frame = entry.frame;
+    if (frame.type ==
+        static_cast<std::uint64_t>(QuicFrameType::kNewConnectionId)) {
+      frame.retire_prior_to =
+          std::max(frame.retire_prior_to, s.retire_prior_to_sent);
+    }
+    auto emitted = s.emit_frame(frame, false, ts);
+    if (!emitted) return emitted.error();
+    entry.frame = std::move(frame);
+    entry.packet_number = s.next_pn - 1U;
+    entry.sent_at_ms = ts;
+    ++entry.retries;
+    s.largest_sent_pn = std::max(s.largest_sent_pn, entry.packet_number);
+    out.insert(out.end(), emitted.value().begin(), emitted.value().end());
+    ++cid_retransmitted;
+  }
+  // RFC 9000 section 9.4: retransmit the active PATH_CHALLENGE on PTO backoff
+  // until the peer's matching PATH_RESPONSE validates the path.
+  if (!s.path_challenge.empty() && s.path_challenge_retries < 8) {
+    const std::int64_t backoff =
+        s.pto_ms * (1LL << std::min(s.path_challenge_retries, 4));
+    if (ts - s.path_challenge_sent_at_ms >= backoff) {
+      auto challenge = s.emit_path_challenge(ts);
+      if (!challenge) return challenge.error();
+      ++s.path_challenge_retries;
+      out.push_back(std::move(challenge).take());
+    }
   }
   auto flushed = s.flush_pending_streams(ts, out);
   if (!flushed) return flushed.error();
@@ -2766,24 +2894,23 @@ Result<void> QuicConnection::seed_stream_rx(std::uint64_t stream_id,
   return {};
 }
 
-Result<std::optional<std::string>> QuicConnection::on_peer_address_change() {
+Result<std::optional<std::string>> QuicConnection::on_peer_address_change(
+    std::int64_t now_ms) {
   if (!impl_ || impl_->is_closed) {
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
   auto& s = *impl_;
+  s.note_activity(now_ms);
   s.rebinding_detected_flag = true;
   if (!s.path_challenge.empty()) {
     return std::optional<std::string>{};
   }
-  const std::string challenge = Impl::make_path_challenge();
-  s.path_challenge = challenge;
+  s.path_challenge = Impl::make_path_challenge();
   s.path_validated = false;
-  QuicFrame frame;
-  frame.type = static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
-  frame.data = challenge;
-  auto emitted = s.emit_frame(frame);
+  s.path_challenge_retries = 0;
+  auto emitted = s.emit_path_challenge(s.send_timestamp(now_ms));
   if (!emitted) return emitted.error();
-  return std::optional<std::string>(std::move(emitted.value().front()));
+  return std::optional<std::string>(std::move(emitted).take());
 }
 
 bool QuicConnection::rebinding_detected() const noexcept {
@@ -2794,7 +2921,16 @@ bool QuicConnection::path_validated() const noexcept {
   return impl_ && impl_->path_validated;
 }
 
-Result<std::string> QuicConnection::migrate_to(std::string new_dcid) {
+int QuicConnection::path_challenge_retries() const noexcept {
+  return impl_ ? impl_->path_challenge_retries : 0;
+}
+
+std::size_t QuicConnection::pending_cid_frames() const noexcept {
+  return impl_ ? impl_->unacked_cid_frames.size() : 0U;
+}
+
+Result<std::string> QuicConnection::migrate_to(std::string new_dcid,
+                                               std::int64_t now_ms) {
   if (!impl_ || impl_->is_closed) {
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
@@ -2806,6 +2942,7 @@ Result<std::string> QuicConnection::migrate_to(std::string new_dcid) {
     return Error(ErrorCode::kInvalidArgument,
                  "QUIC: migrated DCID length must be 1..20 bytes");
   }
+  s.note_activity(now_ms);
   const std::string challenge = Impl::make_path_challenge();
   s.options.dcid = std::move(new_dcid);
   for (const auto& entry : s.peer_cids) {
@@ -2816,21 +2953,20 @@ Result<std::string> QuicConnection::migrate_to(std::string new_dcid) {
   }
   s.path_challenge = challenge;
   s.path_validated = false;
-  QuicFrame frame;
-  frame.type = static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
-  frame.data = challenge;
-  auto emitted = s.emit_frame(frame);
+  s.path_challenge_retries = 0;
+  auto emitted = s.emit_path_challenge(s.send_timestamp(now_ms));
   if (!emitted) return emitted.error();
-  return std::move(emitted.value().front());
+  return std::move(emitted).take();
 }
 
 Result<std::string> QuicConnection::issue_connection_id(
     std::string connection_id, std::string reset_token,
-    std::uint64_t retire_prior_to) {
+    std::uint64_t retire_prior_to, std::int64_t now_ms) {
   if (!impl_ || impl_->is_closed) {
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
   auto& s = *impl_;
+  if (now_ms >= 0) s.note_activity(now_ms);
   if (connection_id.empty() || connection_id.size() > 20U ||
       reset_token.size() != 16U || retire_prior_to > s.next_issue_seq) {
     return Error(ErrorCode::kInvalidArgument,
@@ -2859,7 +2995,7 @@ Result<std::string> QuicConnection::issue_connection_id(
   frame.retire_prior_to = s.retire_prior_to_sent;
   frame.data = std::move(connection_id);
   frame.reset_token = std::move(reset_token);
-  auto emitted = s.emit_frame(frame);
+  auto emitted = s.emit_frame(frame, true, s.send_timestamp(now_ms));
   if (!emitted) return emitted.error();
   return std::move(emitted.value().front());
 }

@@ -49,9 +49,10 @@
 //
 // Boundaries: `QuicConnection` itself does not run a TLS 1.3 handshake (use
 // `quic_tls.hpp` for TLS 1.3 over QUIC CRYPTO), no BBRv2, no multi-path
-// scheduling; stream-count limits (MAX_STREAMS) are decoded but not enforced,
-// and NEW_/RETIRE_CONNECTION_ID frames are emitted via take_control() without
-// dedicated retransmission tracking.
+// scheduling; stream-count limits (MAX_STREAMS) are decoded but not enforced.
+// NEW_/RETIRE_CONNECTION_ID frames are tracked for PTO retransmission until
+// acknowledged (or, for NEW_CONNECTION_ID, retired by the peer), and pending
+// PATH_CHALLENGE frames are re-sent on PTO backoff until PATH_RESPONSE arrives.
 
 #include <cstddef>
 #include <cstdint>
@@ -421,8 +422,10 @@ class QuicConnection final {
   // Takes a pending ACK datagram for packets received since the last call.
   foundation::Result<std::optional<std::string>> take_ack();
 
-  // Takes a pending flow-control / control datagram (MAX_DATA etc.).
-  foundation::Result<std::optional<std::string>> take_control();
+  // Takes a pending flow-control / control datagram (MAX_DATA,
+  // NEW_CONNECTION_ID, RETIRE_CONNECTION_ID, PATH_RESPONSE, etc.).
+  foundation::Result<std::optional<std::string>> take_control(
+      std::int64_t now_ms = -1);
 
   // Retransmits unacknowledged STREAM frames whose PTO has expired at `now_ms`
   // and flushes congestion-window- or pacing-deferred STREAM data.
@@ -467,24 +470,32 @@ class QuicConnection final {
   // mark the path validated.
   // Short-header DCID length must be 1..20 bytes; receive side matches any
   // issued local CID length using AEAD authentication.
-  foundation::Result<std::string> migrate_to(std::string new_dcid);
+  foundation::Result<std::string> migrate_to(
+      std::string new_dcid, std::int64_t now_ms = -1);
 
   // RFC 9000 section 9 NAT rebinding: signals that packets arrived from a new
   // peer address while the Connection ID stayed the same. Queues a fresh
   // PATH_CHALLENGE to validate the new path (returns its protected datagram,
   // or nullopt if a challenge for another path is already in flight). The
   // caller must not switch the UDP destination address until path_validated()
-  // becomes true after the peer's matching PATH_RESPONSE arrives.
-  foundation::Result<std::optional<std::string>> on_peer_address_change();
+  // becomes true after the peer's matching PATH_RESPONSE arrives. An in-flight
+  // PATH_CHALLENGE is retransmitted on PTO backoff by retransmit() until the
+  // matching PATH_RESPONSE is received (RFC 9000 section 9.4).
+  foundation::Result<std::optional<std::string>> on_peer_address_change(
+      std::int64_t now_ms = -1);
   bool rebinding_detected() const noexcept;
   bool path_validated() const noexcept;
+  // Number of PATH_CHALLENGE retransmissions for the current validation.
+  int path_challenge_retries() const noexcept;
+  // Unacknowledged NEW_/RETIRE_CONNECTION_ID frames tracked for PTO.
+  std::size_t pending_cid_frames() const noexcept;
 
   // RFC 9000 section 5.1.1: issues a new local connection ID to the peer via
   // NEW_CONNECTION_ID (sequence numbers start at 1; seq 0 is the initial
   // SCID). Returns one protected short-header datagram carrying the frame.
   foundation::Result<std::string> issue_connection_id(
       std::string connection_id, std::string reset_token,
-      std::uint64_t retire_prior_to = 0U);
+      std::uint64_t retire_prior_to = 0U, std::int64_t now_ms = -1);
 
   // RFC 9000 section 19.16: retires a peer-issued connection ID, switches the
   // outgoing DCID to another active CID from the peer pool if necessary, and

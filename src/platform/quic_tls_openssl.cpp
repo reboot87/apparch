@@ -2781,14 +2781,14 @@ std::uint64_t QuicTlsSession::key_update_count() const noexcept {
 }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::migrate_to(
-    std::string new_dcid) {
+    std::string new_dcid, std::int64_t now_ms) {
   if (!impl_) return invalid_error("session not created");
   auto& eng = impl_->engine;
   if (!eng.connected_flag || !eng.one_rtt) {
     return Error(ErrorCode::kInvalidState,
                  "QUIC migration requires an established 1-RTT session");
   }
-  auto out = eng.one_rtt->migrate_to(std::move(new_dcid));
+  auto out = eng.one_rtt->migrate_to(std::move(new_dcid), now_ms);
   if (!out.ok()) return out.error();
   std::vector<std::string> list{std::move(out).take()};
   eng.drain_one_rtt_aux(&list);
@@ -2796,14 +2796,14 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::migrate_to(
 }
 
 foundation::Result<std::optional<std::string>>
-QuicTlsSession::on_peer_address_change() {
+QuicTlsSession::on_peer_address_change(std::int64_t now_ms) {
   if (!impl_) return invalid_error("session not created");
   auto& eng = impl_->engine;
   if (!eng.connected_flag || !eng.one_rtt) {
     return Error(ErrorCode::kInvalidState,
                  "QUIC path validation requires an established 1-RTT session");
   }
-  return eng.one_rtt->on_peer_address_change();
+  return eng.one_rtt->on_peer_address_change(now_ms);
 }
 
 bool QuicTlsSession::rebinding_detected() const noexcept {
@@ -2818,7 +2818,7 @@ bool QuicTlsSession::path_validated() const noexcept {
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::issue_connection_id(
     std::string connection_id, std::string reset_token,
-    std::uint64_t retire_prior_to) {
+    std::uint64_t retire_prior_to, std::int64_t now_ms) {
   if (!impl_) return invalid_error("session not created");
   auto& eng = impl_->engine;
   if (!eng.connected_flag || !eng.one_rtt) {
@@ -2826,7 +2826,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::issue_connection_id
                  "QUIC NEW_CONNECTION_ID requires an established 1-RTT session");
   }
   auto out = eng.one_rtt->issue_connection_id(
-      std::move(connection_id), std::move(reset_token), retire_prior_to);
+      std::move(connection_id), std::move(reset_token), retire_prior_to, now_ms);
   if (!out.ok()) return out.error();
   std::vector<std::string> list{std::move(out).take()};
   eng.drain_one_rtt_aux(&list);
@@ -2860,6 +2860,18 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::rotate_peer_dcid() 
   std::vector<std::string> list;
   eng.drain_one_rtt_aux(&list);
   return eng.finish_datagrams(std::move(list));
+}
+
+int QuicTlsSession::path_challenge_retries() const noexcept {
+  return impl_ && impl_->engine.one_rtt
+             ? impl_->engine.one_rtt->path_challenge_retries()
+             : 0;
+}
+
+std::size_t QuicTlsSession::pending_cid_frames() const noexcept {
+  return impl_ && impl_->engine.one_rtt
+             ? impl_->engine.one_rtt->pending_cid_frames()
+             : 0U;
 }
 
 std::uint64_t QuicTlsSession::current_peer_dcid_sequence() const noexcept {

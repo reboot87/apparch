@@ -1819,3 +1819,83 @@ APPARCH_TEST_CASE(
   APPARCH_CHECK(ok);
   APPARCH_CHECK(server.path_validated());
 }
+
+APPARCH_TEST_CASE(
+    "QuicTlsSession CID frame loss recovery and PATH_CHALLENGE retry") {
+  if (!quic_tls_available()) return;
+  auto cr = QuicTlsSession::create(make_client_options());
+  auto sr = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+  APPARCH_CHECK(pump_handshake(client, server, 1000));
+  APPARCH_CHECK(client.connected() && server.connected());
+
+  const std::int64_t cpto =
+      std::max<std::int64_t>(1, client.congestion_stats().pto_ms);
+  const std::int64_t spto =
+      std::max<std::int64_t>(1, server.congestion_stats().pto_ms);
+  bool ok = true;
+  std::vector<std::string> to_client;
+  std::vector<std::string> to_server;
+
+  // The NEW_CONNECTION_ID packet is lost; server recovers it on PTO.
+  // Retire seq 0 (initial SCID) via Retire Prior To so the client CID pool
+  // stays within active_connection_id_limit (default 2).
+  auto issued = server.issue_connection_id(
+      "TlsLossSpare1", std::string(16U, 'z'), 1U, 1200);
+  APPARCH_CHECK(issued.ok());
+  if (!issued.ok()) return;
+  APPARCH_CHECK(server.pending_cid_frames() >= 1U);
+  auto early = server.retransmit(1200 + spto - 1);
+  APPARCH_CHECK(early.ok());
+  if (early.ok()) APPARCH_CHECK(early.value().empty());
+  auto recovered = server.retransmit(1200 + spto);
+  APPARCH_CHECK(recovered.ok());
+  if (!recovered.ok() || recovered.value().empty()) return;
+  deliver_all(client, recovered.value(), 1210, &to_server, &ok);
+  APPARCH_CHECK(ok);
+  bool has_spare = false;
+  for (const auto& id : client.peer_connection_ids()) {
+    if (id == "TlsLossSpare1") has_spare = true;
+  }
+  APPARCH_CHECK(has_spare);
+  deliver_all(server, to_server, 1215, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  APPARCH_CHECK_EQ(server.pending_cid_frames(), std::size_t(0U));
+
+  // Migration challenge and its PATH_RESPONSE are lost; PTO backoff re-sends
+  // the same challenge until validation succeeds.
+  auto mig = client.migrate_to("TlsLossSpare1", 1400);
+  APPARCH_CHECK(mig.ok());
+  if (!mig.ok()) return;
+  APPARCH_CHECK_EQ(client.current_dcid(), std::string("TlsLossSpare1"));
+  APPARCH_CHECK_EQ(client.path_challenge_retries(), 0);
+  auto chal1 = client.retransmit(1400 + cpto);
+  APPARCH_CHECK(chal1.ok());
+  if (!chal1.ok() || chal1.value().empty()) return;
+  APPARCH_CHECK_EQ(client.path_challenge_retries(), 1);
+  deliver_all(server, chal1.value(), 1410, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  // Drop the first PATH_RESPONSE; the next PTO backoff is 2 * cpto.
+  auto chal2 = client.retransmit(1400 + cpto + 2 * cpto);
+  APPARCH_CHECK(chal2.ok());
+  if (!chal2.ok() || chal2.value().empty()) return;
+  APPARCH_CHECK_EQ(client.path_challenge_retries(), 2);
+  deliver_all(server, chal2.value(), 1420, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  deliver_all(client, to_client, 1430, &to_server, &ok);
+  APPARCH_CHECK(ok);
+  APPARCH_CHECK(client.path_validated());
+  APPARCH_CHECK_EQ(client.path_challenge_retries(), 0);
+
+  auto sent = client.send_stream(0U, "tls-after-loss-recovery", true, 1440);
+  APPARCH_CHECK(sent.ok());
+  if (!sent.ok()) return;
+  deliver_all(server, sent.value(), 1450, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  auto got = server.read_stream(0U);
+  APPARCH_CHECK(got.ok());
+  APPARCH_CHECK_EQ(got.value().data, std::string("tls-after-loss-recovery"));
+}
