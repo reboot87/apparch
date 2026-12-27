@@ -28,11 +28,20 @@
 // (`send_early_stream` / `read_early_stream` for HTTP/3 over 0-RTT), server
 // anti-replay via `QuicEarlyDataReplayCache`, and 1-RTT fallback on rejection.
 //
-// Boundaries: TLS_AES_128_GCM_SHA256 only; no packet coalescing on send
-// (receive handles coalesced long-header packets and a trailing
-// short-header packet); CRYPTO and 1-RTT ACK/loss state are tracked per
-// encryption level with simple PTO backoff for handshake CRYPTO retransmission
-// (not full RFC 9002 PTO for Initial/Handshake spaces).
+// Supports RFC 9000 section 13.4 / RFC 9002 section 7.4 Explicit Congestion
+// Notification (`QuicTlsOptions::ecn_enabled`): callers read the received IP
+// ECN codepoint from the UDP datagram and pass it to receive(), and set the IP
+// ECN field of emitted datagrams from outgoing_ecn_codepoint(). ACK_ECN frames
+// are emitted per encryption level (including the shared 0-RTT/1-RTT space),
+// and ECN-CE increases trigger congestion control on the 1-RTT connection.
+//
+// Supports RFC 9000 section 12.2 send-side packet coalescing
+// (`QuicTlsOptions::coalesce_packets`), in addition to receiving coalesced
+// long-header packets plus a trailing short-header packet.
+//
+// Boundaries: TLS_AES_128_GCM_SHA256 only; CRYPTO and 1-RTT ACK/loss state are
+// tracked per encryption level with simple PTO backoff for handshake CRYPTO
+// retransmission (not full RFC 9002 PTO for Initial/Handshake spaces).
 
 #include <cstddef>
 #include <cstdint>
@@ -149,6 +158,16 @@ struct QuicTlsOptions {
   // TLS early record to advance OpenSSL and leaves stream 0 for the application;
   // accepted 0-RTT streams are seeded into the 1-RTT QuicConnection.
   bool early_stream_transport = false;
+  // RFC 9000 section 13.4 / RFC 9002 section 7.4 ECN. Pass the IP ECN
+  // codepoint of each incoming UDP datagram to receive(), and mark outgoing
+  // datagrams with outgoing_ecn_codepoint().
+  bool ecn_enabled = false;
+  // RFC 9000 section 12.2: coalesce emitted QUIC packets into UDP datagrams up
+  // to max_datagram_size (0 = 4 * max_packet_payload). Only long-header packets
+  // with a Length field can precede another packet; short-header, Retry and
+  // Version Negotiation packets always end their datagram.
+  bool coalesce_packets = false;
+  std::size_t max_datagram_size = 0;
 };
 
 // Caller-driven TLS 1.3 + QUIC handshake and 1-RTT stream session.
@@ -176,7 +195,8 @@ class QuicTlsSession final {
   // immediate 1-RTT ACKs/flow-control frames). Pass an empty string_view to
   // pump local TLS state without new network input.
   foundation::Result<std::vector<std::string>> receive(
-      std::string_view datagram = {}, std::int64_t now_ms = -1);
+      std::string_view datagram = {}, std::int64_t now_ms = -1,
+      QuicEcnCodepoint ecn = QuicEcnCodepoint::kNotEct);
 
   // Retransmits unacknowledged Initial/Handshake CRYPTO after PTO backoff and
   // runs 1-RTT loss recovery once 1-RTT state is established.
@@ -199,6 +219,11 @@ class QuicTlsSession final {
   // (zero / not validated) values before 1-RTT state is established.
   QuicCongestionStats congestion_stats() const noexcept;
   QuicFlowControlStats flow_stats() const noexcept;
+  QuicEcnStats ecn_stats() const noexcept;
+  // ECN codepoint for the IP header of datagrams emitted by this session.
+  QuicEcnCodepoint outgoing_ecn_codepoint() const noexcept;
+  bool coalesce_packets_enabled() const noexcept;
+  std::size_t max_datagram_size() const noexcept;
 
   // RFC 9001 section 6 Key Update over 1-RTT (requires connected() == true).
   // Derives next-generation write keys via "quic ku" HKDF-Expand-Label, flips

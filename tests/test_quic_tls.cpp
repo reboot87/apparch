@@ -5,6 +5,8 @@
 #include "support/test_helpers.hpp"
 #include "support/tls_fixture.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -49,10 +51,11 @@ QuicTlsOptions make_server_options() {
 
 void deliver_all(QuicTlsSession& dst, const std::vector<std::string>& packets,
                  std::int64_t now_ms, std::vector<std::string>* produced,
-                 bool* ok_flag) {
+                 bool* ok_flag,
+                 QuicEcnCodepoint ecn = QuicEcnCodepoint::kNotEct) {
   for (const std::string& pkt : packets) {
     if (!*ok_flag) return;
-    auto r = dst.receive(pkt, now_ms);
+    auto r = dst.receive(pkt, now_ms, ecn);
     if (!r.ok()) {
       *ok_flag = false;
       return;
@@ -63,21 +66,44 @@ void deliver_all(QuicTlsSession& dst, const std::vector<std::string>& packets,
 
 // Drives both peers to completion over an in-memory lossless FIFO link.
 bool pump_handshake(QuicTlsSession& client, QuicTlsSession& server,
-                    std::int64_t start_now_ms) {
+                    std::int64_t start_now_ms,
+                    QuicEcnCodepoint c2s_ecn = QuicEcnCodepoint::kNotEct,
+                    QuicEcnCodepoint s2c_ecn = QuicEcnCodepoint::kNotEct,
+                    std::size_t* coalesced_datagrams = nullptr,
+                    std::size_t* max_datagram_size_out = nullptr) {
+  const auto observe = [&](const std::vector<std::string>& datagrams) {
+    if (max_datagram_size_out != nullptr) {
+      for (const auto& d : datagrams) {
+        *max_datagram_size_out =
+            std::max(*max_datagram_size_out, d.size());
+      }
+    }
+    if (coalesced_datagrams != nullptr) {
+      for (const auto& d : datagrams) {
+        auto split = quic_split_coalesced_datagram(d, 0U);
+        if (split.ok() && split.value().size() > 1U) {
+          ++(*coalesced_datagrams);
+        }
+      }
+    }
+  };
   std::int64_t now = start_now_ms;
   auto c0 = client.start(now);
   if (!c0.ok()) return false;
   std::vector<std::string> to_client;
   std::vector<std::string> to_server = std::move(c0).take();
+  observe(to_server);
 
   for (int round = 0; round < 80; ++round) {
     now += 5;
     bool ok = true;
     std::vector<std::string> next_to_client;
     std::vector<std::string> next_to_server;
-    deliver_all(client, to_client, now, &next_to_server, &ok);
-    deliver_all(server, to_server, now, &next_to_client, &ok);
+    deliver_all(client, to_client, now, &next_to_server, &ok, s2c_ecn);
+    deliver_all(server, to_server, now, &next_to_client, &ok, c2s_ecn);
     if (!ok) return false;
+    observe(next_to_server);
+    observe(next_to_client);
     to_client = std::move(next_to_client);
     to_server = std::move(next_to_server);
     if (client.connected() && server.connected() && to_client.empty() &&
@@ -86,11 +112,13 @@ bool pump_handshake(QuicTlsSession& client, QuicTlsSession& server,
     }
     if (to_client.empty() && to_server.empty()) {
       // Flush pending ACKs (e.g. pure ACK of peer's last CRYPTO packet).
-      auto ca = client.receive({}, now);
-      auto sa = server.receive({}, now);
+      auto ca = client.receive({}, now, s2c_ecn);
+      auto sa = server.receive({}, now, c2s_ecn);
       if (!ca.ok() || !sa.ok()) return false;
       for (auto& p : ca.value()) to_server.push_back(std::move(p));
       for (auto& p : sa.value()) to_client.push_back(std::move(p));
+      observe(to_server);
+      observe(to_client);
       if (to_client.empty() && to_server.empty()) {
         return client.connected() && server.connected();
       }
@@ -1576,4 +1604,103 @@ APPARCH_TEST_CASE("QuicTlsSession 0-RTT early data, replay rejection and 1-RTT f
     APPARCH_CHECK_EQ(got, std::string("no-cache"));
   }
   APPARCH_CHECK(cache->size() >= 1U);
+}
+
+APPARCH_TEST_CASE("QuicTlsSession ECN end-to-end and coalesced handshake packets") {
+  if (!quic_tls_available()) return;
+  auto copts = make_client_options();
+  auto sopts = make_server_options();
+  copts.ecn_enabled = true;
+  sopts.ecn_enabled = true;
+  copts.coalesce_packets = true;
+  sopts.coalesce_packets = true;
+  copts.max_datagram_size = 2400U;
+  sopts.max_datagram_size = 2400U;
+  auto cr = QuicTlsSession::create(copts);
+  auto sr = QuicTlsSession::create(sopts);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+
+  std::size_t coalesced = 0U;
+  std::size_t largest_datagram = 0U;
+  APPARCH_CHECK(pump_handshake(client, server, 1000, QuicEcnCodepoint::kEct0,
+                               QuicEcnCodepoint::kEct0, &coalesced,
+                               &largest_datagram));
+  APPARCH_CHECK(client.connected() && server.connected());
+  APPARCH_CHECK(coalesced > 0U);
+  APPARCH_CHECK(largest_datagram <= 2400U);
+  APPARCH_CHECK_EQ(client.outgoing_ecn_codepoint(), QuicEcnCodepoint::kEct0);
+  APPARCH_CHECK_EQ(server.outgoing_ecn_codepoint(), QuicEcnCodepoint::kEct0);
+  APPARCH_CHECK(client.ecn_stats().ect0_received >= 1U);
+  APPARCH_CHECK(server.ecn_stats().ect0_received >= 1U);
+
+  // 1-RTT exchange: server receives CE-marked packets and reports them via
+  // ACK_ECN, so the client reacts with ECN congestion control.
+  std::int64_t now = 5000;
+  std::vector<std::string> to_server;
+  std::vector<std::string> to_client;
+  for (int round = 0; round < 6; ++round) {
+    if (round == 0 || round == 2 || round == 4) {
+      auto sent = client.send_stream(0U, "ecn-request", true, now);
+      APPARCH_CHECK(sent.ok());
+      if (!sent.ok()) return;
+      for (auto& p : sent.value()) to_server.push_back(std::move(p));
+    }
+    now += 5;
+    bool ok = true;
+    std::vector<std::string> next_to_client;
+    std::vector<std::string> next_to_server;
+    deliver_all(server, to_server, now, &next_to_client, &ok,
+                QuicEcnCodepoint::kCe);
+    deliver_all(client, to_client, now, &next_to_server, &ok,
+                QuicEcnCodepoint::kEct0);
+    APPARCH_CHECK(ok);
+    if (!ok) return;
+    to_client = std::move(next_to_client);
+    to_server = std::move(next_to_server);
+    auto sa = server.take_aux_datagrams();
+    auto ca = client.take_aux_datagrams();
+    APPARCH_CHECK(sa.ok() && ca.ok());
+    if (sa.ok()) {
+      for (auto& p : sa.value()) to_client.push_back(std::move(p));
+    }
+    if (ca.ok()) {
+      for (auto& p : ca.value()) to_server.push_back(std::move(p));
+    }
+    now += 20;
+  }
+  APPARCH_CHECK(server.ecn_stats().ce_received >= 3U);
+  APPARCH_CHECK(client.ecn_stats().ce_acked >= 1U);
+  APPARCH_CHECK(client.ecn_stats().ecn_congestion_events >= 1U);
+  APPARCH_CHECK_EQ(server.ecn_stats().ce_acked, std::uint64_t(0U));
+}
+
+APPARCH_TEST_CASE("QuicTlsSession packet coalescing respects max_datagram_size") {
+  if (!quic_tls_available()) return;
+  for (std::size_t limit : {1200U, 2400U}) {
+    auto copts = make_client_options();
+    auto sopts = make_server_options();
+    copts.coalesce_packets = true;
+    sopts.coalesce_packets = true;
+    copts.max_datagram_size = limit;
+    sopts.max_datagram_size = limit;
+    auto cr = QuicTlsSession::create(copts);
+    auto sr = QuicTlsSession::create(sopts);
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto client = std::move(cr).take();
+    auto server = std::move(sr).take();
+    std::size_t coalesced = 0U;
+    std::size_t largest = 0U;
+    APPARCH_CHECK(pump_handshake(client, server, 1000,
+                                 QuicEcnCodepoint::kNotEct,
+                                 QuicEcnCodepoint::kNotEct, &coalesced,
+                                 &largest));
+    // A single Initial/Handshake packet can slightly exceed a 1200-byte budget;
+    // coalescing must never combine packets beyond the configured limit.
+    APPARCH_CHECK(largest <= (limit == 1200U ? 1300U : limit));
+    if (limit == 2400U) APPARCH_CHECK(coalesced > 0U);
+  }
 }

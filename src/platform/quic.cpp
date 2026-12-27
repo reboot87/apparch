@@ -160,6 +160,11 @@ Result<std::string> quic_encode_frame(const QuicFrame& frame) {
         append_varint(out, ranges[i].ack_range_length);
       }
     }
+    if (type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
+      append_varint(out, frame.ecn_ect0);
+      append_varint(out, frame.ecn_ect1);
+      append_varint(out, frame.ecn_ce);
+    }
     return out;
   }
   if (type == static_cast<std::uint64_t>(QuicFrameType::kCrypto)) {
@@ -357,11 +362,18 @@ Result<std::vector<QuicFrame>> quic_decode_frames(std::string_view payload) {
         smallest = next_largest - length.value().first;
       }
       if (frame.type == kAckEcn) {
-        for (int i = 0; i < 3; ++i) {
-          auto ecn = read_varint(payload, pos);
-          if (!ecn) return ecn.error();
-          pos += ecn.value().second;
-        }
+        auto ect0 = read_varint(payload, pos);
+        if (!ect0) return ect0.error();
+        frame.ecn_ect0 = ect0.value().first;
+        pos += ect0.value().second;
+        auto ect1 = read_varint(payload, pos);
+        if (!ect1) return ect1.error();
+        frame.ecn_ect1 = ect1.value().first;
+        pos += ect1.value().second;
+        auto ce = read_varint(payload, pos);
+        if (!ce) return ce.error();
+        frame.ecn_ce = ce.value().first;
+        pos += ce.value().second;
       }
     } else if (frame.type == kCrypto || frame.type == kNewToken) {
       if (frame.type == kCrypto) {
@@ -584,6 +596,138 @@ Result<std::size_t> quic_packet_pn_offset(std::string_view protected_packet,
   return pos + length.value().second;
 }
 
+Result<std::vector<std::string>> quic_split_coalesced_datagram(
+    std::string_view datagram, std::size_t dcid_length) {
+  if (datagram.empty()) {
+    return Error(ErrorCode::kFormat, "QUIC: empty datagram");
+  }
+  std::vector<std::string> out;
+  std::size_t pos = 0U;
+  while (pos < datagram.size()) {
+    const auto first = static_cast<unsigned char>(datagram[pos]);
+    if ((first & 0x40U) == 0U) {
+      return Error(ErrorCode::kFormat, "QUIC: fixed bit not set");
+    }
+    if ((first & 0x80U) == 0U) {
+      // Short header packets have no Length field and must be last. Their DCID
+      // length is known only to the receiver, so consume the rest of the
+      // datagram (and check the minimum size when dcid_length is supplied).
+      if (datagram.size() - pos < 2U + kQuicAeadTagSize ||
+          dcid_length > 20U ||
+          (dcid_length != 0U &&
+           datagram.size() - pos <
+               1U + dcid_length + 1U + kQuicAeadTagSize)) {
+        return Error(ErrorCode::kFormat, "QUIC: truncated short header packet");
+      }
+      out.emplace_back(datagram.substr(pos));
+      break;
+    }
+    const auto long_type = (first >> 4U) & 0x03U;
+    if (datagram.size() - pos >= 5U &&
+        read_be(datagram.substr(pos + 1U, 4U), 4U) == 0U) {
+      // Version Negotiation consumes the entire datagram.
+      out.emplace_back(datagram.substr(pos));
+      break;
+    }
+    if (long_type == static_cast<std::uint8_t>(QuicLongPacketType::kRetry)) {
+      // Retry has no Length field and consumes the entire datagram.
+      out.emplace_back(datagram.substr(pos));
+      break;
+    }
+    auto pn_offset = quic_packet_pn_offset(datagram.substr(pos), 0U);
+    if (!pn_offset) return pn_offset.error();
+    // Locate the Length varint immediately preceding the packet number.
+    std::size_t length_start = 0U;
+    bool located = false;
+    for (std::size_t back = 1U;
+         back <= 8U && back <= pn_offset.value(); ++back) {
+      const std::size_t candidate = pn_offset.value() - back;
+      auto len = read_varint(datagram, pos + candidate);
+      if (len && candidate + len.value().second == pn_offset.value()) {
+        length_start = candidate;
+        located = true;
+        break;
+      }
+    }
+    if (!located) {
+      return Error(ErrorCode::kFormat, "QUIC: cannot locate Length field");
+    }
+    auto length = read_varint(datagram, pos + length_start);
+    if (!length) return length.error();
+    const std::size_t pkt_size = pn_offset.value() +
+                                 static_cast<std::size_t>(length.value().first);
+    if (pkt_size < pn_offset.value() + kQuicAeadTagSize ||
+        pkt_size > datagram.size() - pos) {
+      return Error(ErrorCode::kFormat, "QUIC: packet Length exceeds datagram");
+    }
+    out.emplace_back(datagram.substr(pos, pkt_size));
+    pos += pkt_size;
+  }
+  return out;
+}
+
+Result<std::vector<std::string>> quic_coalesce_datagrams(
+    const std::vector<std::string>& packets, std::size_t max_datagram_size) {
+  if (max_datagram_size == 0U) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: max_datagram_size must be non-zero");
+  }
+  std::vector<std::string> out;
+  std::string current;
+  std::string current_dcid;
+  auto flush = [&]() {
+    if (!current.empty()) {
+      out.push_back(std::move(current));
+      current.clear();
+      current_dcid.clear();
+    }
+  };
+  for (const auto& pkt : packets) {
+    if (pkt.empty()) continue;
+    // A single QUIC packet larger than the coalescing budget cannot be split;
+    // emit it as its own datagram rather than failing the whole batch.
+    if (pkt.size() > max_datagram_size) {
+      flush();
+      out.push_back(pkt);
+      continue;
+    }
+    const auto first = static_cast<unsigned char>(pkt[0]);
+    const bool short_header = (first & 0x80U) == 0U;
+    const bool vn =
+        !short_header && pkt.size() >= 5U &&
+        read_be(pkt.substr(1U, 4U), 4U) == 0U;
+    const bool retry =
+        !short_header &&
+        ((first >> 4U) & 0x03U) ==
+            static_cast<std::uint8_t>(QuicLongPacketType::kRetry);
+    // RFC 9000 section 12.2: short-header, Retry and VN packets have no Length
+    // field and cannot be followed by another QUIC packet.
+    if (short_header || vn || retry) {
+      flush();
+      out.push_back(pkt);
+      continue;
+    }
+    std::string dcid;
+    if (pkt.size() >= 7U) {
+      const std::size_t dcid_len = static_cast<unsigned char>(pkt[5U]);
+      if (dcid_len <= 20U && pkt.size() >= 6U + dcid_len + 1U) {
+        dcid = pkt.substr(6U, dcid_len);
+      }
+    }
+    // RFC 9000 section 12.2: senders MUST NOT coalesce packets with different
+    // connection IDs into one UDP datagram.
+    if (!current.empty() &&
+        (current.size() + pkt.size() > max_datagram_size ||
+         dcid != current_dcid)) {
+      flush();
+    }
+    if (current.empty()) current_dcid = dcid;
+    current.append(pkt);
+  }
+  flush();
+  return out;
+}
+
 Result<std::string> quic_protect(const QuicKeys& keys,
                                  const QuicHeader& header,
                                  std::size_t pn_length,
@@ -665,6 +809,7 @@ struct QuicConnection::Impl {
     std::uint64_t delivered_at_send = 0;
     std::int64_t delivered_time_at_send_ms = 0;
     std::int64_t first_sent_at_send_ms = 0;
+    QuicEcnCodepoint ecn_sent = QuicEcnCodepoint::kNotEct;
   };
   struct StreamTx {
     std::uint64_t offset = 0;
@@ -861,6 +1006,22 @@ struct QuicConnection::Impl {
   std::size_t last_rx_dcid_len = 0U;
   std::string last_rx_dcid;
 
+  // RFC 9000 section 13.4 / RFC 9002 section 7.4 ECN state.
+  bool ecn_active = false;
+  std::uint64_t ecn_ect0_received = 0U;
+  std::uint64_t ecn_ect1_received = 0U;
+  std::uint64_t ecn_ce_received = 0U;
+  std::uint64_t ecn_ect0_acked = 0U;
+  std::uint64_t ecn_ect1_acked = 0U;
+  std::uint64_t ecn_ce_acked = 0U;
+  std::uint64_t ecn_congestion_events = 0U;
+  std::uint64_t last_acked_pn_for_ecn = 0U;
+  bool has_acked_pn_for_ecn = false;
+  std::int64_t ecn_last_event_ms = 0;
+  std::int64_t ecn_loss_suppress_until_ms = 0;
+  bool has_ecn_event = false;
+  std::map<std::uint64_t, QuicEcnCodepoint> sent_pn_ecn;
+
   // RFC 9000 section 10 close / idle-timeout state.
   std::int64_t last_activity_ms = 0;
   bool activity_seen = false;
@@ -950,6 +1111,7 @@ struct QuicConnection::Impl {
     peer_cids.push_back(PeerCid{0U, options.dcid, {}});
     last_rx_dcid_len = options.scid.size();
     next_pn = options.initial_packet_number;
+    ecn_active = options.ecn_enabled;
   }
 
   std::int64_t effective_now(std::int64_t now_ms) const {
@@ -1260,7 +1422,10 @@ struct QuicConnection::Impl {
     return std::min(0.95, std::max(0.1, options.congestion.cubic_beta));
   }
 
-  void on_congestion_event(std::int64_t now_ms) {
+  void on_congestion_event(std::int64_t now_ms, bool from_loss = true) {
+    // RFC 9002 section 7.4.2: a loss detected in the same round trip as an
+    // ECN-CE increase does not cause an additional congestion event.
+    if (from_loss && ecn_loss_suppress_until_ms > now_ms) return;
     if (in_recovery) return;
     const std::uint64_t mss =
         std::max<std::uint64_t>(1U, options.max_packet_payload);
@@ -1294,6 +1459,11 @@ struct QuicConnection::Impl {
     recovery_start_ms = now_ms;
     largest_sent_before_loss = largest_sent_pn;
     ++congestion_events;
+    if (!from_loss) {
+      // Suppress loss-driven congestion events for one RTT (RFC 9002 7.4.2).
+      ecn_loss_suppress_until_ms =
+          now_ms + std::max<std::int64_t>(1, pto_ms);
+    }
   }
 
   // RFC 9438 congestion avoidance ACK processing. The window approaches the
@@ -1352,6 +1522,14 @@ struct QuicConnection::Impl {
     header.key_phase = write_phase;
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
+    if (ecn_active) sent_pn_ecn[pn] = QuicEcnCodepoint::kEct0;
+    if (sent_pn_ecn.size() > 4096U) {
+      const std::uint64_t cutoff = pn > 4096U ? pn - 4096U : 0U;
+      for (auto it = sent_pn_ecn.begin();
+           it != sent_pn_ecn.end() && it->first < cutoff;) {
+        it = sent_pn_ecn.erase(it);
+      }
+    }
     const std::size_t pn_len = quic_packet_number_length(pn, 0U);
     // RFC 9001 section 5.4: header protection samples 16 bytes starting at
     // pn_offset + 4, so pn_len + payload must be at least 4 bytes (PADDING).
@@ -1388,9 +1566,11 @@ struct QuicConnection::Impl {
       }
       record.delivered_at_send = delivered_bytes;
       record.delivered_time_at_send_ms = delivered_time_ms;
-      record.first_sent_at_send_ms = first_sent_time_ms;
-    }
-    largest_sent_pn = std::max(largest_sent_pn, record.packet_number);
+    record.first_sent_at_send_ms = first_sent_time_ms;
+  }
+  record.ecn_sent = ecn_active ? QuicEcnCodepoint::kEct0
+                               : QuicEcnCodepoint::kNotEct;
+  largest_sent_pn = std::max(largest_sent_pn, record.packet_number);
     unacked.push_back(std::move(record));
     bytes_in_flight += packet.size();
     tx[frame.stream_id].offset += static_cast<std::uint64_t>(frame.data.size());
@@ -1601,6 +1781,72 @@ struct QuicConnection::Impl {
   // RFC 9002 sections 5.3, 6.1 and 7.3.2: ACK processing, RTT sampling,
   // packet/time threshold loss detection and congestion window growth.
   void on_ack_received(const QuicFrame& frame, std::int64_t now_ms) {
+    // RFC 9000 section 13.4.2.1: validate ECN counts for newly acknowledged
+    // packets and react to an ECN-CE increase (RFC 9002 section 7.4.1).
+    if (!has_acked_pn_for_ecn || frame.largest_ack > last_acked_pn_for_ecn) {
+      const bool first_ack = !has_acked_pn_for_ecn;
+      has_acked_pn_for_ecn = true;
+      std::uint64_t newly_acked_ect0 = 0U;
+      std::uint64_t newly_acked_ect1 = 0U;
+      std::vector<std::uint64_t> acked_pns;
+      for (const auto& entry : sent_pn_ecn) {
+        if (!first_ack && entry.first <= last_acked_pn_for_ecn) {
+          continue;
+        }
+        for (const auto& range : frame.ack_ranges) {
+          const std::uint64_t low =
+              range.largest >= range.ack_range_length
+                  ? range.largest - range.ack_range_length
+                  : 0U;
+          if (entry.first >= low && entry.first <= range.largest) {
+            if (entry.second == QuicEcnCodepoint::kEct0) ++newly_acked_ect0;
+            else if (entry.second == QuicEcnCodepoint::kEct1) {
+              ++newly_acked_ect1;
+            }
+            acked_pns.push_back(entry.first);
+            break;
+          }
+        }
+      }
+      if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
+        const bool valid_no_regress =
+            frame.ecn_ect0 >= ecn_ect0_acked &&
+            frame.ecn_ect1 >= ecn_ect1_acked &&
+            frame.ecn_ce >= ecn_ce_acked;
+        const std::uint64_t ect0_delta =
+            valid_no_regress ? frame.ecn_ect0 - ecn_ect0_acked : 0U;
+        const std::uint64_t ect1_delta =
+            valid_no_regress ? frame.ecn_ect1 - ecn_ect1_acked : 0U;
+        const std::uint64_t ce_delta =
+            valid_no_regress ? frame.ecn_ce - ecn_ce_acked : 0U;
+        const bool valid_ect0 = newly_acked_ect0 == 0U ||
+                                ect0_delta + ce_delta >= newly_acked_ect0;
+        const bool valid_ect1 = newly_acked_ect1 == 0U ||
+                                ect1_delta + ce_delta >= newly_acked_ect1;
+        if (ecn_active && valid_no_regress && valid_ect0 && valid_ect1) {
+          ecn_ect0_acked = frame.ecn_ect0;
+          ecn_ect1_acked = frame.ecn_ect1;
+          ecn_ce_acked = frame.ecn_ce;
+          if (ce_delta > 0U &&
+              (!has_ecn_event ||
+               now_ms - ecn_last_event_ms >=
+                   std::max<std::int64_t>(1, pto_ms))) {
+            on_congestion_event(now_ms, false);
+            ecn_last_event_ms = now_ms;
+            has_ecn_event = true;
+            ++ecn_congestion_events;
+          }
+        } else {
+          ecn_active = false;
+        }
+      } else if (ecn_active &&
+                 (newly_acked_ect0 > 0U || newly_acked_ect1 > 0U)) {
+        // Peer acknowledged ECT-marked packets without reporting ECN counts.
+        ecn_active = false;
+      }
+      for (std::uint64_t pn : acked_pns) sent_pn_ecn.erase(pn);
+      last_acked_pn_for_ecn = frame.largest_ack;
+    }
     std::vector<SentFrame> remaining;
     std::vector<SentFrame> lost;
     bool rtt_sampled = false;
@@ -1928,6 +2174,14 @@ struct QuicConnection::Impl {
     header.key_phase = write_phase;
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
+    if (ecn_active) sent_pn_ecn[pn] = QuicEcnCodepoint::kEct0;
+    if (sent_pn_ecn.size() > 4096U) {
+      const std::uint64_t cutoff = pn > 4096U ? pn - 4096U : 0U;
+      for (auto it = sent_pn_ecn.begin();
+           it != sent_pn_ecn.end() && it->first < cutoff;) {
+        it = sent_pn_ecn.erase(it);
+      }
+    }
     const std::size_t pn_len = quic_packet_number_length(pn, 0U);
     if (pn_len + payload.size() < 4U) {
       payload.append(4U - pn_len - payload.size(), '\0');
@@ -2112,8 +2366,8 @@ Result<std::vector<std::string>> QuicConnection::send_stream(
   return out;
 }
 
-Result<std::size_t> QuicConnection::receive_packet(std::string_view packet,
-                                                    std::int64_t now_ms) {
+Result<std::size_t> QuicConnection::receive_packet(
+    std::string_view packet, std::int64_t now_ms, QuicEcnCodepoint ecn) {
   if (!impl_ || impl_->is_closed) {
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
@@ -2168,6 +2422,13 @@ Result<std::size_t> QuicConnection::receive_packet(std::string_view packet,
     }
   }
   if (!decoded) return decoded.error();
+  // RFC 9000 section 13.4.1: count ECN markings once per processed QUIC
+  // packet so peer ACK_ECN frames can report them.
+  if (s.options.ecn_enabled) {
+    if (ecn == QuicEcnCodepoint::kEct0) ++s.ecn_ect0_received;
+    else if (ecn == QuicEcnCodepoint::kEct1) ++s.ecn_ect1_received;
+    else if (ecn == QuicEcnCodepoint::kCe) ++s.ecn_ce_received;
+  }
   if (short_header && packet.size() >= 1U + matched_dcid_len) {
     s.last_rx_dcid_len = matched_dcid_len;
     s.last_rx_dcid.assign(packet.substr(1U, matched_dcid_len));
@@ -2254,10 +2515,17 @@ Result<std::optional<std::string>> QuicConnection::take_ack() {
   }
   s.pending_ack_pns.clear();
   QuicFrame ack;
-  ack.type = static_cast<std::uint64_t>(QuicFrameType::kAck);
+  ack.type = s.options.ecn_enabled
+                 ? static_cast<std::uint64_t>(QuicFrameType::kAckEcn)
+                 : static_cast<std::uint64_t>(QuicFrameType::kAck);
   ack.largest_ack = largest;
   ack.ack_delay = 0U;
   ack.ack_ranges = single_ack_range(largest, smallest);
+  if (ack.type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
+    ack.ecn_ect0 = s.ecn_ect0_received;
+    ack.ecn_ect1 = s.ecn_ect1_received;
+    ack.ecn_ce = s.ecn_ce_received;
+  }
   auto emitted = s.emit_frame(ack);
   if (!emitted) return emitted.error();
   return std::optional<std::string>(std::move(emitted.value().front()));
@@ -2442,6 +2710,16 @@ void QuicConnection::note_early_packet_number(std::uint64_t packet_number) {
     s.largest_received_pn = packet_number;
   }
   s.pending_ack_pns[packet_number] = 1U;
+}
+
+void QuicConnection::note_early_ecn_counts(std::uint64_t ect0,
+                                           std::uint64_t ect1,
+                                           std::uint64_t ce) {
+  if (!impl_) return;
+  auto& s = *impl_;
+  s.ecn_ect0_received += ect0;
+  s.ecn_ect1_received += ect1;
+  s.ecn_ce_received += ce;
 }
 
 void QuicConnection::seed_stream_tx_offset(std::uint64_t stream_id,
@@ -2684,6 +2962,30 @@ QuicCongestionStats QuicConnection::congestion_stats() const noexcept {
     stats.bbr_cycle_phase = s.bbr_cycle_index;
   }
   return stats;
+}
+
+QuicEcnStats QuicConnection::ecn_stats() const noexcept {
+  QuicEcnStats stats;
+  if (!impl_) return stats;
+  const auto& s = *impl_;
+  stats.ect0_received = s.ecn_ect0_received;
+  stats.ect1_received = s.ecn_ect1_received;
+  stats.ce_received = s.ecn_ce_received;
+  stats.ect0_acked = s.ecn_ect0_acked;
+  stats.ect1_acked = s.ecn_ect1_acked;
+  stats.ce_acked = s.ecn_ce_acked;
+  stats.ecn_congestion_events = s.ecn_congestion_events;
+  stats.ecn_active = s.ecn_active;
+  return stats;
+}
+
+QuicEcnCodepoint QuicConnection::outgoing_ecn_codepoint() const noexcept {
+  return impl_ && impl_->ecn_active ? QuicEcnCodepoint::kEct0
+                                    : QuicEcnCodepoint::kNotEct;
+}
+
+bool QuicConnection::ecn_active() const noexcept {
+  return impl_ && impl_->ecn_active;
 }
 
 std::int64_t QuicConnection::next_pacing_time_ms(std::int64_t now_ms) const noexcept {

@@ -294,6 +294,12 @@ struct QuicTlsEngine {
     int retries = 0;
   };
 
+  struct EcnCounts {
+    std::uint64_t ect0 = 0U;
+    std::uint64_t ect1 = 0U;
+    std::uint64_t ce = 0U;
+  };
+
   struct LevelState {
     QuicKeys read_keys;
     QuicKeys write_keys;
@@ -306,9 +312,11 @@ struct QuicTlsEngine {
     std::string crypto_tx;
     std::uint64_t crypto_tx_offset = 0U;
     std::vector<SentCrypto> unacked;
+    EcnCounts ecn;  // RFC 9000 section 13.4.1 counts for this packet space
   };
 
   QuicTlsOptions options;
+  EcnCounts early_ecn;  // shared 0-RTT / 1-RTT ECN counts before 1-RTT exists
   std::string initial_dcid;   // DCID used to derive Initial keys (changes after Retry)
   std::string original_dcid;  // ODCID: first client Initial DCID (Retry tag/TP)
   std::string local_scid;
@@ -1216,6 +1224,19 @@ struct QuicTlsEngine {
     return quic_protect(ls.write_keys, header, pn_len, payload);
   }
 
+  // RFC 9000 section 12.2 send-side coalescing of datagrams emitted in one
+  // API call. Long-header packets with a Length field share a UDP datagram
+  // when they fit and carry the same DCID; short-header/Retry/VN packets
+  // always terminate a datagram.
+  Result<std::vector<std::string>> finish_datagrams(
+      std::vector<std::string> in) const {
+    if (!options.coalesce_packets || in.empty()) return in;
+    const std::size_t limit = options.max_datagram_size != 0U
+                                  ? options.max_datagram_size
+                                  : 4U * options.max_packet_payload;
+    return quic_coalesce_datagrams(in, limit);
+  }
+
   Result<void> emit_level(std::size_t level_idx, std::vector<std::string>* out,
                           std::int64_t now_ms) {
     auto& ls = levels[level_idx];
@@ -1227,9 +1248,16 @@ struct QuicTlsEngine {
       std::string frames_plain;
       if (!ls.received_pns.empty()) {
         QuicFrame ack;
-        ack.type = static_cast<std::uint64_t>(QuicFrameType::kAck);
+        ack.type = options.ecn_enabled
+                       ? static_cast<std::uint64_t>(QuicFrameType::kAckEcn)
+                       : static_cast<std::uint64_t>(QuicFrameType::kAck);
         ack.ack_delay = 0U;
         ack.ack_ranges = build_ack_ranges(ls.received_pns, &ack.largest_ack);
+        if (ack.type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
+          ack.ecn_ect0 = ls.ecn.ect0;
+          ack.ecn_ect1 = ls.ecn.ect1;
+          ack.ecn_ce = ls.ecn.ce;
+        }
         auto encoded = quic_encode_frame(ack);
         if (!encoded.ok()) return encoded.error();
         frames_plain.append(encoded.value());
@@ -1540,7 +1568,13 @@ struct QuicTlsEngine {
         std::max<std::uint64_t>(2U, peer_tp->active_connection_id_limit);
     // 0-RTT and 1-RTT share one packet number space (RFC 9000 section 12.3).
     qo.initial_packet_number = options.is_server ? 0U : early_next_pn;
+    qo.ecn_enabled = options.ecn_enabled;
     auto conn = QuicConnection::create(std::move(qo));
+    if (conn.ok() && options.ecn_enabled) {
+      conn.value().note_early_ecn_counts(early_ecn.ect0, early_ecn.ect1,
+                                         early_ecn.ce);
+      early_ecn = EcnCounts{};
+    }
     if (!conn.ok()) return conn.error();
     one_rtt = std::make_unique<QuicConnection>(std::move(conn).take());
     auto ku = one_rtt->enable_key_updates(one_rtt_read_secret, one_rtt_write_secret);
@@ -2207,7 +2241,8 @@ struct QuicTlsEngine {
   }
 
   Result<std::vector<std::string>> receive_impl(std::string_view datagram,
-                                                std::int64_t now_arg) {
+                                                std::int64_t now_arg,
+                                                QuicEcnCodepoint ecn) {
     const std::int64_t now_ms = effective_now(now_arg);
     if (closed_flag || failed) {
       return Error(ErrorCode::kInvalidState, "QUIC TLS session is closed or failed");
@@ -2298,10 +2333,25 @@ struct QuicTlsEngine {
       auto env_r = parse_envelope(datagram, pos);
       if (!env_r.ok()) return env_r.error();
       Envelope env = std::move(env_r).take();
+      // RFC 9000 section 13.4.1: coalesced packets share the IP header, so each
+      // processed QUIC packet increments the ECN counter of its own space once.
+      if (options.ecn_enabled && ecn != QuicEcnCodepoint::kNotEct) {
+        EcnCounts* target = nullptr;
+        if (env.long_type == QuicLongPacketType::kZeroRtt) {
+          target = &early_ecn;
+        } else {
+          target = &levels[env.long_type == QuicLongPacketType::kHandshake
+                               ? 1U
+                               : 0U].ecn;
+        }
+        if (ecn == QuicEcnCodepoint::kEct0) ++target->ect0;
+        else if (ecn == QuicEcnCodepoint::kEct1) ++target->ect1;
+        else if (ecn == QuicEcnCodepoint::kCe) ++target->ce;
+      }
       if (!env.long_header) {
         const std::string short_bytes = std::string(datagram.substr(pos));
         if (one_rtt) {
-          auto r = one_rtt->receive_packet(short_bytes, now_arg);
+          auto r = one_rtt->receive_packet(short_bytes, now_arg, ecn);
           if (!r.ok()) return r.error();
         } else {
           if (early_one_rtt.size() < 64U) early_one_rtt.push_back(short_bytes);
@@ -2411,7 +2461,13 @@ struct QuicTlsEngine {
     auto fc2 = flush_crypto1(&out);
     if (!fc2.ok()) return fc2.error();
     drain_one_rtt_aux(&out);
-    return out;
+    if (one_rtt && options.ecn_enabled &&
+        (early_ecn.ect0 != 0U || early_ecn.ect1 != 0U || early_ecn.ce != 0U)) {
+      one_rtt->note_early_ecn_counts(early_ecn.ect0, early_ecn.ect1,
+                                     early_ecn.ce);
+      early_ecn = EcnCounts{};
+    }
+    return finish_datagrams(std::move(out));
   }
 
   Result<std::vector<std::string>> retransmit_impl(std::int64_t now_arg) {
@@ -2455,7 +2511,7 @@ struct QuicTlsEngine {
     auto fc = flush_crypto1(&out);
     if (!fc.ok()) return fc.error();
     drain_one_rtt_aux(&out);
-    return out;
+    return finish_datagrams(std::move(out));
   }
 };
 
@@ -2535,11 +2591,11 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::start(
     auto e = eng.emit_level(0U, &out, ts);
     if (!e.ok()) return e.error();
   }
-  return out;
+  return eng.finish_datagrams(std::move(out));
 }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::receive(
-    std::string_view datagram, std::int64_t now_ms) {
+    std::string_view datagram, std::int64_t now_ms, QuicEcnCodepoint ecn) {
   if (!impl_) return invalid_error("session not created");
   auto& eng = impl_->engine;
   if (!eng.started) {
@@ -2549,7 +2605,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::receive(
   if (eng.closed_flag || eng.failed) {
     return Error(ErrorCode::kInvalidState, "QUIC TLS session is closed or failed");
   }
-  return eng.receive_impl(datagram, now_ms);
+  return eng.receive_impl(datagram, now_ms, ecn);
 }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::retransmit(
@@ -2577,7 +2633,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::send_stream(
   if (!out.ok()) return out.error();
   auto list = std::move(out).take();
   eng.drain_one_rtt_aux(&list);
-  return list;
+  return eng.finish_datagrams(std::move(list));
 }
 
 foundation::Result<QuicStreamData> QuicTlsSession::read_stream(
@@ -2597,7 +2653,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::take_aux_datagrams(
   if (!impl_) return std::vector<std::string>{};
   std::vector<std::string> out;
   impl_->engine.drain_one_rtt_aux(&out);
-  return out;
+  return impl_->engine.finish_datagrams(std::move(out));
 }
 
 QuicCongestionStats QuicTlsSession::congestion_stats() const noexcept {
@@ -2608,6 +2664,55 @@ QuicCongestionStats QuicTlsSession::congestion_stats() const noexcept {
 QuicFlowControlStats QuicTlsSession::flow_stats() const noexcept {
   if (!impl_ || !impl_->engine.one_rtt) return QuicFlowControlStats{};
   return impl_->engine.one_rtt->flow_stats();
+}
+
+QuicEcnStats QuicTlsSession::ecn_stats() const noexcept {
+  QuicEcnStats stats;
+  if (!impl_) return stats;
+  auto& eng = impl_->engine;
+  for (const auto& ls : eng.levels) {
+    stats.ect0_received += ls.ecn.ect0;
+    stats.ect1_received += ls.ecn.ect1;
+    stats.ce_received += ls.ecn.ce;
+  }
+  stats.ect0_received += eng.early_ecn.ect0;
+  stats.ect1_received += eng.early_ecn.ect1;
+  stats.ce_received += eng.early_ecn.ce;
+  if (eng.one_rtt) {
+    auto s = eng.one_rtt->ecn_stats();
+    stats.ect0_received += s.ect0_received;
+    stats.ect1_received += s.ect1_received;
+    stats.ce_received += s.ce_received;
+    stats.ect0_acked = s.ect0_acked;
+    stats.ect1_acked = s.ect1_acked;
+    stats.ce_acked = s.ce_acked;
+    stats.ecn_congestion_events = s.ecn_congestion_events;
+    stats.ecn_active = s.ecn_active;
+  } else {
+    stats.ecn_active = eng.options.ecn_enabled;
+  }
+  return stats;
+}
+
+QuicEcnCodepoint QuicTlsSession::outgoing_ecn_codepoint() const noexcept {
+  if (!impl_ || !impl_->engine.options.ecn_enabled) {
+    return QuicEcnCodepoint::kNotEct;
+  }
+  if (impl_->engine.one_rtt) {
+    return impl_->engine.one_rtt->outgoing_ecn_codepoint();
+  }
+  return QuicEcnCodepoint::kEct0;
+}
+
+bool QuicTlsSession::coalesce_packets_enabled() const noexcept {
+  return impl_ && impl_->engine.options.coalesce_packets;
+}
+
+std::size_t QuicTlsSession::max_datagram_size() const noexcept {
+  if (!impl_) return 0U;
+  const auto& o = impl_->engine.options;
+  return o.max_datagram_size != 0U ? o.max_datagram_size
+                                   : 4U * o.max_packet_payload;
 }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::initiate_key_update(
@@ -2631,7 +2736,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::initiate_key_update
   if (!out.ok()) return out.error();
   auto list = std::move(out).take();
   eng.drain_one_rtt_aux(&list);
-  return list;
+  return eng.finish_datagrams(std::move(list));
 }
 
 bool QuicTlsSession::key_phase() const noexcept {
@@ -2659,7 +2764,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::send_datagram(
   if (!out.ok()) return out.error();
   auto list = std::move(out).take();
   eng.drain_one_rtt_aux(&list);
-  return list;
+  return eng.finish_datagrams(std::move(list));
 }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::take_datagrams() {
@@ -2726,7 +2831,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::send_early_data(
   auto out = eng.emit_zero_rtt_stream(plain, fin);
   if (!out.ok()) return out.error();
   (void)now_ms;
-  return out;
+  return eng.finish_datagrams(std::move(out).take());
 }
 
 bool QuicTlsSession::early_data_accepted() const noexcept {
@@ -2766,7 +2871,9 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::send_early_stream(
                  "QUIC TLS: 0-RTT early streams require resumption_session");
   }
   if (data.empty() && !fin) return std::vector<std::string>{};
-  return eng.emit_early_app_stream(stream_id, data, fin);
+  auto out = eng.emit_early_app_stream(stream_id, data, fin);
+  if (!out.ok()) return out.error();
+  return eng.finish_datagrams(std::move(out).take());
 }
 
 foundation::Result<std::string> QuicTlsSession::read_early_stream(
@@ -2803,7 +2910,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::close(
     auto pkt = eng.protect_level_packet(lvl, encoded.value(), pn);
     if (pkt.ok()) out.push_back(std::move(pkt).take());
   }
-  return out;
+  return eng.finish_datagrams(std::move(out));
 }
 
 bool QuicTlsSession::connected() const noexcept {

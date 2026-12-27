@@ -37,11 +37,21 @@
 // stream offsets into `QuicConnection` with note_early_packet_number(),
 // seed_stream_tx_offset() and seed_stream_rx().
 //
+// Explicit Congestion Notification (RFC 9000 section 13.4 / RFC 9002 section
+// 7.4): with `QuicConnectionOptions::ecn_enabled`, outgoing packets are marked
+// ECT(0) (`outgoing_ecn_codepoint()`), incoming packet ECN codepoints are
+// counted per `receive_packet()` and reported in ACK_ECN frames. ECN counts in
+// ACK_ECN are validated (RFC 9000 section 13.4.2.1) and an ECN-CE increase
+// triggers a once-per-RTT congestion response (RFC 9002 section 7.4.1).
+// `quic_split_coalesced_datagram()` / `quic_coalesce_datagrams()` implement
+// RFC 9000 section 12.2 packet coalescing helpers; `quic_tls.hpp` uses them
+// when `QuicTlsOptions::coalesce_packets` is enabled.
+//
 // Boundaries: `QuicConnection` itself does not run a TLS 1.3 handshake (use
-// `quic_tls.hpp` for TLS 1.3 over QUIC CRYPTO), no packet coalescing, no ECN or
-// BBRv2, no multi-path scheduling; stream-count limits (MAX_STREAMS) are
-// decoded but not enforced, and NEW_/RETIRE_CONNECTION_ID frames are emitted
-// via take_control() without dedicated retransmission tracking.
+// `quic_tls.hpp` for TLS 1.3 over QUIC CRYPTO), no BBRv2, no multi-path
+// scheduling; stream-count limits (MAX_STREAMS) are decoded but not enforced,
+// and NEW_/RETIRE_CONNECTION_ID frames are emitted via take_control() without
+// dedicated retransmission tracking.
 
 #include <cstddef>
 #include <cstdint>
@@ -109,6 +119,11 @@ struct QuicFrame {
   std::uint64_t largest_ack = 0;
   std::uint64_t ack_delay = 0;
   std::vector<QuicAckRange> ack_ranges;
+  // ACK_ECN ECN counts (RFC 9000 section 19.3), cumulative since connection
+  // start; used only when `type == kAckEcn`.
+  std::uint64_t ecn_ect0 = 0;
+  std::uint64_t ecn_ect1 = 0;
+  std::uint64_t ecn_ce = 0;
   std::string data;  // STREAM / CRYPTO / CONNECTION_CLOSE reason / NEW_TOKEN
   std::uint64_t value = 0;       // MAX_DATA / MAX_STREAM_DATA / MAX_STREAMS
   std::uint64_t error_code = 0;  // CONNECTION_CLOSE / RESET_STREAM
@@ -159,6 +174,32 @@ foundation::Result<QuicEncodedHeader> quic_encode_header(
 // prefix (`dcid_length` is required for short-header packets).
 foundation::Result<std::size_t> quic_packet_pn_offset(
     std::string_view protected_packet, std::size_t dcid_length);
+
+// RFC 9000 section 12.2: splits a coalesced UDP datagram into individual
+// protected QUIC packets. Long-header packets are delimited by their Length
+// field; Retry, Version Negotiation and short-header packets must be the last
+// packet in the datagram. For a trailing short-header packet `dcid_length` is
+// used when non-zero, otherwise its own DCID Length byte is read.
+foundation::Result<std::vector<std::string>> quic_split_coalesced_datagram(
+    std::string_view datagram, std::size_t dcid_length = 0U);
+
+// RFC 9000 section 12.2: coalesces protected QUIC packets (in increasing
+// encryption-level order, sharing the same DCID) into UDP datagrams no larger
+// than `max_datagram_size`. Only Initial / 0-RTT / Handshake packets carry a
+// Length field and can precede another packet; short-header, Retry and Version
+// Negotiation packets always terminate their datagram. Anything that does not
+// fit starts a new datagram.
+foundation::Result<std::vector<std::string>> quic_coalesce_datagrams(
+    const std::vector<std::string>& packets, std::size_t max_datagram_size);
+
+// RFC 9000 section 13.4 ECN codepoints carried in the IP header of a UDP
+// datagram.
+enum class QuicEcnCodepoint : std::uint8_t {
+  kNotEct = 0,
+  kEct0 = 1,
+  kEct1 = 2,
+  kCe = 3,
+};
 
 struct QuicDecodedPacket {
   QuicHeader header;
@@ -258,6 +299,18 @@ struct QuicCongestionStats {
   std::uint8_t bbr_cycle_phase = 0;  // ProbeBW 8-phase index (0..7)
 };
 
+// Read-only snapshot of RFC 9000 section 13.4 / RFC 9002 section 7.4 ECN state.
+struct QuicEcnStats {
+  std::uint64_t ect0_received = 0;  // incoming packets marked ECT(0)
+  std::uint64_t ect1_received = 0;  // incoming packets marked ECT(1)
+  std::uint64_t ce_received = 0;    // incoming packets marked ECN-CE
+  std::uint64_t ect0_acked = 0;     // latest ECT(0) count reported by peer
+  std::uint64_t ect1_acked = 0;     // latest ECT(1) count reported by peer
+  std::uint64_t ce_acked = 0;       // latest ECN-CE count reported by peer
+  std::uint64_t ecn_congestion_events = 0;  // once-per-RTT CE responses
+  bool ecn_active = false;          // false if disabled or validation failed
+};
+
 struct QuicConnectionOptions {
   bool is_server = false;
   // `dcid` is written into outgoing short headers (the peer's SCID).
@@ -302,6 +355,10 @@ struct QuicConnectionOptions {
   // (RFC 9000 section 12.3), so a client that sent N 0-RTT packets starts its
   // 1-RTT QuicConnection at packet number N.
   std::uint64_t initial_packet_number = 0U;
+  // RFC 9000 section 13.4: enables ECN reporting (ACK_ECN frames), ECT(0)
+  // marking on outgoing packets (see outgoing_ecn_codepoint()) and RFC 9002
+  // section 7.4 congestion response to peer-reported ECN-CE counts.
+  bool ecn_enabled = false;
 };
 
 // Read-only snapshot of RFC 9000 section 4 flow-control state.
@@ -351,8 +408,9 @@ class QuicConnection final {
   // Returns the number of frames processed. Queued STREAM data unblocked by
   // incoming ACK or MAX_DATA frames is flushed by `retransmit(now_ms)` (or by
   // the next `send_stream`). `now_ms < 0` uses the steady clock.
-  foundation::Result<std::size_t> receive_packet(std::string_view packet,
-                                                  std::int64_t now_ms = -1);
+  foundation::Result<std::size_t> receive_packet(
+      std::string_view packet, std::int64_t now_ms = -1,
+      QuicEcnCodepoint ecn = QuicEcnCodepoint::kNotEct);
 
   // Returns reassembled bytes for `stream_id` (removing them from the buffer).
   foundation::Result<QuicStreamData> read_stream(std::uint64_t stream_id);
@@ -394,6 +452,10 @@ class QuicConnection final {
   // and a client that sent early bytes on a stream seeds its TX offset so
   // subsequent 1-RTT data continues at the right offset.
   void note_early_packet_number(std::uint64_t packet_number);
+  // 0-RTT and 1-RTT share one ECN count space (RFC 9000 section 13.4.1);
+  // adds ECN markings observed on processed 0-RTT packets to the 1-RTT counts.
+  void note_early_ecn_counts(std::uint64_t ect0, std::uint64_t ect1,
+                             std::uint64_t ce);
   void seed_stream_tx_offset(std::uint64_t stream_id, std::uint64_t offset);
   foundation::Result<void> seed_stream_rx(std::uint64_t stream_id,
                                           std::uint64_t offset,
@@ -437,6 +499,11 @@ class QuicConnection final {
   std::uint64_t current_peer_dcid_sequence() const noexcept;
 
   QuicCongestionStats congestion_stats() const noexcept;
+  QuicEcnStats ecn_stats() const noexcept;
+  // ECN codepoint to set in the IP header of outgoing datagrams.
+  QuicEcnCodepoint outgoing_ecn_codepoint() const noexcept;
+  // False when ECN is disabled or an ACK_ECN validation failure turned it off.
+  bool ecn_active() const noexcept;
   // Earliest timestamp (>= effective `now_ms`) at which the BBR pacing token
   // bucket holds credit for one full-sized STREAM packet. Returns `now_ms`
   // when pacing is inactive (NewReno/CUBIC) or credit is already sufficient;

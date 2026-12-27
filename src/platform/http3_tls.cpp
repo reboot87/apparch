@@ -48,6 +48,10 @@ struct Http3TlsStreamBridge {
   void append_out(std::vector<std::string>* dst) {
     for (auto& packet : out_packets) dst->push_back(std::move(packet));
     out_packets.clear();
+    if (tls.coalesce_packets_enabled() && dst->size() > 1U) {
+      auto merged = quic_coalesce_datagrams(*dst, tls.max_datagram_size());
+      if (merged.ok()) *dst = std::move(merged).take();
+    }
   }
 
   void absorb_drained(
@@ -185,9 +189,9 @@ Result<std::vector<std::string>> Http3TlsClient::start(std::int64_t now_ms) {
 }
 
 Result<std::vector<std::string>> Http3TlsClient::receive(
-    std::string_view datagram, std::int64_t now_ms) {
+    std::string_view datagram, std::int64_t now_ms, QuicEcnCodepoint ecn) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
-  auto out = impl_->tls.receive(datagram, now_ms);
+  auto out = impl_->tls.receive(datagram, now_ms, ecn);
   if (!out) return out.error();
   auto synced = impl_->sync(now_ms);
   if (!synced) return synced.error();
@@ -345,9 +349,9 @@ Result<std::vector<std::string>> Http3TlsServer::start(std::int64_t now_ms) {
 }
 
 Result<std::vector<std::string>> Http3TlsServer::receive(
-    std::string_view datagram, std::int64_t now_ms) {
+    std::string_view datagram, std::int64_t now_ms, QuicEcnCodepoint ecn) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
-  auto out = impl_->tls.receive(datagram, now_ms);
+  auto out = impl_->tls.receive(datagram, now_ms, ecn);
   if (!out) return out.error();
   auto synced = impl_->sync(now_ms);
   if (!synced) return synced.error();

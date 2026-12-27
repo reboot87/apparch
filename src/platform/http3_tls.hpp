@@ -63,7 +63,8 @@ class Http3TlsClient final {
   // Feeds one protected UDP datagram (or empty string_view to pump local
   // state / flush ACKs). Returns protected datagrams to write to the peer.
   foundation::Result<std::vector<std::string>> receive(
-      std::string_view datagram = {}, std::int64_t now_ms = -1);
+      std::string_view datagram = {}, std::int64_t now_ms = -1,
+      QuicEcnCodepoint ecn = QuicEcnCodepoint::kNotEct);
 
   // Drives handshake CRYPTO PTO and 1-RTT loss recovery / retransmission.
   foundation::Result<std::vector<std::string>> retransmit(std::int64_t now_ms);
@@ -133,7 +134,8 @@ class Http3TlsServer final {
   // Server TLS start prepares state; returns empty until first client Initial.
   foundation::Result<std::vector<std::string>> start(std::int64_t now_ms = -1);
   foundation::Result<std::vector<std::string>> receive(
-      std::string_view datagram = {}, std::int64_t now_ms = -1);
+      std::string_view datagram = {}, std::int64_t now_ms = -1,
+      QuicEcnCodepoint ecn = QuicEcnCodepoint::kNotEct);
   foundation::Result<std::vector<std::string>> retransmit(std::int64_t now_ms);
 
   foundation::Result<std::vector<std::string>> submit_response(

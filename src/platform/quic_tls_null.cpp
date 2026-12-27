@@ -32,9 +32,10 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::start(
 }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::receive(
-    std::string_view datagram, std::int64_t now_ms) {
+    std::string_view datagram, std::int64_t now_ms, QuicEcnCodepoint ecn) {
   (void)datagram;
   (void)now_ms;
+  (void)ecn;
   return foundation::Error(foundation::ErrorCode::kNotConfigured,
                            "QUIC TLS 1.3 is not available");
 }
@@ -92,6 +93,12 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::take_datagrams() {
   return std::vector<std::string>{};
 }
 
+QuicEcnStats QuicTlsSession::ecn_stats() const noexcept { return {}; }
+
+QuicEcnCodepoint QuicTlsSession::outgoing_ecn_codepoint() const noexcept {
+  return QuicEcnCodepoint::kNotEct;
+}
+
 std::string QuicTlsSession::resumption_session() const { return {}; }
 
 bool QuicTlsSession::session_resumed() const noexcept { return false; }
@@ -108,6 +115,10 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::send_early_data(
 bool QuicTlsSession::early_data_accepted() const noexcept { return false; }
 
 bool QuicTlsSession::early_data_ready() const noexcept { return false; }
+
+bool QuicTlsSession::coalesce_packets_enabled() const noexcept { return false; }
+
+std::size_t QuicTlsSession::max_datagram_size() const noexcept { return 0U; }
 
 foundation::Result<std::vector<std::string>> QuicTlsSession::send_early_stream(
     std::uint64_t stream_id, std::string_view data, bool fin,

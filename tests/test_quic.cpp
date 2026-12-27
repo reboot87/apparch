@@ -22,6 +22,8 @@ using apparch::platform::QuicConnection;
 using apparch::platform::QuicCongestionAlgorithm;
 using apparch::platform::QuicCongestionOptions;
 using apparch::platform::QuicConnectionOptions;
+using apparch::platform::QuicEcnCodepoint;
+using apparch::platform::QuicEcnStats;
 using apparch::platform::QuicFrame;
 using apparch::platform::QuicFrameType;
 using apparch::platform::QuicHeader;
@@ -47,7 +49,9 @@ using apparch::platform::quic_decode_varint;
 using apparch::platform::quic_encode_frame;
 using apparch::platform::quic_encode_header;
 using apparch::platform::quic_encode_packet_number;
+using apparch::platform::quic_coalesce_datagrams;
 using apparch::platform::quic_encode_varint;
+using apparch::platform::quic_split_coalesced_datagram;
 using apparch::platform::quic_header_protection_mask;
 using apparch::platform::quic_hkdf_expand_label;
 using apparch::platform::quic_initial_keys;
@@ -2189,4 +2193,303 @@ APPARCH_TEST_CASE("QUIC 1-RTT CRYPTO stream and 0-RTT stream/packet-number seedi
     auto ssmall = std::move(ssmall_r).take();
     APPARCH_CHECK(!ssmall.seed_stream_rx(0U, 0U, "12345", false).ok());
   }
+}
+
+APPARCH_TEST_CASE("QUIC ACK_ECN frame codec roundtrip") {
+  QuicFrame ack;
+  ack.type = static_cast<std::uint64_t>(QuicFrameType::kAckEcn);
+  ack.largest_ack = 42U;
+  ack.ack_delay = 7U;
+  ack.ack_ranges = {{42U, 0U, 2U}, {38U, 1U, 1U}};
+  ack.ecn_ect0 = 11U;
+  ack.ecn_ect1 = 3U;
+  ack.ecn_ce = 5U;
+  auto encoded = quic_encode_frame(ack);
+  APPARCH_CHECK(encoded.ok());
+  if (!encoded.ok()) return;
+  auto decoded = quic_decode_frames(encoded.value());
+  APPARCH_CHECK(decoded.ok());
+  if (!decoded.ok()) return;
+  APPARCH_CHECK_EQ(decoded.value().size(), std::size_t(1U));
+  const auto& got = decoded.value().front();
+  APPARCH_CHECK_EQ(got.type, ack.type);
+  APPARCH_CHECK_EQ(got.largest_ack, 42U);
+  APPARCH_CHECK_EQ(got.ack_delay, 7U);
+  APPARCH_CHECK_EQ(got.ack_ranges.size(), std::size_t(2U));
+  APPARCH_CHECK_EQ(got.ecn_ect0, 11U);
+  APPARCH_CHECK_EQ(got.ecn_ect1, 3U);
+  APPARCH_CHECK_EQ(got.ecn_ce, 5U);
+
+  // Truncated ECN counts are rejected.
+  APPARCH_CHECK(!quic_decode_frames(std::string_view(encoded.value()).substr(
+                                        0U, encoded.value().size() - 1U))
+                     .ok());
+}
+
+APPARCH_TEST_CASE("QUIC ECN reporting, validation and CE congestion response") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  QuicConnectionOptions co = make_peer_options(true, c2s, s2c);
+  QuicConnectionOptions so = make_peer_options(false, c2s, s2c);
+  co.ecn_enabled = true;
+  so.ecn_enabled = true;
+  auto cr = QuicConnection::create(co);
+  auto sr = QuicConnection::create(so);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+  APPARCH_CHECK(client.ecn_active());
+  APPARCH_CHECK_EQ(client.outgoing_ecn_codepoint(), QuicEcnCodepoint::kEct0);
+
+  auto p0 = client.send_stream(0U, "ecn-first", false, 1000);
+  auto p1 = client.send_stream(0U, "ecn-second", true, 1010);
+  APPARCH_CHECK(p0.ok() && p1.ok());
+  if (!p0.ok() || !p1.ok()) return;
+  APPARCH_CHECK_EQ(p0.value().size(), 1U);
+  APPARCH_CHECK_EQ(p1.value().size(), 1U);
+  APPARCH_CHECK(server.receive_packet(p0.value().front(), 1005,
+                                      QuicEcnCodepoint::kEct0)
+                    .ok());
+  APPARCH_CHECK(server.receive_packet(p1.value().front(), 1015,
+                                      QuicEcnCodepoint::kCe)
+                    .ok());
+  QuicEcnStats rx = server.ecn_stats();
+  APPARCH_CHECK_EQ(rx.ect0_received, std::uint64_t(1U));
+  APPARCH_CHECK_EQ(rx.ce_received, std::uint64_t(1U));
+
+  auto ack = server.take_ack();
+  APPARCH_CHECK(ack.ok() && ack.value().has_value());
+  if (!ack.ok() || !ack.value().has_value()) return;
+  const std::string ack_pkt = *ack.value();
+  auto unprotected = quic_unprotect(s2c, ack_pkt, client.current_dcid().size(),
+                                    0U);
+  APPARCH_CHECK(unprotected.ok());
+  if (!unprotected.ok()) return;
+  auto frames = quic_decode_frames(unprotected.value().payload);
+  APPARCH_CHECK(frames.ok());
+  if (!frames.ok()) return;
+  bool saw_ecn_ack = false;
+  for (const auto& f : frames.value()) {
+    if (f.type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
+      saw_ecn_ack = true;
+      APPARCH_CHECK_EQ(f.ecn_ect0, std::uint64_t(1U));
+      APPARCH_CHECK_EQ(f.ecn_ect1, std::uint64_t(0U));
+      APPARCH_CHECK_EQ(f.ecn_ce, std::uint64_t(1U));
+    }
+  }
+  APPARCH_CHECK(saw_ecn_ack);
+  APPARCH_CHECK(client.receive_packet(ack_pkt, 1020).ok());
+  QuicEcnStats tx = client.ecn_stats();
+  APPARCH_CHECK_EQ(tx.ce_acked, std::uint64_t(1U));
+  APPARCH_CHECK_EQ(tx.ecn_congestion_events, std::uint64_t(1U));
+  APPARCH_CHECK_EQ(client.congestion_stats().congestion_events,
+                   std::uint64_t(1U));
+
+  // A second CE report within one RTT does not cause another reduction.
+  QuicFrame second;
+  second.type = static_cast<std::uint64_t>(QuicFrameType::kAckEcn);
+  second.largest_ack = 1U;
+  second.ack_ranges = {{1U, 0U, 1U}};
+  second.ecn_ect0 = 1U;
+  second.ecn_ce = 2U;
+  auto second_pkt = quic_protect(s2c, [&] {
+    QuicHeader h;
+    h.long_header = false;
+    h.dcid = std::string("client-scid");
+    h.packet_number = 9U;
+    return h;
+  }(), 2U, quic_encode_frame(second).value());
+  APPARCH_CHECK(second_pkt.ok());
+  if (second_pkt.ok()) {
+    APPARCH_CHECK(client.receive_packet(second_pkt.value(), 1030).ok());
+    APPARCH_CHECK_EQ(client.ecn_stats().ecn_congestion_events,
+                     std::uint64_t(1U));
+    // After one PTO the next CE report triggers a new congestion event.
+    QuicFrame third = second;
+    third.largest_ack = 2U;
+    third.ack_ranges = {{2U, 0U, 2U}};
+    third.ecn_ce = 3U;
+    auto third_pkt = quic_protect(s2c, [&] {
+      QuicHeader h;
+      h.long_header = false;
+      h.dcid = std::string("client-scid");
+      h.packet_number = 10U;
+      return h;
+    }(), 2U, quic_encode_frame(third).value());
+    APPARCH_CHECK(third_pkt.ok());
+    if (third_pkt.ok()) {
+      APPARCH_CHECK(client.receive_packet(third_pkt.value(), 1700).ok());
+      APPARCH_CHECK_EQ(client.ecn_stats().ecn_congestion_events,
+                       std::uint64_t(2U));
+    }
+  }
+}
+
+APPARCH_TEST_CASE("QUIC ECN validation disables ECN on missing ACK_ECN counts") {
+  const QuicKeys c2s = make_keys(2);
+  const QuicKeys s2c = make_keys(41);
+  QuicConnectionOptions co = make_peer_options(true, c2s, s2c);
+  QuicConnectionOptions so = make_peer_options(false, c2s, s2c);
+  co.ecn_enabled = true;
+  so.ecn_enabled = false;  // peer does not report ECN counts
+  auto cr = QuicConnection::create(co);
+  auto sr = QuicConnection::create(so);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+  auto sent = client.send_stream(0U, "probe", true, 2000);
+  APPARCH_CHECK(sent.ok());
+  if (!sent.ok()) return;
+  APPARCH_CHECK(server.receive_packet(sent.value().front(), 2005,
+                                      QuicEcnCodepoint::kEct0)
+                    .ok());
+  auto plain_ack = server.take_ack();
+  APPARCH_CHECK(plain_ack.ok() && plain_ack.value().has_value());
+  if (!plain_ack.ok() || !plain_ack.value().has_value()) return;
+  auto frames = quic_decode_frames(
+      quic_unprotect(s2c, *plain_ack.value(), client.current_dcid().size(), 0U)
+          .value()
+          .payload);
+  APPARCH_CHECK(frames.ok());
+  if (frames.ok()) {
+    APPARCH_CHECK_EQ(frames.value().front().type,
+                     static_cast<std::uint64_t>(QuicFrameType::kAck));
+  }
+  APPARCH_CHECK(client.receive_packet(*plain_ack.value(), 2010).ok());
+  APPARCH_CHECK(!client.ecn_active());
+  APPARCH_CHECK_EQ(client.outgoing_ecn_codepoint(), QuicEcnCodepoint::kNotEct);
+
+  // Insufficient ECN count deltas also disable ECN.
+  QuicConnectionOptions co2 = co;
+  auto cr2 = QuicConnection::create(co2);
+  APPARCH_CHECK(cr2.ok());
+  if (!cr2.ok()) return;
+  auto client2 = std::move(cr2).take();
+  auto sent2 = client2.send_stream(0U, "probe2", true, 3000);
+  APPARCH_CHECK(sent2.ok());
+  QuicFrame bad;
+  bad.type = static_cast<std::uint64_t>(QuicFrameType::kAckEcn);
+  bad.largest_ack = 0U;
+  bad.ack_ranges = {{0U, 0U, 0U}};
+  bad.ecn_ect0 = 0U;
+  bad.ecn_ect1 = 0U;
+  bad.ecn_ce = 0U;
+  auto encoded = quic_encode_frame(bad);
+  APPARCH_CHECK(encoded.ok());
+  auto bad_pkt = quic_protect(s2c, [&] {
+    QuicHeader h;
+    h.long_header = false;
+    h.dcid = client2.current_dcid();
+    h.packet_number = 1U;
+    return h;
+  }(), 1U, encoded.value());
+  APPARCH_CHECK(bad_pkt.ok());
+  if (bad_pkt.ok()) {
+    APPARCH_CHECK(client2.receive_packet(bad_pkt.value(), 3010).ok());
+    APPARCH_CHECK(!client2.ecn_active());
+  }
+}
+
+APPARCH_TEST_CASE("QUIC RFC 9000 send-side packet coalescing and splitting") {
+  const QuicKeys keys = make_keys(7);
+  const std::string dcid(8, 'D');
+  auto make_long = [&](QuicLongPacketType type, std::uint64_t pn,
+                       std::string_view payload) {
+    QuicHeader h;
+    h.long_header = true;
+    h.long_type = type;
+    h.dcid = dcid;
+    h.scid = dcid;
+    h.packet_number = pn;
+    return quic_protect(keys, h, 1U, payload);
+  };
+  auto initial = make_long(QuicLongPacketType::kInitial, 0U, "initial-frame");
+  auto zero_rtt = make_long(QuicLongPacketType::kZeroRtt, 1U, "zero-rtt-frame");
+  auto handshake = make_long(QuicLongPacketType::kHandshake, 2U, "hs-frame");
+  QuicHeader short_hdr;
+  short_hdr.long_header = false;
+  short_hdr.dcid = dcid;
+  short_hdr.packet_number = 3U;
+  auto one_rtt = quic_protect(keys, short_hdr, 1U, "one-rtt-frame");
+  APPARCH_CHECK(initial.ok() && zero_rtt.ok() && handshake.ok() &&
+                one_rtt.ok());
+  if (!initial.ok() || !zero_rtt.ok() || !handshake.ok() || !one_rtt.ok()) {
+    return;
+  }
+
+  std::vector<std::string> packets{initial.value(), zero_rtt.value(),
+                                   handshake.value(), one_rtt.value()};
+  auto merged = quic_coalesce_datagrams(packets, 1200U);
+  APPARCH_CHECK(merged.ok());
+  if (!merged.ok()) return;
+  // Three long-header packets coalesce into one datagram; the short-header
+  // packet must terminate its own datagram (RFC 9000 section 12.2).
+  APPARCH_CHECK_EQ(merged.value().size(), std::size_t(2U));
+  auto split0 = quic_split_coalesced_datagram(merged.value()[0], 0U);
+  APPARCH_CHECK(split0.ok());
+  if (split0.ok()) {
+    APPARCH_CHECK_EQ(split0.value().size(), std::size_t(3U));
+    APPARCH_CHECK_EQ(split0.value()[0], initial.value());
+    APPARCH_CHECK_EQ(split0.value()[1], zero_rtt.value());
+    APPARCH_CHECK_EQ(split0.value()[2], handshake.value());
+  }
+  auto split1 = quic_split_coalesced_datagram(merged.value()[1], 0U);
+  APPARCH_CHECK(split1.ok());
+  if (split1.ok()) {
+    APPARCH_CHECK_EQ(split1.value().size(), std::size_t(1U));
+    APPARCH_CHECK_EQ(split1.value()[0], one_rtt.value());
+  }
+
+  // Oversized datagrams split on a packet boundary.
+  auto tight = quic_coalesce_datagrams(
+      packets, initial.value().size() + zero_rtt.value().size());
+  APPARCH_CHECK(tight.ok());
+  if (tight.ok()) {
+    APPARCH_CHECK(tight.value().size() >= 3U);
+    for (const auto& d : tight.value()) {
+      APPARCH_CHECK(d.size() <=
+                    initial.value().size() + zero_rtt.value().size());
+    }
+  }
+
+  // Retry and Version Negotiation packets cannot be followed by another
+  // packet; different DCIDs are never coalesced into one datagram.
+  auto retry = quic_encode_retry_packet(dcid, dcid, std::string(8, 'R'),
+                                        "retry-token");
+  auto vn = quic_encode_version_negotiation(dcid, dcid, {kQuicVersion1});
+  APPARCH_CHECK(retry.ok() && vn.ok());
+  if (retry.ok() && vn.ok()) {
+    auto with_terminators =
+        quic_coalesce_datagrams({initial.value(), retry.value(), vn.value(),
+                                 handshake.value()},
+                                2400U);
+    APPARCH_CHECK(with_terminators.ok());
+    if (with_terminators.ok()) {
+      APPARCH_CHECK_EQ(with_terminators.value().size(), std::size_t(4U));
+      APPARCH_CHECK_EQ(with_terminators.value()[0], initial.value());
+      APPARCH_CHECK_EQ(with_terminators.value()[1], retry.value());
+      APPARCH_CHECK_EQ(with_terminators.value()[2], vn.value());
+      APPARCH_CHECK_EQ(with_terminators.value()[3], handshake.value());
+    }
+  }
+  QuicHeader other_hdr;
+  other_hdr.long_header = true;
+  other_hdr.long_type = QuicLongPacketType::kInitial;
+  other_hdr.dcid = std::string(8, 'X');
+  other_hdr.scid = std::string(8, 'X');
+  other_hdr.packet_number = 4U;
+  auto other = quic_protect(keys, other_hdr, 1U, "other-frame");
+  APPARCH_CHECK(other.ok());
+  if (other.ok()) {
+    auto mixed =
+        quic_coalesce_datagrams({initial.value(), other.value()}, 2400U);
+    APPARCH_CHECK(mixed.ok());
+    if (mixed.ok()) APPARCH_CHECK_EQ(mixed.value().size(), std::size_t(2U));
+  }
+
+  // Trailing garbage after a coalesced long-header packet is rejected.
+  APPARCH_CHECK(!quic_split_coalesced_datagram(initial.value() + "junk", 0U)
+                     .ok());
 }
