@@ -313,6 +313,11 @@ struct QuicTlsEngine {
     std::uint64_t crypto_tx_offset = 0U;
     std::vector<SentCrypto> unacked;
     EcnCounts ecn;  // RFC 9000 section 13.4.1 counts for this packet space
+    // Receive time of the largest ACK-eliciting packet in `received_pns`, used
+    // to encode ACK Delay (RFC 9000 section 19.3).
+    std::uint64_t ack_largest_pn = 0U;
+    std::int64_t ack_largest_rx_ms = 0;
+    bool has_ack_largest = false;
   };
 
   QuicTlsOptions options;
@@ -1274,7 +1279,18 @@ struct QuicTlsEngine {
         ack.type = options.ecn_enabled
                        ? static_cast<std::uint64_t>(QuicFrameType::kAckEcn)
                        : static_cast<std::uint64_t>(QuicFrameType::kAck);
-        ack.ack_delay = 0U;
+        // RFC 9000 section 19.3: ACK Delay from the largest acknowledged
+        // packet's arrival to this ACK, in 2^ack_delay_exponent us units.
+        std::uint64_t delay_ms = 0U;
+        if (ls.has_ack_largest) {
+          const std::int64_t diff =
+              std::max<std::int64_t>(0, now_ms - ls.ack_largest_rx_ms);
+          delay_ms = static_cast<std::uint64_t>(
+              std::min<std::int64_t>(diff, std::int64_t{1} << 40));
+        }
+        const unsigned shift =
+            std::min<unsigned>(local_tp.ack_delay_exponent, 20U);
+        ack.ack_delay = (delay_ms * 1000ULL) >> shift;
         ack.ack_ranges = build_ack_ranges(ls.received_pns, &ack.largest_ack);
         if (ack.type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
           ack.ecn_ect0 = ls.ecn.ect0;
@@ -1311,6 +1327,7 @@ struct QuicTlsEngine {
         return format_error("CRYPTO frame exceeds packet payload budget");
       }
       ls.received_pns.clear();
+      ls.has_ack_largest = false;
       ls.crypto_tx.erase(0U, consumed);
       ls.crypto_tx_offset += consumed;
 
@@ -1330,9 +1347,10 @@ struct QuicTlsEngine {
     return {};
   }
 
-  void drain_one_rtt_aux(std::vector<std::string>* out) {
+  void drain_one_rtt_aux(std::vector<std::string>* out,
+                         std::int64_t now_ms = -1) {
     if (!one_rtt) return;
-    auto a = one_rtt->take_ack();
+    auto a = one_rtt->take_ack(now_ms);
     if (a.ok() && a.value().has_value()) out->push_back(std::move(*a.value()));
     // Drain multiple control packets if >max_packet_payload frames queued.
     for (int i = 0; i < 8; ++i) {
@@ -1817,7 +1835,12 @@ struct QuicTlsEngine {
       if (!r.ok()) return r.error();
     }
     if (ack_eliciting) {
-      ls.received_pns.insert(pn);
+      const bool inserted = ls.received_pns.insert(pn).second;
+      if (inserted && (!ls.has_ack_largest || pn > ls.ack_largest_pn)) {
+        ls.ack_largest_pn = pn;
+        ls.ack_largest_rx_ms = now_ms;
+        ls.has_ack_largest = true;
+      }
       if (ls.received_pns.size() > 2048U) ls.received_pns.erase(ls.received_pns.begin());
     }
     if (!options.is_server) server_packet_seen = true;
@@ -1942,6 +1965,7 @@ struct QuicTlsEngine {
     levels[0].received_pns.clear();
     levels[0].largest_rx_pn = 0U;
     levels[0].has_rx_pn = false;
+    levels[0].has_ack_largest = false;
     auto emitted = emit_level(0U, out, now_ms);
     if (!emitted.ok()) return emitted.error();
     return true;
@@ -2266,7 +2290,7 @@ struct QuicTlsEngine {
     early_applied = true;
     if (options.is_server) {
       for (const std::uint64_t pn : early_pns_received) {
-        one_rtt->note_early_packet_number(pn);
+        one_rtt->note_early_packet_number(pn, now_ms);
       }
       if (SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_ACCEPTED) {
         for (const auto& entry : early_stream_rx) {
@@ -2568,7 +2592,7 @@ struct QuicTlsEngine {
     if (!ph.ok()) return ph.error();
     auto fc2 = flush_crypto1(&out);
     if (!fc2.ok()) return fc2.error();
-    drain_one_rtt_aux(&out);
+    drain_one_rtt_aux(&out, now_ms);
     if (one_rtt && options.ecn_enabled &&
         (early_ecn.ect0 != 0U || early_ecn.ect1 != 0U || early_ecn.ce != 0U)) {
       one_rtt->note_early_ecn_counts(early_ecn.ect0, early_ecn.ect1,
@@ -2618,7 +2642,7 @@ struct QuicTlsEngine {
     if (!ph.ok()) return ph.error();
     auto fc = flush_crypto1(&out);
     if (!fc.ok()) return fc.error();
-    drain_one_rtt_aux(&out);
+    drain_one_rtt_aux(&out, now_ms);
     return finish_datagrams(std::move(out));
   }
 };
@@ -2765,7 +2789,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::send_stream(
   auto out = eng.one_rtt->send_stream(stream_id, data, fin, now_ms);
   if (!out.ok()) return out.error();
   auto list = std::move(out).take();
-  eng.drain_one_rtt_aux(&list);
+  eng.drain_one_rtt_aux(&list, now_ms);
   return eng.finish_datagrams(std::move(list));
 }
 
@@ -2802,7 +2826,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::reset_stream(
                                        now_ms);
   if (!out.ok()) return out.error();
   auto list = std::move(out).take();
-  eng.drain_one_rtt_aux(&list);
+  eng.drain_one_rtt_aux(&list, now_ms);
   return eng.finish_datagrams(std::move(list));
 }
 
@@ -2825,7 +2849,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::stop_sending(
   auto out = eng.one_rtt->stop_sending(stream_id, error_code, now_ms);
   if (!out.ok()) return out.error();
   auto list = std::move(out).take();
-  eng.drain_one_rtt_aux(&list);
+  eng.drain_one_rtt_aux(&list, now_ms);
   return eng.finish_datagrams(std::move(list));
 }
 
@@ -2896,7 +2920,7 @@ Result<std::vector<std::string>> QuicTlsSession::increase_max_streams(
   auto out = eng.one_rtt->increase_max_streams(bidi_limit, uni_limit, now_ms);
   if (!out.ok()) return out.error();
   auto list = std::move(out).take();
-  eng.drain_one_rtt_aux(&list);
+  eng.drain_one_rtt_aux(&list, now_ms);
   return eng.finish_datagrams(std::move(list));
 }
 
@@ -2995,7 +3019,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::initiate_key_update
   auto out = eng.one_rtt->initiate_key_update(now_ms);
   if (!out.ok()) return out.error();
   auto list = std::move(out).take();
-  eng.drain_one_rtt_aux(&list);
+  eng.drain_one_rtt_aux(&list, now_ms);
   return eng.finish_datagrams(std::move(list));
 }
 
@@ -3025,7 +3049,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::migrate_to(
   auto out = eng.one_rtt->migrate_to(std::move(new_dcid), now_ms);
   if (!out.ok()) return out.error();
   std::vector<std::string> list{std::move(out).take()};
-  eng.drain_one_rtt_aux(&list);
+  eng.drain_one_rtt_aux(&list, now_ms);
   return eng.finish_datagrams(std::move(list));
 }
 
@@ -3063,7 +3087,7 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::issue_connection_id
       std::move(connection_id), std::move(reset_token), retire_prior_to, now_ms);
   if (!out.ok()) return out.error();
   std::vector<std::string> list{std::move(out).take()};
-  eng.drain_one_rtt_aux(&list);
+  eng.drain_one_rtt_aux(&list, now_ms);
   return eng.finish_datagrams(std::move(list));
 }
 

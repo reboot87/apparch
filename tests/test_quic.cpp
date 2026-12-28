@@ -3241,3 +3241,100 @@ APPARCH_TEST_CASE("QUIC HANDSHAKE_DONE and ACK delay transport parameters") {
   APPARCH_CHECK(rtx2.ok());
   if (rtx2.ok()) APPARCH_CHECK(rtx2.value().empty());
 }
+
+APPARCH_TEST_CASE("QUIC ACK frames report measured ACK delay") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  const auto decode_frames = [](const QuicKeys& keys, std::string_view pkt)
+      -> apparch::foundation::Result<std::vector<QuicFrame>> {
+    auto un = quic_unprotect(keys, pkt, 11U, 0U);
+    if (!un.ok()) return un.error();
+    auto frames = quic_decode_frames(un.value().payload);
+    if (!frames.ok()) return frames.error();
+    std::vector<QuicFrame> filtered;
+    for (const auto& f : frames.value()) {
+      if (f.type != static_cast<std::uint64_t>(QuicFrameType::kPadding)) {
+        filtered.push_back(f);
+      }
+    }
+    return apparch::foundation::Result<std::vector<QuicFrame>>(
+        std::move(filtered));
+  };
+  const auto kAck = static_cast<std::uint64_t>(QuicFrameType::kAck);
+
+  // Server advertises ack_delay_exponent 4 (16us units); client advertises 6.
+  auto client_opts = make_peer_options(true, c2s, s2c);
+  client_opts.ack_delay_exponent = 6U;
+  client_opts.peer_ack_delay_exponent = 4U;
+  client_opts.peer_max_ack_delay_ms = 50U;
+  auto server_opts = make_peer_options(false, c2s, s2c);
+  server_opts.ack_delay_exponent = 4U;
+  server_opts.peer_ack_delay_exponent = 6U;
+  server_opts.peer_max_ack_delay_ms = 100U;
+  auto client = QuicConnection::create(client_opts);
+  auto server = QuicConnection::create(server_opts);
+  APPARCH_CHECK(client.ok() && server.ok());
+  if (!client.ok() || !server.ok()) return;
+
+  // Sample A: received at 1025, ACK sent at 1025 -> ACK Delay 0.
+  auto d1 = client.value().send_stream(0U, "a", false, 1000);
+  APPARCH_CHECK(d1.ok());
+  APPARCH_CHECK(server.value().receive_packet(d1.value().front(), 1025).ok());
+  auto ack1 = server.value().take_ack(1025);
+  APPARCH_CHECK(ack1.ok() && ack1.value().has_value());
+  if (ack1.ok() && ack1.value().has_value()) {
+    auto frames = decode_frames(s2c, ack1.value().value());
+    APPARCH_CHECK(frames.ok());
+    if (frames.ok() && !frames.value().empty()) {
+      APPARCH_CHECK_EQ(frames.value().front().type, kAck);
+      APPARCH_CHECK_EQ(frames.value().front().ack_delay, 0U);
+    }
+    APPARCH_CHECK(
+        client.value().receive_packet(ack1.value().value(), 1030).ok());
+  }
+  const auto s1 = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(s1.latest_rtt_ms, 30);
+  APPARCH_CHECK_EQ(s1.min_rtt_ms, 30);
+  APPARCH_CHECK_EQ(s1.smoothed_rtt_ms, 30);
+  APPARCH_CHECK_EQ(s1.rttvar_ms, 15);
+
+  // Sample B: received at 2030, ACK sent at 2055 -> 25ms = 25000us / 16us
+  // = 1562 units. The client scales it back with its peer exponent 4 and
+  // subtracts the decoded delay (24ms after integer truncation) from the
+  // 100ms RTT sample.
+  auto d2 = client.value().send_stream(0U, "b", false, 2000);
+  APPARCH_CHECK(d2.ok());
+  APPARCH_CHECK(server.value().receive_packet(d2.value().front(), 2030).ok());
+  auto ack2 = server.value().take_ack(2055);
+  APPARCH_CHECK(ack2.ok() && ack2.value().has_value());
+  if (ack2.ok() && ack2.value().has_value()) {
+    auto frames = decode_frames(s2c, ack2.value().value());
+    APPARCH_CHECK(frames.ok());
+    if (frames.ok() && !frames.value().empty()) {
+      APPARCH_CHECK_EQ(frames.value().front().ack_delay, 1562U);
+    }
+    APPARCH_CHECK(
+        client.value().receive_packet(ack2.value().value(), 2100).ok());
+  }
+  const auto s2 = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(s2.latest_rtt_ms, 100);
+  APPARCH_CHECK_EQ(s2.min_rtt_ms, 30);
+  APPARCH_CHECK_EQ(s2.smoothed_rtt_ms, 36);
+  APPARCH_CHECK_EQ(s2.rttvar_ms, 23);
+
+  // Client-side ACK uses its own ack_delay_exponent 6 (64us units): received
+  // at 3010, ACK sent at 3030 -> 20ms = 20000us / 64us = 312 units.
+  auto sd = server.value().send_stream(0U, "s", false, 3000);
+  APPARCH_CHECK(sd.ok());
+  APPARCH_CHECK(client.value().receive_packet(sd.value().front(), 3010).ok());
+  auto ack3 = client.value().take_ack(3030);
+  APPARCH_CHECK(ack3.ok() && ack3.value().has_value());
+  if (ack3.ok() && ack3.value().has_value()) {
+    auto frames = decode_frames(c2s, ack3.value().value());
+    APPARCH_CHECK(frames.ok());
+    if (frames.ok() && !frames.value().empty()) {
+      APPARCH_CHECK_EQ(frames.value().front().type, kAck);
+      APPARCH_CHECK_EQ(frames.value().front().ack_delay, 312U);
+    }
+  }
+}

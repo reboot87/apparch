@@ -867,7 +867,7 @@ struct QuicConnection::Impl {
   std::vector<SentFrame> unacked;
   std::vector<SentFrame> pending_loss_retransmit;
   std::vector<SentControl> unacked_control;
-  std::map<std::uint64_t, std::uint64_t> pending_ack_pns;
+  std::map<std::uint64_t, std::int64_t> pending_ack_pns;
   std::vector<QuicFrame> pending_control;
   // 1-RTT CRYPTO stream (post-handshake TLS messages such as NewSessionTicket).
   std::map<std::uint64_t, char> rx_crypto;
@@ -2941,6 +2941,7 @@ Result<std::size_t> QuicConnection::receive_packet(
   // RFC 9000 section 13.2.1: only ack-eliciting packets trigger an ACK;
   // pure ACK / PADDING / CONNECTION_CLOSE packets must not be acknowledged
   // (otherwise two endpoints ACK each other's ACKs forever).
+  const std::int64_t ts = s.effective_now(now_ms);
   {
     const auto kPadding = static_cast<std::uint64_t>(QuicFrameType::kPadding);
     const auto kAck = static_cast<std::uint64_t>(QuicFrameType::kAck);
@@ -2957,10 +2958,9 @@ Result<std::size_t> QuicConnection::receive_packet(
       }
     }
     if (ack_eliciting) {
-      s.pending_ack_pns[decoded.value().packet_number] = 1U;
+      s.pending_ack_pns[decoded.value().packet_number] = ts;
     }
   }
-  const std::int64_t ts = s.effective_now(now_ms);
   s.note_activity(now_ms);
   for (const auto& frame : frames.value()) {
     auto handled = s.handle_frame(frame, ts);
@@ -3013,24 +3013,40 @@ std::vector<std::uint64_t> QuicConnection::inbound_streams() const noexcept {
   return ids;
 }
 
-Result<std::optional<std::string>> QuicConnection::take_ack() {
+Result<std::optional<std::string>> QuicConnection::take_ack(
+    std::int64_t now_ms) {
   if (!impl_ || impl_->is_closed || impl_->pending_ack_pns.empty()) {
     return std::optional<std::string>{};
   }
   auto& s = *impl_;
   std::uint64_t largest = 0U;
   std::uint64_t smallest = std::numeric_limits<std::uint64_t>::max();
+  std::int64_t largest_rx_ms = 0;
+  bool have_largest = false;
   for (const auto& entry : s.pending_ack_pns) {
-    largest = std::max(largest, entry.first);
+    if (!have_largest || entry.first > largest) {
+      largest = entry.first;
+      largest_rx_ms = entry.second;
+      have_largest = true;
+    }
     smallest = std::min(smallest, entry.first);
   }
   s.pending_ack_pns.clear();
+  // RFC 9000 section 19.3: ACK Delay is the time between receiving the
+  // largest acknowledged packet and sending the ACK, in units of
+  // 2^ack_delay_exponent microseconds.
+  const std::int64_t send_ts = s.effective_now(now_ms);
+  const std::uint64_t delay_ms = static_cast<std::uint64_t>(
+      std::min<std::int64_t>(std::max<std::int64_t>(0, send_ts - largest_rx_ms),
+                             std::int64_t{1} << 40));
+  const unsigned shift =
+      std::min<unsigned>(s.options.ack_delay_exponent, 20U);
   QuicFrame ack;
   ack.type = s.options.ecn_enabled
                  ? static_cast<std::uint64_t>(QuicFrameType::kAckEcn)
                  : static_cast<std::uint64_t>(QuicFrameType::kAck);
   ack.largest_ack = largest;
-  ack.ack_delay = 0U;
+  ack.ack_delay = (delay_ms * 1000ULL) >> shift;
   ack.ack_ranges = single_ack_range(largest, smallest);
   if (ack.type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
     ack.ecn_ect0 = s.ecn_ect0_received;
@@ -3271,13 +3287,14 @@ Result<std::string> QuicConnection::take_crypto() {
   return out;
 }
 
-void QuicConnection::note_early_packet_number(std::uint64_t packet_number) {
+void QuicConnection::note_early_packet_number(std::uint64_t packet_number,
+                                              std::int64_t now_ms) {
   if (!impl_) return;
   auto& s = *impl_;
   if (packet_number > s.largest_received_pn) {
     s.largest_received_pn = packet_number;
   }
-  s.pending_ack_pns[packet_number] = 1U;
+  s.pending_ack_pns[packet_number] = s.effective_now(now_ms);
 }
 
 void QuicConnection::note_early_ecn_counts(std::uint64_t ect0,

@@ -547,7 +547,11 @@ class QuicConnection final {
   std::vector<std::uint64_t> inbound_streams() const noexcept;
 
   // Takes a pending ACK datagram for packets received since the last call.
-  foundation::Result<std::optional<std::string>> take_ack();
+  // ACK Delay is measured from the arrival of the largest acknowledged packet
+  // to `now_ms` and encoded in units of 2^ack_delay_exponent microseconds
+  // (RFC 9000 section 19.3); `now_ms < 0` uses the steady clock.
+  foundation::Result<std::optional<std::string>> take_ack(
+      std::int64_t now_ms = -1);
 
   // Takes a pending flow-control / control datagram (MAX_DATA,
   // NEW_CONNECTION_ID, RETIRE_CONNECTION_ID, PATH_RESPONSE, etc.).
@@ -581,7 +585,8 @@ class QuicConnection final {
   // in 0-RTT packets are seeded into the stream RX state (flow-control checked)
   // and a client that sent early bytes on a stream seeds its TX offset so
   // subsequent 1-RTT data continues at the right offset.
-  void note_early_packet_number(std::uint64_t packet_number);
+  void note_early_packet_number(std::uint64_t packet_number,
+                                std::int64_t now_ms = -1);
   // 0-RTT and 1-RTT share one ECN count space (RFC 9000 section 13.4.1);
   // adds ECN markings observed on processed 0-RTT packets to the 1-RTT counts.
   void note_early_ecn_counts(std::uint64_t ect0, std::uint64_t ect1,
