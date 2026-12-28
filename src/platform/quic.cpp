@@ -879,6 +879,9 @@ struct QuicConnection::Impl {
   std::map<std::uint64_t, std::uint64_t> last_streams_blocked_sent;  // 0=bidi, 1=uni
   std::optional<std::uint64_t> last_data_blocked_sent;
   std::vector<std::string> received_new_tokens;
+  // RFC 9000 section 19.20 HANDSHAKE_DONE state.
+  bool handshake_done_sent = false;
+  bool handshake_done_received = false;
 
   // RFC 9001 section 6 key update state.
   bool ku_enabled = false;
@@ -1495,13 +1498,21 @@ struct QuicConnection::Impl {
     in_slow_start = (bbr_state == BbrState::kStartup);
   }
 
-  // RFC 9002 section 5.3 RTT estimation. `ack_delay_raw` is in microseconds
-  // shifted by the default ack_delay_exponent of 3.
+  // RFC 9002 section 5.3 RTT estimation. `ack_delay_raw` is scaled by
+  // 2^peer_ack_delay_exponent microseconds (RFC 9000 section 18.2) and ignored
+  // when the decoded delay exceeds the peer's advertised max_ack_delay.
   void on_rtt_sample(std::int64_t latest_rtt, std::uint64_t ack_delay_raw) {
-    const std::uint64_t capped =
-        std::min(ack_delay_raw, std::uint64_t{1} << 50);
-    const std::int64_t ack_delay_ms =
-        static_cast<std::int64_t>((capped * 8ULL) / 1000ULL);
+    const unsigned shift =
+        std::min<unsigned>(options.peer_ack_delay_exponent, 20U);
+    const std::uint64_t max_raw = std::uint64_t{1} << (50U - shift);
+    const std::uint64_t capped = std::min(ack_delay_raw, max_raw);
+    std::int64_t ack_delay_ms =
+        static_cast<std::int64_t>((capped << shift) / 1000ULL);
+    if (ack_delay_ms > static_cast<std::int64_t>(
+                           std::min<std::uint64_t>(
+                               options.peer_max_ack_delay_ms, 16383U))) {
+      ack_delay_ms = 0;
+    }
     latest_rtt_ms = latest_rtt;
     min_rtt_ms = std::min(min_rtt_ms, latest_rtt);
     std::int64_t adjusted_rtt = latest_rtt;
@@ -2223,8 +2234,16 @@ struct QuicConnection::Impl {
         static_cast<std::uint64_t>(QuicFrameType::kMaxStreams);
     const auto kStreamsBlocked =
         static_cast<std::uint64_t>(QuicFrameType::kStreamsBlocked);
-    if (frame.type == kPadding || frame.type == kPing ||
-        frame.type == static_cast<std::uint64_t>(QuicFrameType::kHandshakeDone)) {
+    if (frame.type == kPadding || frame.type == kPing) {
+      return {};
+    }
+    if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kHandshakeDone)) {
+      // RFC 9000 section 19.20: HANDSHAKE_DONE is server-to-client only.
+      if (options.is_server) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: server received HANDSHAKE_DONE");
+      }
+      handshake_done_received = true;
       return {};
     }
     if (frame.type == kNewToken) {
@@ -3518,6 +3537,8 @@ QuicCongestionStats QuicConnection::congestion_stats() const noexcept {
   stats.packets_lost = s.packets_lost;
   stats.in_slow_start = s.in_slow_start;
   stats.path_validated = s.path_validated;
+  stats.peer_ack_delay_exponent = s.options.peer_ack_delay_exponent;
+  stats.peer_max_ack_delay_ms = s.options.peer_max_ack_delay_ms;
   if (s.options.congestion.algorithm == QuicCongestionAlgorithm::kCubic &&
       s.cubic_w_max_mss > 0.0) {
     stats.cubic_w_max_bytes = static_cast<std::uint64_t>(std::llround(
@@ -3753,6 +3774,40 @@ std::vector<std::string> QuicConnection::take_new_tokens() {
   std::vector<std::string> out;
   out.swap(impl_->received_new_tokens);
   return out;
+}
+
+Result<std::string> QuicConnection::send_handshake_done(std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (!s.options.is_server) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: HANDSHAKE_DONE can only be sent by a server");
+  }
+  if (s.handshake_done_sent) return std::string{};
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kHandshakeDone);
+  auto emitted = s.emit_control_packet({frame}, ts);
+  if (!emitted) return emitted.error();
+  Impl::SentControl sent;
+  sent.packet_number = emitted.value().second;
+  sent.frames.push_back(std::move(frame));
+  sent.sent_at_ms = ts;
+  s.unacked_control.push_back(std::move(sent));
+  s.handshake_done_sent = true;
+  s.largest_sent_pn = std::max(s.largest_sent_pn, emitted.value().second);
+  return std::move(emitted.value().first);
+}
+
+bool QuicConnection::handshake_done_sent() const noexcept {
+  return impl_ && impl_->handshake_done_sent;
+}
+
+bool QuicConnection::handshake_done_received() const noexcept {
+  return impl_ && impl_->handshake_done_received;
 }
 
 std::uint64_t QuicConnection::close_error_code() const noexcept {

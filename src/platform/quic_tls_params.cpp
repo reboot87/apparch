@@ -49,6 +49,12 @@ foundation::Result<std::string> quic_encode_transport_parameters(
   if (params.active_connection_id_limit < 2U) {
     return param_error("active_connection_id_limit must be >= 2");
   }
+  if (params.ack_delay_exponent > 20U) {
+    return param_error("ack_delay_exponent out of range");
+  }
+  if (params.max_ack_delay_ms >= 16384U) {
+    return param_error("max_ack_delay out of range");
+  }
   if (params.original_destination_connection_id.has_value() &&
       params.original_destination_connection_id->size() > 20U) {
     return param_error("original_destination_connection_id exceeds 20 bytes");
@@ -82,6 +88,8 @@ foundation::Result<std::string> quic_encode_transport_parameters(
   add_varint_param(&out, 0x07U, params.initial_max_stream_data_uni);
   add_varint_param(&out, 0x08U, params.initial_max_streams_bidi);
   add_varint_param(&out, 0x09U, params.initial_max_streams_uni);
+  add_varint_param(&out, 0x0aU, params.ack_delay_exponent);
+  add_varint_param(&out, 0x0bU, params.max_ack_delay_ms);
   add_varint_param(&out, 0x0eU, params.active_connection_id_limit);
   if (params.initial_source_connection_id.has_value()) {
     add_bytes_param(&out, 0x0fU, *params.initial_source_connection_id);
@@ -175,11 +183,13 @@ foundation::Result<QuicTransportParameters> quic_decode_transport_parameters(
         if (!read_val(value, &v) || v > 20U) {
           return param_error("ack_delay_exponent out of range");
         }
+        out.ack_delay_exponent = v;
         break;
       case 0x0bU:  // max_ack_delay (< 2^14)
         if (!read_val(value, &v) || v >= 16384U) {
           return param_error("max_ack_delay out of range");
         }
+        out.max_ack_delay_ms = v;
         break;
       case 0x0cU:  // disable_active_migration (zero length)
         if (len != 0U) return param_error("bad disable_active_migration");

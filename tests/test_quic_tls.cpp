@@ -173,6 +173,8 @@ APPARCH_TEST_CASE("QUIC transport parameters roundtrip and reject invalid encodi
   in.max_udp_payload_size = 4096U;
   in.initial_max_data = 777777U;
   in.initial_max_streams_bidi = 32U;
+  in.ack_delay_exponent = 6U;
+  in.max_ack_delay_ms = 40U;
   in.max_datagram_frame_size = 1350U;
 
   auto encoded = quic_encode_transport_parameters(in);
@@ -190,6 +192,8 @@ APPARCH_TEST_CASE("QUIC transport parameters roundtrip and reject invalid encodi
   APPARCH_CHECK_EQ(decoded.value().max_idle_timeout_ms, 45000U);
   APPARCH_CHECK_EQ(decoded.value().max_udp_payload_size, 4096U);
   APPARCH_CHECK_EQ(decoded.value().initial_max_data, 777777U);
+  APPARCH_CHECK_EQ(decoded.value().ack_delay_exponent, 6U);
+  APPARCH_CHECK_EQ(decoded.value().max_ack_delay_ms, 40U);
   APPARCH_CHECK_EQ(decoded.value().max_datagram_frame_size, 1350U);
 
   // Duplicate parameter type (0x09 twice) must be rejected.
@@ -2248,4 +2252,74 @@ APPARCH_TEST_CASE(
   }
   APPARCH_CHECK(!to_client.empty());
   APPARCH_CHECK(bad_server.closed());
+}
+
+APPARCH_TEST_CASE(
+    "QuicTlsSession HANDSHAKE_DONE confirmation and ACK delay parameters") {
+  if (!quic_tls_available()) return;
+  auto client_opts = make_client_options();
+  auto server_opts = make_server_options();
+  client_opts.transport_parameters.ack_delay_exponent = 5U;
+  client_opts.transport_parameters.max_ack_delay_ms = 40U;
+  server_opts.transport_parameters.ack_delay_exponent = 4U;
+  server_opts.transport_parameters.max_ack_delay_ms = 30U;
+  auto cr = QuicTlsSession::create(client_opts);
+  auto sr = QuicTlsSession::create(server_opts);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+  APPARCH_CHECK(pump_handshake(client, server, 1000));
+  APPARCH_CHECK(client.connected() && server.connected());
+
+  // RFC 9000 section 19.20 / RFC 9001 section 4.1.1: the server sends
+  // HANDSHAKE_DONE once its handshake is confirmed; the client processes it
+  // and discards its Handshake keys.
+  APPARCH_CHECK(server.handshake_done_sent());
+  APPARCH_CHECK(client.handshake_done_received());
+  APPARCH_CHECK(client.handshake_keys_discarded());
+  APPARCH_CHECK(!client.handshake_done_sent());
+  APPARCH_CHECK(!server.handshake_done_received());
+
+  // Peer ACK Delay transport parameters are exchanged and wired into 1-RTT.
+  auto c_peer = client.peer_transport_parameters();
+  auto s_peer = server.peer_transport_parameters();
+  APPARCH_CHECK(c_peer.has_value() && s_peer.has_value());
+  if (c_peer.has_value() && s_peer.has_value()) {
+    APPARCH_CHECK_EQ(c_peer->ack_delay_exponent, 4U);
+    APPARCH_CHECK_EQ(c_peer->max_ack_delay_ms, 30U);
+    APPARCH_CHECK_EQ(s_peer->ack_delay_exponent, 5U);
+    APPARCH_CHECK_EQ(s_peer->max_ack_delay_ms, 40U);
+  }
+  const auto c_stats = client.congestion_stats();
+  const auto s_stats = server.congestion_stats();
+  APPARCH_CHECK_EQ(c_stats.peer_ack_delay_exponent, std::uint8_t(4U));
+  APPARCH_CHECK_EQ(c_stats.peer_max_ack_delay_ms, 30U);
+  APPARCH_CHECK_EQ(s_stats.peer_ack_delay_exponent, std::uint8_t(5U));
+  APPARCH_CHECK_EQ(s_stats.peer_max_ack_delay_ms, 40U);
+
+  // 1-RTT application data continues to flow after Handshake keys are dropped.
+  auto sent = client.send_stream(0U, "after-handshake-done", true, 3000);
+  APPARCH_CHECK(sent.ok());
+  if (!sent.ok()) return;
+  std::vector<std::string> to_server = sent.value();
+  std::vector<std::string> to_client;
+  bool ok = true;
+  for (int round = 0; round < 8; ++round) {
+    std::vector<std::string> next_to_client;
+    std::vector<std::string> next_to_server;
+    deliver_all(server, to_server, 3010 + round * 5, &next_to_client, &ok);
+    deliver_all(client, to_client, 3010 + round * 5, &next_to_server, &ok);
+    APPARCH_CHECK(ok);
+    to_client = std::move(next_to_client);
+    to_server = std::move(next_to_server);
+    if (server.inbound_streams().empty() == false) break;
+  }
+  APPARCH_CHECK(!server.inbound_streams().empty());
+  auto got = server.read_stream(0U);
+  APPARCH_CHECK(got.ok());
+  if (got.ok()) {
+    APPARCH_CHECK_EQ(got.value().data, std::string("after-handshake-done"));
+    APPARCH_CHECK(got.value().fin);
+  }
 }

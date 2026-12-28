@@ -3136,3 +3136,108 @@ APPARCH_TEST_CASE("QUIC MAX_STREAMS / STREAMS_BLOCKED and NEW_TOKEN frames") {
     APPARCH_CHECK(client.take_new_tokens().empty());
   }
 }
+
+APPARCH_TEST_CASE("QUIC HANDSHAKE_DONE and ACK delay transport parameters") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+
+  // RFC 9002 section 5.3: ack_delay is scaled by the peer's
+  // ack_delay_exponent and ignored when it exceeds max_ack_delay.
+  auto client_opts = make_peer_options(true, c2s, s2c);
+  client_opts.peer_ack_delay_exponent = 6U;
+  client_opts.peer_max_ack_delay_ms = 100U;
+  auto client = QuicConnection::create(client_opts);
+  auto server = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(client.ok() && server.ok());
+  if (!client.ok() || !server.ok()) return;
+  const auto initial = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(initial.peer_ack_delay_exponent, std::uint8_t(6U));
+  APPARCH_CHECK_EQ(initial.peer_max_ack_delay_ms, 100U);
+
+  // Sample 1: 50ms RTT with ack_delay 0 establishes min_rtt = 50ms.
+  auto d1 = client.value().send_stream(0U, "a", false, 1000);
+  APPARCH_CHECK(d1.ok());
+  APPARCH_CHECK(server.value().receive_packet(d1.value().front(), 1030).ok());
+  auto a1 = server.value().take_ack();
+  APPARCH_CHECK(a1.ok() && a1.value().has_value());
+  APPARCH_CHECK(client.value().receive_packet(a1.value().value(), 1050).ok());
+  const auto s1 = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(s1.latest_rtt_ms, 50);
+  APPARCH_CHECK_EQ(s1.min_rtt_ms, 50);
+  APPARCH_CHECK_EQ(s1.smoothed_rtt_ms, 50);
+  APPARCH_CHECK_EQ(s1.rttvar_ms, 25);
+
+  // Sample 2: 200ms RTT with ack_delay 1000 * 2^6us = 64ms -> adjusted 136ms.
+  auto d2 = client.value().send_stream(0U, "b", false, 2000);
+  APPARCH_CHECK(d2.ok());
+  QuicFrame ack2;
+  ack2.type = static_cast<std::uint64_t>(QuicFrameType::kAck);
+  ack2.largest_ack = 1U;
+  ack2.ack_delay = 1000U;
+  ack2.ack_ranges = {{1U, 0U, 0U}};
+  auto ack2_pkt = make_protected_frame_packet(s2c, "client-scid", 0U, ack2);
+  APPARCH_CHECK(client.value().receive_packet(ack2_pkt, 2200).ok());
+  const auto s2 = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(s2.latest_rtt_ms, 200);
+  APPARCH_CHECK_EQ(s2.min_rtt_ms, 50);
+  APPARCH_CHECK_EQ(s2.smoothed_rtt_ms, 61);
+  APPARCH_CHECK_EQ(s2.rttvar_ms, 40);
+
+  // Sample 3: ack_delay 2000 * 64us = 128ms > peer max_ack_delay (100ms) is
+  // ignored, so the 100ms RTT sample is used unadjusted.
+  auto d3 = client.value().send_stream(0U, "c", false, 3000);
+  APPARCH_CHECK(d3.ok());
+  QuicFrame ack3;
+  ack3.type = static_cast<std::uint64_t>(QuicFrameType::kAck);
+  ack3.largest_ack = 2U;
+  ack3.ack_delay = 2000U;
+  ack3.ack_ranges = {{2U, 0U, 0U}};
+  auto ack3_pkt = make_protected_frame_packet(s2c, "client-scid", 1U, ack3);
+  APPARCH_CHECK(client.value().receive_packet(ack3_pkt, 3100).ok());
+  const auto s3 = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(s3.latest_rtt_ms, 100);
+  APPARCH_CHECK_EQ(s3.smoothed_rtt_ms, 66);
+  APPARCH_CHECK_EQ(s3.rttvar_ms, 40);
+
+  // RFC 9000 section 19.20: HANDSHAKE_DONE is server-only and retransmitted
+  // on PTO until acknowledged.
+  auto cli_r = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto srv_r = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(cli_r.ok() && srv_r.ok());
+  if (!cli_r.ok() || !srv_r.ok()) return;
+  auto cli = std::move(cli_r).take();
+  auto srv = std::move(srv_r).take();
+  APPARCH_CHECK(!cli.handshake_done_sent());
+  APPARCH_CHECK(!cli.handshake_done_received());
+  APPARCH_CHECK(!srv.handshake_done_received());
+  APPARCH_CHECK(!cli.send_handshake_done(100).ok());
+
+  auto hd = srv.send_handshake_done(100);
+  APPARCH_CHECK(hd.ok());
+  if (!hd.ok()) return;
+  APPARCH_CHECK(!hd.value().empty());
+  APPARCH_CHECK(srv.handshake_done_sent());
+  auto hd_again = srv.send_handshake_done(110);
+  APPARCH_CHECK(hd_again.ok());
+  if (hd_again.ok()) APPARCH_CHECK(hd_again.value().empty());
+
+  APPARCH_CHECK(cli.receive_packet(hd.value(), 200).ok());
+  APPARCH_CHECK(cli.handshake_done_received());
+  APPARCH_CHECK(!srv.receive_packet(hd.value(), 200).ok());
+
+  const auto pto = srv.congestion_stats().pto_ms;
+  auto rtx = srv.retransmit(100 + pto + 1);
+  APPARCH_CHECK(rtx.ok());
+  APPARCH_CHECK(!rtx.value().empty());
+  if (!rtx.ok() || rtx.value().empty()) return;
+  APPARCH_CHECK(cli.receive_packet(rtx.value().front(), 100 + pto + 5).ok());
+  auto hd_ack = cli.take_ack();
+  APPARCH_CHECK(hd_ack.ok() && hd_ack.value().has_value());
+  if (hd_ack.ok() && hd_ack.value().has_value()) {
+    APPARCH_CHECK(
+        srv.receive_packet(hd_ack.value().value(), 100 + pto + 10).ok());
+  }
+  auto rtx2 = srv.retransmit(100 + 4 * pto + 100);
+  APPARCH_CHECK(rtx2.ok());
+  if (rtx2.ok()) APPARCH_CHECK(rtx2.value().empty());
+}

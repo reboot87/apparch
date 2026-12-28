@@ -90,6 +90,8 @@ struct QuicTransportParameters {
   std::uint64_t initial_max_stream_data_uni = 1048576U;          // 0x07
   std::uint64_t initial_max_streams_bidi = 16U;            // 0x08
   std::uint64_t initial_max_streams_uni = 16U;             // 0x09
+  std::uint64_t ack_delay_exponent = 3U;                   // 0x0a (0..20)
+  std::uint64_t max_ack_delay_ms = 25U;                    // 0x0b (< 2^14 ms)
   std::uint64_t active_connection_id_limit = 2U;           // 0x0e (>= 2)
   std::uint64_t max_datagram_frame_size = 0U;              // 0x20 (0 = off)
 };
@@ -378,6 +380,13 @@ class QuicTlsSession final {
       bool application_close = false);
 
   bool connected() const noexcept;  // TLS 1.3 handshake finished locally
+  // RFC 9000 section 19.20 / RFC 9001 section 4.1.1 HANDSHAKE_DONE:
+  // the server sends it once its handshake is confirmed (client ACKed a
+  // Handshake packet); the client discards Handshake keys and stops
+  // retransmitting Handshake packets when it receives it.
+  bool handshake_done_sent() const noexcept;
+  bool handshake_done_received() const noexcept;
+  bool handshake_keys_discarded() const noexcept;
   std::string alpn() const;         // negotiated ALPN protocol or ""
   // Lower-case hex SHA-256 of the peer's leaf DER certificate, or "" when the
   // peer sent no certificate (e.g. unverified server-side client with mTLS off).

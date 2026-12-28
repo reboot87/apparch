@@ -224,6 +224,12 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::close(
 
 bool QuicTlsSession::connected() const noexcept { return false; }
 
+bool QuicTlsSession::handshake_done_sent() const noexcept { return false; }
+
+bool QuicTlsSession::handshake_done_received() const noexcept { return false; }
+
+bool QuicTlsSession::handshake_keys_discarded() const noexcept { return false; }
+
 std::string QuicTlsSession::alpn() const { return {}; }
 
 std::string QuicTlsSession::peer_certificate_sha256_hex() const { return {}; }

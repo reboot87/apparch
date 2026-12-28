@@ -329,6 +329,9 @@ struct QuicTlsEngine {
   std::vector<std::string> received_new_tokens;
   bool retry_used = false;    // Retry exchanged on this session
   bool server_packet_seen = false;  // client processed a server Initial/Handshake
+  bool handshake_confirmed = false;    // server: client ACKed a Handshake packet
+  bool handshake_done_sent = false;    // server: HANDSHAKE_DONE emitted
+  bool handshake_keys_discarded = false;  // client: dropped Handshake keys
 
   SSL_CTX* ctx = nullptr;
   SSL* ssl = nullptr;
@@ -1590,6 +1593,12 @@ struct QuicTlsEngine {
     qo.peer_max_datagram_frame_size = peer_tp->max_datagram_frame_size;
     qo.active_connection_id_limit =
         std::max<std::uint64_t>(2U, peer_tp->active_connection_id_limit);
+    qo.ack_delay_exponent = static_cast<std::uint8_t>(
+        std::min<std::uint64_t>(local_tp.ack_delay_exponent, 20U));
+    qo.peer_ack_delay_exponent = static_cast<std::uint8_t>(
+        std::min<std::uint64_t>(peer_tp->ack_delay_exponent, 20U));
+    qo.peer_max_ack_delay_ms =
+        std::min<std::uint64_t>(peer_tp->max_ack_delay_ms, 16383U);
     // 0-RTT and 1-RTT share one packet number space (RFC 9000 section 12.3).
     qo.initial_packet_number = options.is_server ? 0U : early_next_pn;
     qo.ecn_enabled = options.ecn_enabled;
@@ -1661,6 +1670,13 @@ struct QuicTlsEngine {
         if (!ack_covers_pn(frame, s.pn)) kept.push_back(std::move(s));
       }
       ls.unacked = std::move(kept);
+      // RFC 9001 section 4.1.1: the server's handshake is confirmed once the
+      // client acknowledges a Handshake packet carrying its flight; it then
+      // sends HANDSHAKE_DONE on 1-RTT (RFC 9000 section 19.20).
+      if (level_idx == 1U && options.is_server && ls.unacked.empty() &&
+          ls.next_pn > 0U) {
+        handshake_confirmed = true;
+      }
       return {};
     }
     if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kCrypto)) {
@@ -2408,6 +2424,14 @@ struct QuicTlsEngine {
         if (one_rtt) {
           auto r = one_rtt->receive_packet(short_bytes, now_arg, ecn);
           if (!r.ok()) return r.error();
+          if (!options.is_server && !handshake_keys_discarded &&
+              one_rtt->handshake_done_received()) {
+            // RFC 9001 section 4.1.1: a client discards Handshake keys and
+            // stops retransmitting Handshake packets on HANDSHAKE_DONE.
+            levels[1] = LevelState{};
+            pending_handshake_packets.clear();
+            handshake_keys_discarded = true;
+          }
           if (one_rtt->stateless_reset_received()) {
             // RFC 9000 section 10.3.2: stop sending and discard the session.
             stateless_reset_received_flag = true;
@@ -2489,7 +2513,7 @@ struct QuicTlsEngine {
             !early_phase_done && !early_end_synthesized) {
           synthesize_end_of_early_data();
         }
-        if (pending_handshake_packets.size() < 64U) {
+        if (!handshake_keys_discarded && pending_handshake_packets.size() < 64U) {
           pending_handshake_packets.emplace_back(env, slice);
         }
         continue;
@@ -2517,6 +2541,14 @@ struct QuicTlsEngine {
     auto so = setup_one_rtt_if_ready(effective_now(now_arg));
     if (!so.ok()) return so.error();
     if (one_rtt) {
+      // RFC 9000 section 19.20: once the handshake is confirmed the server
+      // emits HANDSHAKE_DONE on 1-RTT (retransmitted on PTO until ACKed).
+      if (options.is_server && handshake_confirmed && !handshake_done_sent) {
+        auto hd = one_rtt->send_handshake_done(effective_now(now_arg));
+        if (!hd.ok()) return hd.error();
+        if (!hd.value().empty()) out.push_back(std::move(hd).take());
+        handshake_done_sent = true;
+      }
       // 0-RTT state: seed early stream bytes / continue TX offsets or
       // retransmit rejected early data as 1-RTT STREAM data.
       auto ea = apply_early_data_state(&out, effective_now(now_arg));
@@ -3282,6 +3314,19 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::close(
 
 bool QuicTlsSession::connected() const noexcept {
   return impl_ != nullptr && impl_->engine.connected_flag;
+}
+
+bool QuicTlsSession::handshake_done_sent() const noexcept {
+  return impl_ != nullptr && impl_->engine.handshake_done_sent;
+}
+
+bool QuicTlsSession::handshake_done_received() const noexcept {
+  return impl_ != nullptr && impl_->engine.one_rtt != nullptr &&
+         impl_->engine.one_rtt->handshake_done_received();
+}
+
+bool QuicTlsSession::handshake_keys_discarded() const noexcept {
+  return impl_ != nullptr && impl_->engine.handshake_keys_discarded;
 }
 
 std::string QuicTlsSession::alpn() const {

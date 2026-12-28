@@ -335,6 +335,11 @@ struct QuicCongestionStats {
   std::uint64_t bbr_bdp_bytes = 0;                 // BtlBw * MinRtt
   std::uint8_t bbr_mode = 0;       // 0=Startup, 1=Drain, 2=ProbeBW, 3=ProbeRTT
   std::uint8_t bbr_cycle_phase = 0;  // ProbeBW 8-phase index (0..7)
+  // Peer-advertised ACK Delay parameters applied to RTT sampling (RFC 9002
+  // section 5.3): ack_delay is scaled by 2^peer_ack_delay_exponent and ignored
+  // when it exceeds peer_max_ack_delay_ms.
+  std::uint8_t peer_ack_delay_exponent = 3U;
+  std::uint64_t peer_max_ack_delay_ms = 25U;
 };
 
 // Read-only snapshot of RFC 9000 section 13.4 / RFC 9002 section 7.4 ECN state.
@@ -412,6 +417,13 @@ struct QuicConnectionOptions {
   std::uint64_t peer_max_streams_uni = 16U;
   std::uint64_t max_streams_bidi = 16U;
   std::uint64_t max_streams_uni = 16U;
+  // RFC 9000 section 18.2 / RFC 9002 section 5.3 ACK Delay parameters.
+  // `ack_delay_exponent` is our advertised exponent (0..20);
+  // `peer_ack_delay_exponent` / `peer_max_ack_delay_ms` are the peer's
+  // advertised values used to scale and validate received ACK Delay fields.
+  std::uint8_t ack_delay_exponent = 3U;
+  std::uint8_t peer_ack_delay_exponent = 3U;
+  std::uint64_t peer_max_ack_delay_ms = 25U;
 };
 
 // Read-only snapshot of RFC 9000 section 4 flow-control state.
@@ -508,6 +520,17 @@ class QuicConnection final {
   // opaque token; take_new_tokens() returns tokens received from the peer.
   foundation::Result<std::string> issue_new_token(std::string_view token);
   std::vector<std::string> take_new_tokens();
+
+  // RFC 9000 section 19.20: HANDSHAKE_DONE frame (server-only, 1-RTT only).
+  // send_handshake_done() emits one protected short-header datagram carrying
+  // the frame and retransmits it on PTO until acknowledged; it is idempotent
+  // (returns an empty string once already sent). Receiving HANDSHAKE_DONE on a
+  // client sets handshake_done_received(); a server that receives one fails
+  // the packet with kInvalidState.
+  foundation::Result<std::string> send_handshake_done(
+      std::int64_t now_ms = -1);
+  bool handshake_done_sent() const noexcept;
+  bool handshake_done_received() const noexcept;
 
   // Feeds one protected datagram, decrypting it and processing its frames.
   // Returns the number of frames processed. Queued STREAM data unblocked by
