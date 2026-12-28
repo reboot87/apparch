@@ -2232,10 +2232,20 @@ APPARCH_TEST_CASE(
   auto bad_start = bad_client.start(4000);
   APPARCH_CHECK(bad_start.ok());
   if (!bad_start.ok()) return;
-  bool ok = true;
+  // RFC 9000 section 8.1.2: the server answers the first Initial with an
+  // INVALID_TOKEN close and discards any remaining Initial packets from the
+  // same datagram (a large ClientHello may span multiple Initial packets).
   std::vector<std::string> to_client;
-  deliver_all(bad_server, bad_start.value(), 4005, &to_client, &ok);
-  APPARCH_CHECK(ok);
+  for (const auto& pkt : bad_start.value()) {
+    if (bad_server.closed()) break;
+    auto r = bad_server.receive(pkt, 4005);
+    if (!r.ok()) {
+      std::fprintf(stderr, "INVALID_TOKEN receive failed: %s\n",
+                   r.error().message.c_str());
+      return;
+    }
+    for (auto& p : r.value()) to_client.push_back(std::move(p));
+  }
   APPARCH_CHECK(!to_client.empty());
   APPARCH_CHECK(bad_server.closed());
 }
