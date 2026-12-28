@@ -2793,3 +2793,188 @@ APPARCH_TEST_CASE("QUIC Stateless Reset codec, detection and response") {
   APPARCH_CHECK(none2.ok());
   APPARCH_CHECK(!none2.value().has_value());
 }
+
+APPARCH_TEST_CASE("QUIC RESET_STREAM / STOP_SENDING abort semantics and final size") {
+  const QuicKeys c2s = make_keys(20);
+  const QuicKeys s2c = make_keys(40);
+  auto cr = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto sr = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+
+  const auto kReset =
+      static_cast<std::uint64_t>(QuicFrameType::kResetStream);
+  const auto kStop =
+      static_cast<std::uint64_t>(QuicFrameType::kStopSending);
+  const auto decode_frames = [](const QuicKeys& keys, std::string_view pkt)
+      -> apparch::foundation::Result<std::vector<QuicFrame>> {
+    auto un = quic_unprotect(keys, pkt, 11U, 0U);
+    if (!un.ok()) return un.error();
+    auto frames = quic_decode_frames(un.value().payload);
+    if (!frames.ok()) return frames.error();
+    std::vector<QuicFrame> filtered;
+    for (const auto& f : frames.value()) {
+      if (f.type != static_cast<std::uint64_t>(QuicFrameType::kPadding)) {
+        filtered.push_back(f);
+      }
+    }
+    return apparch::foundation::Result<std::vector<QuicFrame>>(
+        std::move(filtered));
+  };
+
+  // Client sends a partial STREAM, then aborts its send side with an explicit
+  // final size larger than the bytes sent so far.
+  auto sent = client.send_stream(0U, "abc", false, 1000);
+  APPARCH_CHECK(sent.ok());
+  APPARCH_CHECK_EQ(sent.value().size(), 1U);
+  APPARCH_CHECK(server.receive_packet(sent.value().front(), 1005).ok());
+  auto reset = client.reset_stream(0U, 77U, 8U, 1010);
+  APPARCH_CHECK(reset.ok());
+  APPARCH_CHECK_EQ(reset.value().size(), 1U);
+  APPARCH_CHECK(client.stream_reset_sent(0U));
+  APPARCH_CHECK_EQ(client.pending_stream_control_frames(), std::size_t(1U));
+  auto rf = decode_frames(c2s, reset.value().front());
+  APPARCH_CHECK(rf.ok());
+  if (rf.ok()) {
+    APPARCH_CHECK_EQ(rf.value().size(), 1U);
+    APPARCH_CHECK_EQ(rf.value().front().type, kReset);
+    APPARCH_CHECK_EQ(rf.value().front().stream_id, std::uint64_t(0U));
+    APPARCH_CHECK_EQ(rf.value().front().value, std::uint64_t(77U));
+    APPARCH_CHECK_EQ(rf.value().front().offset, std::uint64_t(8U));
+  }
+  // Idempotent same reset; conflicting resets and sending after reset rejected.
+  auto dup = client.reset_stream(0U, 77U, 8U, 1011);
+  APPARCH_CHECK(dup.ok());
+  APPARCH_CHECK(dup.value().empty());
+  APPARCH_CHECK(!client.reset_stream(0U, 78U, 8U, 1012).ok());
+  APPARCH_CHECK(!client.reset_stream(0U, 77U, 9U, 1012).ok());
+  APPARCH_CHECK(!client.send_stream(0U, "later", true, 1013).ok());
+
+  // Receiver keeps bytes sent before the reset and exposes the abort reason.
+  APPARCH_CHECK(server.receive_packet(reset.value().front(), 1020).ok());
+  APPARCH_CHECK(server.stream_reset_received(0U));
+  APPARCH_CHECK_EQ(server.stream_reset_error_code(0U), std::uint64_t(77U));
+  auto read = server.read_stream(0U);
+  APPARCH_CHECK(read.ok());
+  APPARCH_CHECK_EQ(read.value().data, std::string("abc"));
+  APPARCH_CHECK(read.value().reset);
+  APPARCH_CHECK(read.value().fin);
+  APPARCH_CHECK_EQ(read.value().reset_error_code, std::uint64_t(77U));
+  // Duplicate reset is idempotent at the receiver.
+  APPARCH_CHECK(server.receive_packet(reset.value().front(), 1021).ok());
+
+  // Final size conflicts: FIN or RESET_STREAM disagreeing with the known
+  // final size, or STREAM data beyond the reset final size, are errors.
+  auto bad_reset = client.reset_stream(4U, 1U, 5U, 1030);
+  APPARCH_CHECK(bad_reset.ok());
+  APPARCH_CHECK(server.receive_packet(bad_reset.value().front(), 1031).ok());
+  auto peer_cr = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  APPARCH_CHECK(peer_cr.ok());
+  if (!peer_cr.ok()) return;
+  auto peer = std::move(peer_cr).take();
+  auto conflicting = peer.reset_stream(4U, 1U, 6U, 1032);
+  APPARCH_CHECK(conflicting.ok());
+  APPARCH_CHECK(!server.receive_packet(conflicting.value().front(), 1033).ok());
+  auto fin_stream = client.send_stream(8U, "12345", true, 1034);
+  APPARCH_CHECK(fin_stream.ok());
+  APPARCH_CHECK(server.receive_packet(fin_stream.value().front(), 1035).ok());
+
+  // `peer` (same wire keys, independent state) also exercises conflicting
+  // RESET_STREAM against a FIN and conflicting FIN/STREAM data against a reset.
+  auto bad_fin_reset = peer.reset_stream(8U, 2U, 4U, 1036);
+  APPARCH_CHECK(bad_fin_reset.ok());
+  APPARCH_CHECK(
+      !server.receive_packet(bad_fin_reset.value().front(), 1037).ok());
+  auto fin_reset = client.reset_stream(12U, 3U, 4U, 1038);
+  APPARCH_CHECK(fin_reset.ok());
+  APPARCH_CHECK(server.receive_packet(fin_reset.value().front(), 1039).ok());
+  auto bad_fin_data = peer.send_stream(12U, "12345", true, 1040);
+  APPARCH_CHECK(bad_fin_data.ok());
+  APPARCH_CHECK(
+      !server.receive_packet(bad_fin_data.value().front(), 1041).ok());
+
+  // STOP_SENDING from client triggers a RESET_STREAM reply from server's send
+  // side (queued via take_control) and exposes error codes on both peers.
+  auto stop = client.stop_sending(3U, 42U, 1100);
+  APPARCH_CHECK(stop.ok());
+  APPARCH_CHECK_EQ(stop.value().size(), 1U);
+  APPARCH_CHECK(client.stop_sending_sent(3U));
+  APPARCH_CHECK(client.pending_stream_control_frames() >= 1U);
+  auto sf = decode_frames(c2s, stop.value().front());
+  APPARCH_CHECK(sf.ok());
+  if (sf.ok()) {
+    APPARCH_CHECK_EQ(sf.value().size(), 1U);
+    APPARCH_CHECK_EQ(sf.value().front().type, kStop);
+    APPARCH_CHECK_EQ(sf.value().front().stream_id, std::uint64_t(3U));
+    APPARCH_CHECK_EQ(sf.value().front().value, std::uint64_t(42U));
+  }
+  APPARCH_CHECK(server.receive_packet(stop.value().front(), 1105).ok());
+  APPARCH_CHECK(server.stop_sending_received(3U));
+  APPARCH_CHECK_EQ(server.stop_sending_error_code(3U), std::uint64_t(42U));
+  APPARCH_CHECK(server.stream_reset_sent(3U));
+  auto reply = server.take_control(1110);
+  APPARCH_CHECK(reply.ok());
+  APPARCH_CHECK(reply.value().has_value());
+  auto reply_frames = decode_frames(s2c, reply.value().value());
+  APPARCH_CHECK(reply_frames.ok());
+  if (reply_frames.ok()) {
+    APPARCH_CHECK_EQ(reply_frames.value().size(), 1U);
+    APPARCH_CHECK_EQ(reply_frames.value().front().type, kReset);
+    APPARCH_CHECK_EQ(reply_frames.value().front().stream_id, std::uint64_t(3U));
+    APPARCH_CHECK_EQ(reply_frames.value().front().value, std::uint64_t(42U));
+    APPARCH_CHECK_EQ(reply_frames.value().front().offset, std::uint64_t(0U));
+  }
+  APPARCH_CHECK(client.receive_packet(reply.value().value(), 1115).ok());
+  APPARCH_CHECK(client.stream_reset_received(3U));
+  APPARCH_CHECK_EQ(client.stream_reset_error_code(3U), std::uint64_t(42U));
+
+  // Lost RESET_STREAM / STOP_SENDING frames are retransmitted on PTO and cease
+  // once acknowledged (fresh pair so no earlier unacked control frames remain).
+  auto pto_cr = QuicConnection::create(make_peer_options(true, c2s, s2c));
+  auto pto_sr = QuicConnection::create(make_peer_options(false, c2s, s2c));
+  APPARCH_CHECK(pto_cr.ok() && pto_sr.ok());
+  if (!pto_cr.ok() || !pto_sr.ok()) return;
+  auto pto_client = std::move(pto_cr).take();
+  auto pto_server = std::move(pto_sr).take();
+  auto lost = pto_client.reset_stream(16U, 9U, 0U, 1200);
+  APPARCH_CHECK(lost.ok());
+  APPARCH_CHECK_EQ(pto_client.pending_stream_control_frames(),
+                   std::size_t(1U));
+  auto no_early = pto_client.retransmit(1200 + 10);
+  APPARCH_CHECK(no_early.ok());
+  APPARCH_CHECK(no_early.value().empty());
+  auto pto = pto_client.congestion_stats().pto_ms;
+  auto retr = pto_client.retransmit(1200 + pto + 5);
+  APPARCH_CHECK(retr.ok());
+  APPARCH_CHECK(!retr.value().empty());
+  auto retr_frames = decode_frames(c2s, retr.value().front());
+  APPARCH_CHECK(retr_frames.ok());
+  if (retr_frames.ok()) {
+    APPARCH_CHECK_EQ(retr_frames.value().size(), 1U);
+    APPARCH_CHECK_EQ(retr_frames.value().front().type, kReset);
+    APPARCH_CHECK_EQ(retr_frames.value().front().stream_id, std::uint64_t(16U));
+    APPARCH_CHECK_EQ(retr_frames.value().front().value, std::uint64_t(9U));
+  }
+  for (const auto& p : retr.value()) {
+    APPARCH_CHECK(pto_server.receive_packet(p, 1220).ok());
+  }
+  auto ack = pto_server.take_ack();
+  APPARCH_CHECK(ack.ok());
+  APPARCH_CHECK(ack.value().has_value());
+  APPARCH_CHECK(pto_client.receive_packet(ack.value().value(), 1230).ok());
+  APPARCH_CHECK_EQ(pto_client.pending_stream_control_frames(), std::size_t(0U));
+  auto no_more = pto_client.retransmit(1200 + 8 * pto);
+  APPARCH_CHECK(no_more.ok());
+  APPARCH_CHECK(no_more.value().empty());
+
+  // Direction checks for unidirectional streams (client view: 2 send-only,
+  // 3/7 recv-only); duplicate/error-code conflict checks.
+  APPARCH_CHECK(pto_client.reset_stream(2U, 0U, 0U, 1300).ok());
+  APPARCH_CHECK(!pto_client.stop_sending(2U, 0U, 1300).ok());
+  APPARCH_CHECK(pto_client.stop_sending(3U, 0U, 1300).ok());
+  APPARCH_CHECK(!pto_client.reset_stream(3U, 0U, 0U, 1300).ok());
+  APPARCH_CHECK(!pto_client.stop_sending(3U, 1U, 1300).ok());
+  APPARCH_CHECK(pto_client.stop_sending(7U, 5U, 1300).ok());
+}

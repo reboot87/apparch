@@ -1643,7 +1643,11 @@ APPARCH_TEST_CASE("QuicTlsSession ECN end-to-end and coalesced handshake packets
   std::vector<std::string> to_client;
   for (int round = 0; round < 6; ++round) {
     if (round == 0 || round == 2 || round == 4) {
-      auto sent = client.send_stream(0U, "ecn-request", true, now);
+      // RFC 9000 section 4.5: a stream's final size cannot change once FIN is
+      // sent, so each request uses a fresh client-initiated bidirectional ID.
+      auto sent =
+          client.send_stream(static_cast<std::uint64_t>(round * 4),
+                             "ecn-request", true, now);
       APPARCH_CHECK(sent.ok());
       if (!sent.ok()) return;
       for (auto& p : sent.value()) to_server.push_back(std::move(p));
@@ -2015,4 +2019,121 @@ APPARCH_TEST_CASE(
   auto bad_opts = make_server_options();
   bad_opts.stateless_reset_token = std::string(15U, 'x');
   APPARCH_CHECK(!QuicTlsSession::create(bad_opts).ok());
+}
+
+APPARCH_TEST_CASE("QuicTlsSession RESET_STREAM and STOP_SENDING end-to-end") {
+  if (!quic_tls_available()) return;
+  auto cr = QuicTlsSession::create(make_client_options());
+  auto sr = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+  APPARCH_CHECK(pump_handshake(client, server, 1000));
+  APPARCH_CHECK(client.connected() && server.connected());
+
+  // Direction validation on 1-RTT: uni 2 is client send-only, uni 3 recv-only.
+  APPARCH_CHECK(!client.reset_stream(3U, 0U, 0U, 2000).ok());
+  APPARCH_CHECK(!client.stop_sending(2U, 0U, 2000).ok());
+
+  std::int64_t now = 2000;
+  auto exchange = [&](const std::vector<std::string>& to_server,
+                      const std::vector<std::string>& to_client,
+                      std::vector<std::string>* out_to_server,
+                      std::vector<std::string>* out_to_client) {
+    bool ok = true;
+    deliver_all(client, to_client, now, out_to_server, &ok);
+    deliver_all(server, to_server, now, out_to_client, &ok);
+    return ok;
+  };
+
+  // Client sends partial data on stream 0, server asks it to stop sending.
+  auto send0 = client.send_stream(0U, "prefix", false, now);
+  APPARCH_CHECK(send0.ok());
+  auto stop0 = server.stop_sending(0U, 123U, now + 5);
+  APPARCH_CHECK(stop0.ok());
+  std::vector<std::string> to_server = std::move(send0).take();
+  std::vector<std::string> to_client = std::move(stop0).take();
+  for (int round = 0; round < 8; ++round) {
+    now += 10;
+    std::vector<std::string> next_to_server;
+    std::vector<std::string> next_to_client;
+    APPARCH_CHECK(exchange(to_server, to_client, &next_to_server,
+                           &next_to_client));
+    auto ca = client.take_aux_datagrams();
+    auto sa = server.take_aux_datagrams();
+    APPARCH_CHECK(ca.ok() && sa.ok());
+    if (ca.ok()) {
+      for (auto& p : ca.value()) next_to_server.push_back(std::move(p));
+    }
+    if (sa.ok()) {
+      for (auto& p : sa.value()) next_to_client.push_back(std::move(p));
+    }
+    to_server = std::move(next_to_server);
+    to_client = std::move(next_to_client);
+    if (client.stream_reset_sent(0U) && server.stream_reset_received(0U)) {
+      break;
+    }
+  }
+  APPARCH_CHECK(client.stop_sending_received(0U));
+  APPARCH_CHECK_EQ(client.stop_sending_error_code(0U), std::uint64_t(123U));
+  APPARCH_CHECK(client.stream_reset_sent(0U));
+  APPARCH_CHECK(server.stream_reset_received(0U));
+  APPARCH_CHECK_EQ(server.stream_reset_error_code(0U), std::uint64_t(123U));
+  auto got0 = server.read_stream(0U);
+  APPARCH_CHECK(got0.ok());
+  APPARCH_CHECK_EQ(got0.value().data, std::string("prefix"));
+  APPARCH_CHECK(got0.value().reset);
+  APPARCH_CHECK_EQ(got0.value().reset_error_code, std::uint64_t(123U));
+
+  // Client aborts stream 4 with a RESET_STREAM whose final size exceeds the
+  // bytes sent; server observes the partial data plus the abort reason.
+  auto send4 = client.send_stream(4U, "ab", false, now + 50);
+  APPARCH_CHECK(send4.ok());
+  auto reset4 = client.reset_stream(4U, 55U, 5U, now + 55);
+  APPARCH_CHECK(reset4.ok());
+  std::vector<std::string> to_server4 = std::move(to_server);
+  for (auto& p : send4.value()) to_server4.push_back(std::move(p));
+  for (auto& p : reset4.value()) to_server4.push_back(std::move(p));
+  std::vector<std::string> to_client4 = std::move(to_client);
+  for (int round = 0; round < 8; ++round) {
+    now += 10;
+    std::vector<std::string> next_to_server;
+    std::vector<std::string> next_to_client;
+    APPARCH_CHECK(exchange(to_server4, to_client4, &next_to_server,
+                           &next_to_client));
+    to_server4 = std::move(next_to_server);
+    to_client4 = std::move(next_to_client);
+    if (server.stream_reset_received(4U)) break;
+  }
+  APPARCH_CHECK(server.stream_reset_received(4U));
+  APPARCH_CHECK_EQ(server.stream_reset_error_code(4U), std::uint64_t(55U));
+  auto got4 = server.read_stream(4U);
+  APPARCH_CHECK(got4.ok());
+  APPARCH_CHECK_EQ(got4.value().data, std::string("ab"));
+  APPARCH_CHECK(got4.value().reset);
+  APPARCH_CHECK_EQ(got4.value().reset_error_code, std::uint64_t(55U));
+
+  // Once ACKs arrive, no unacknowledged RESET_STREAM / STOP_SENDING frames
+  // remain and retransmission produces nothing for them.
+  for (int round = 0; round < 8; ++round) {
+    now += 10;
+    std::vector<std::string> next_to_server;
+    std::vector<std::string> next_to_client;
+    APPARCH_CHECK(exchange(to_server4, to_client4, &next_to_server,
+                           &next_to_client));
+    auto ca = client.take_aux_datagrams();
+    auto sa = server.take_aux_datagrams();
+    APPARCH_CHECK(ca.ok() && sa.ok());
+    if (ca.ok()) {
+      for (auto& p : ca.value()) next_to_server.push_back(std::move(p));
+    }
+    if (sa.ok()) {
+      for (auto& p : sa.value()) next_to_client.push_back(std::move(p));
+    }
+    to_server4 = std::move(next_to_server);
+    to_client4 = std::move(next_to_client);
+  }
+  APPARCH_CHECK_EQ(client.pending_stream_control_frames(), std::size_t(0U));
+  APPARCH_CHECK_EQ(server.pending_stream_control_frames(), std::size_t(0U));
 }

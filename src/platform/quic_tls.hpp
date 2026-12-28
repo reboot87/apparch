@@ -232,6 +232,23 @@ class QuicTlsSession final {
   foundation::Result<QuicStreamData> read_stream(std::uint64_t stream_id);
   std::vector<std::uint64_t> inbound_streams() const noexcept;
 
+  // RFC 9000 section 3.5 / 19.4 / 19.5 stream abort on 1-RTT (requires
+  // connected() == true): RESET_STREAM / STOP_SENDING with PTO retransmission
+  // and final-size validation, forwarded from the internal QuicConnection.
+  foundation::Result<std::vector<std::string>> reset_stream(
+      std::uint64_t stream_id, std::uint64_t error_code,
+      std::int64_t final_size = -1, std::int64_t now_ms = -1);
+  foundation::Result<std::vector<std::string>> stop_sending(
+      std::uint64_t stream_id, std::uint64_t error_code,
+      std::int64_t now_ms = -1);
+  bool stream_reset_sent(std::uint64_t stream_id) const noexcept;
+  bool stream_reset_received(std::uint64_t stream_id) const noexcept;
+  std::uint64_t stream_reset_error_code(std::uint64_t stream_id) const noexcept;
+  bool stop_sending_sent(std::uint64_t stream_id) const noexcept;
+  bool stop_sending_received(std::uint64_t stream_id) const noexcept;
+  std::uint64_t stop_sending_error_code(std::uint64_t stream_id) const noexcept;
+  std::size_t pending_stream_control_frames() const noexcept;
+
   // Drains pending 1-RTT ACK, flow-control (MAX_DATA/MAX_STREAM_DATA) and
   // STREAM packets flushed internally (e.g. queued data unblocked by a received
   // window update). Call after read_stream() when not immediately calling

@@ -68,6 +68,65 @@ std::vector<std::uint64_t> QuicTlsSession::inbound_streams() const noexcept {
   return {};
 }
 
+foundation::Result<std::vector<std::string>> QuicTlsSession::reset_stream(
+    std::uint64_t stream_id, std::uint64_t error_code,
+    std::int64_t final_size, std::int64_t now_ms) {
+  (void)stream_id;
+  (void)error_code;
+  (void)final_size;
+  (void)now_ms;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::stop_sending(
+    std::uint64_t stream_id, std::uint64_t error_code,
+    std::int64_t now_ms) {
+  (void)stream_id;
+  (void)error_code;
+  (void)now_ms;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+bool QuicTlsSession::stream_reset_sent(std::uint64_t stream_id) const noexcept {
+  (void)stream_id;
+  return false;
+}
+
+bool QuicTlsSession::stream_reset_received(
+    std::uint64_t stream_id) const noexcept {
+  (void)stream_id;
+  return false;
+}
+
+std::uint64_t QuicTlsSession::stream_reset_error_code(
+    std::uint64_t stream_id) const noexcept {
+  (void)stream_id;
+  return 0U;
+}
+
+bool QuicTlsSession::stop_sending_sent(std::uint64_t stream_id) const noexcept {
+  (void)stream_id;
+  return false;
+}
+
+bool QuicTlsSession::stop_sending_received(
+    std::uint64_t stream_id) const noexcept {
+  (void)stream_id;
+  return false;
+}
+
+std::uint64_t QuicTlsSession::stop_sending_error_code(
+    std::uint64_t stream_id) const noexcept {
+  (void)stream_id;
+  return 0U;
+}
+
+std::size_t QuicTlsSession::pending_stream_control_frames() const noexcept {
+  return 0U;
+}
+
 foundation::Result<std::vector<std::string>> QuicTlsSession::take_aux_datagrams() {
   return std::vector<std::string>{};
 }

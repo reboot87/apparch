@@ -1125,3 +1125,62 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS observes peer Stateless Reset") {
   APPARCH_CHECK(client.closed());
   APPARCH_CHECK(client.peer_closed());
 }
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS forwards RESET_STREAM and STOP_SENDING") {
+  if (!quic_tls_available()) return;
+  auto cr = QuicTlsSession::create(make_client_options(false));
+  auto sr = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client_r = Http3TlsClient::create(std::move(cr).take());
+  auto server_r = Http3TlsServer::create(std::move(sr).take());
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+  std::int64_t now = 5000;
+  APPARCH_CHECK(!client.reset_stream(4U, 1U, -1, now).ok());
+  auto c0 = client.start(now);
+  APPARCH_CHECK(c0.ok());
+  if (!c0.ok()) return;
+  APPARCH_CHECK(pump_http3_handshake(now, client, server,
+                                     std::move(c0).take(), {}));
+  APPARCH_CHECK(client.connected() && server.connected());
+
+  auto reset = client.reset_stream(4U, 33U, -1, now + 10);
+  APPARCH_CHECK(reset.ok());
+  APPARCH_CHECK(!reset.value().empty());
+  if (reset.ok()) {
+    for (const auto& p : reset.value()) {
+      auto r = server.receive(p, now + 15);
+      APPARCH_CHECK(r.ok());
+    }
+  }
+  APPARCH_CHECK(server.transport().stream_reset_received(4U));
+  APPARCH_CHECK_EQ(server.transport().stream_reset_error_code(4U),
+                   std::uint64_t(33U));
+
+  auto stop = server.stop_sending(8U, 44U, now + 20);
+  APPARCH_CHECK(stop.ok());
+  APPARCH_CHECK(!stop.value().empty());
+  std::vector<std::string> reply;
+  if (stop.ok()) {
+    for (const auto& p : stop.value()) {
+      auto r = client.receive(p, now + 25);
+      APPARCH_CHECK(r.ok());
+      if (r.ok()) {
+        for (auto& out : r.value()) reply.push_back(std::move(out));
+      }
+    }
+  }
+  APPARCH_CHECK(client.transport().stop_sending_received(8U));
+  APPARCH_CHECK_EQ(client.transport().stop_sending_error_code(8U),
+                   std::uint64_t(44U));
+  for (const auto& p : reply) {
+    auto r = server.receive(p, now + 30);
+    APPARCH_CHECK(r.ok());
+  }
+  APPARCH_CHECK(server.transport().stream_reset_received(8U));
+  APPARCH_CHECK_EQ(server.transport().stream_reset_error_code(8U),
+                   std::uint64_t(44U));
+}

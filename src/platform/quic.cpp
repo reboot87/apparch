@@ -822,6 +822,7 @@ struct QuicConnection::Impl {
     std::uint64_t rx_limit = 0;
     bool rx_limit_set = false;
     bool fin = false;
+    std::uint64_t max_offset = 0;  // highest STREAM end offset seen
   };
   struct PendingStream {
     std::uint64_t stream_id = 0;
@@ -1015,6 +1016,24 @@ struct QuicConnection::Impl {
   std::uint64_t retire_prior_to_sent = 0U;
   std::vector<std::uint64_t> queued_retire_seqs;
   std::vector<PendingCidFrame> unacked_cid_frames;
+  // RFC 9000 section 3.5 / 19.4 / 19.5 stream abort state.
+  struct StreamAbort {
+    bool active = false;
+    std::uint64_t error_code = 0U;
+    std::uint64_t final_size = 0U;
+  };
+  struct PendingStreamControl {
+    std::uint64_t packet_number = 0;
+    QuicFrame frame;
+    std::int64_t sent_at_ms = 0;
+    int retries = 0;
+  };
+  std::map<std::uint64_t, StreamAbort> tx_reset;         // we sent RESET_STREAM
+  std::map<std::uint64_t, StreamAbort> rx_reset;         // peer sent RESET_STREAM
+  std::map<std::uint64_t, std::uint64_t> tx_stop_sending;  // we sent STOP_SENDING
+  std::map<std::uint64_t, std::uint64_t> rx_stop_sending;  // peer sent STOP_SENDING
+  std::map<std::uint64_t, std::uint64_t> rx_final_size;    // FIN or RESET final size
+  std::vector<PendingStreamControl> unacked_stream_frames;
   std::size_t last_rx_dcid_len = 0U;
   std::string last_rx_dcid;
 
@@ -1065,6 +1084,14 @@ struct QuicConnection::Impl {
   }
   bool is_uni_local_initiated(std::uint64_t sid) const {
     return (sid % 4U) == (options.is_server ? 3U : 2U);
+  }
+  // Bidirectional streams have both directions; unidirectional streams only
+  // have a direction at their initiator (RFC 9000 section 2.1).
+  bool has_send_direction(std::uint64_t sid) const {
+    return (sid & 0x02U) == 0U || is_uni_local_initiated(sid);
+  }
+  bool has_recv_direction(std::uint64_t sid) const {
+    return (sid & 0x02U) == 0U || !is_uni_local_initiated(sid);
   }
   std::uint64_t tx_initial_stream_limit(std::uint64_t sid) const {
     if ((sid & 0x02U) != 0U) {
@@ -1549,6 +1576,20 @@ struct QuicConnection::Impl {
     unacked_cid_frames.push_back(std::move(entry));
   }
 
+  void record_stream_control_frame(const QuicFrame& frame, std::uint64_t pn,
+                                   std::int64_t now_ms) {
+    const auto kReset =
+        static_cast<std::uint64_t>(QuicFrameType::kResetStream);
+    const auto kStop =
+        static_cast<std::uint64_t>(QuicFrameType::kStopSending);
+    if (frame.type != kReset && frame.type != kStop) return;
+    PendingStreamControl entry;
+    entry.packet_number = pn;
+    entry.frame = frame;
+    entry.sent_at_ms = now_ms;
+    unacked_stream_frames.push_back(std::move(entry));
+  }
+
   Result<std::vector<std::string>> emit_frame(const QuicFrame& frame,
                                               bool track_cid = true,
                                               std::int64_t now_ms = -1) {
@@ -1561,7 +1602,11 @@ struct QuicConnection::Impl {
     header.key_phase = write_phase;
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
-    if (track_cid) record_cid_frame(frame, pn, send_timestamp(now_ms));
+    if (track_cid) {
+      const std::int64_t ts = send_timestamp(now_ms);
+      record_cid_frame(frame, pn, ts);
+      record_stream_control_frame(frame, pn, ts);
+    }
     if (ecn_active) sent_pn_ecn[pn] = QuicEcnCodepoint::kEct0;
     if (sent_pn_ecn.size() > 4096U) {
       const std::uint64_t cutoff = pn > 4096U ? pn - 4096U : 0U;
@@ -1995,6 +2040,26 @@ struct QuicConnection::Impl {
       }
       unacked_cid_frames = std::move(kept_cid);
     }
+    if (!unacked_stream_frames.empty()) {
+      std::vector<PendingStreamControl> kept_stream;
+      kept_stream.reserve(unacked_stream_frames.size());
+      for (const auto& entry : unacked_stream_frames) {
+        bool acked = false;
+        for (const auto& range : frame.ack_ranges) {
+          const std::uint64_t low =
+              range.largest >= range.ack_range_length
+                  ? range.largest - range.ack_range_length
+                  : 0U;
+          if (entry.packet_number >= low &&
+              entry.packet_number <= range.largest) {
+            acked = true;
+            break;
+          }
+        }
+        if (!acked) kept_stream.push_back(entry);
+      }
+      unacked_stream_frames = std::move(kept_stream);
+    }
     if (ku_awaiting_confirm && next_pn > ku_lowest_write_pn) {
       for (const auto& range : frame.ack_ranges) {
         const std::uint64_t low =
@@ -2147,6 +2212,12 @@ struct QuicConnection::Impl {
       received_datagrams.push_back(frame.data);
       return {};
     }
+    if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kResetStream)) {
+      return handle_reset_stream(frame);
+    }
+    if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kStopSending)) {
+      return handle_stop_sending(frame);
+    }
     if ((frame.type & ~0x07ULL) == kStream) {
       if (frame.data.size() > 0U && frame.offset > (1ULL << 62)) {
         return Error(ErrorCode::kFormat, "QUIC: STREAM offset out of range");
@@ -2154,6 +2225,29 @@ struct QuicConnection::Impl {
       StreamRx& state = get_rx(frame.stream_id);
       const std::uint64_t end_offset =
           frame.offset + static_cast<std::uint64_t>(frame.data.size());
+      // RFC 9000 section 4.5: data on a stream with a known final size (FIN or
+      // RESET_STREAM) must not exceed it, and a FIN must match it.
+      auto reset_it = rx_reset.find(frame.stream_id);
+      auto final_it = rx_final_size.find(frame.stream_id);
+      if (reset_it != rx_reset.end() || final_it != rx_final_size.end()) {
+        const std::uint64_t known_final =
+            reset_it != rx_reset.end() ? reset_it->second.final_size
+                                       : final_it->second;
+        if (end_offset > known_final ||
+            (frame.fin && end_offset != known_final)) {
+          return Error(ErrorCode::kInvalidState,
+                       "QUIC: FINAL_SIZE_ERROR on STREAM");
+        }
+      }
+      if (frame.fin) {
+        if (final_it != rx_final_size.end() &&
+            final_it->second != end_offset) {
+          return Error(ErrorCode::kInvalidState,
+                       "QUIC: FINAL_SIZE_ERROR on STREAM");
+        }
+        rx_final_size[frame.stream_id] = end_offset;
+      }
+      if (end_offset > state.max_offset) state.max_offset = end_offset;
       // RFC 9000 section 4.5: stream data beyond MAX_STREAM_DATA or connection
       // MAX_DATA is a FLOW_CONTROL_ERROR.
       if (end_offset > state.rx_limit) {
@@ -2251,7 +2345,10 @@ struct QuicConnection::Impl {
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
     const std::int64_t ts = send_timestamp(now_ms);
-    for (const QuicFrame* frame : included) record_cid_frame(*frame, pn, ts);
+    for (const QuicFrame* frame : included) {
+      record_cid_frame(*frame, pn, ts);
+      record_stream_control_frame(*frame, pn, ts);
+    }
     if (ecn_active) sent_pn_ecn[pn] = QuicEcnCodepoint::kEct0;
     if (sent_pn_ecn.size() > 4096U) {
       const std::uint64_t cutoff = pn > 4096U ? pn - 4096U : 0U;
@@ -2405,6 +2502,68 @@ struct QuicConnection::Impl {
     queue_issue_new_cid(options.scid.size());
     return {};
   }
+
+  // RFC 9000 section 3.5 / 19.4: peer aborted its send side of `sid`.
+  Result<void> handle_reset_stream(const QuicFrame& frame) {
+    const std::uint64_t sid = frame.stream_id;
+    if (!has_recv_direction(sid)) {
+      return Error(ErrorCode::kInvalidState,
+                   "QUIC: STREAM_STATE_ERROR on RESET_STREAM");
+    }
+    const std::uint64_t error_code = frame.value;
+    const std::uint64_t final_size = frame.offset;
+    auto existing = rx_reset.find(sid);
+    if (existing != rx_reset.end()) {
+      if (existing->second.final_size != final_size) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: FINAL_SIZE_ERROR on RESET_STREAM");
+      }
+      return {};  // idempotent retransmission
+    }
+    auto fin_it = rx_final_size.find(sid);
+    if (fin_it != rx_final_size.end() && fin_it->second != final_size) {
+      return Error(ErrorCode::kInvalidState,
+                   "QUIC: FINAL_SIZE_ERROR on RESET_STREAM");
+    }
+    StreamRx& state = get_rx(sid);
+    if (state.max_offset > final_size) {
+      return Error(ErrorCode::kInvalidState,
+                   "QUIC: FINAL_SIZE_ERROR on RESET_STREAM");
+    }
+    rx_final_size[sid] = final_size;
+    rx_reset[sid] = StreamAbort{true, error_code, final_size};
+    // Bytes received before the reset stay available through read_stream().
+    return {};
+  }
+
+  // RFC 9000 section 3.5 / 19.5: peer asked us to stop sending on `sid`.
+  Result<void> handle_stop_sending(const QuicFrame& frame) {
+    const std::uint64_t sid = frame.stream_id;
+    if (!has_send_direction(sid)) {
+      return Error(ErrorCode::kInvalidState,
+                   "QUIC: STREAM_STATE_ERROR on STOP_SENDING");
+    }
+    const std::uint64_t error_code = frame.value;
+    if (rx_stop_sending.find(sid) != rx_stop_sending.end()) {
+      return {};  // idempotent retransmission
+    }
+    rx_stop_sending[sid] = error_code;
+    pending_stream.erase(sid);
+    // RFC 9000 section 3.5: reply with RESET_STREAM for our send side unless
+    // it was already reset. The queued frame is emitted by take_control().
+    if (tx_reset.count(sid) == 0U) {
+      const std::uint64_t final_size =
+          tx.count(sid) != 0U ? tx[sid].offset : 0U;
+      tx_reset[sid] = StreamAbort{true, error_code, final_size};
+      QuicFrame reset;
+      reset.type = static_cast<std::uint64_t>(QuicFrameType::kResetStream);
+      reset.stream_id = sid;
+      reset.value = error_code;
+      reset.offset = final_size;
+      pending_control.push_back(std::move(reset));
+    }
+    return {};
+  }
 };
 
 QuicConnection::QuicConnection() = default;
@@ -2439,6 +2598,11 @@ Result<std::vector<std::string>> QuicConnection::send_stream(
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
   auto& s = *impl_;
+  if (s.tx_reset.count(stream_id) != 0U ||
+      s.rx_stop_sending.count(stream_id) != 0U) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: stream send side is reset");
+  }
   const std::int64_t ts = s.effective_now(now_ms);
   s.note_activity(now_ms);
   std::vector<std::string> out;
@@ -2465,6 +2629,79 @@ Result<std::vector<std::string>> QuicConnection::send_stream(
     if (!flushed) return flushed.error();
   }
   return out;
+}
+
+Result<std::vector<std::string>> QuicConnection::reset_stream(
+    std::uint64_t stream_id, std::uint64_t error_code,
+    std::int64_t final_size, std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (!s.has_send_direction(stream_id)) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: STREAM_STATE_ERROR on RESET_STREAM");
+  }
+  const std::uint64_t sent_offset =
+      s.tx.count(stream_id) != 0U ? s.tx[stream_id].offset : 0U;
+  std::uint64_t resolved_final = sent_offset;
+  if (final_size >= 0) {
+    resolved_final = static_cast<std::uint64_t>(final_size);
+    if (resolved_final < sent_offset) {
+      return Error(ErrorCode::kInvalidArgument,
+                   "QUIC: RESET_STREAM final size below sent offset");
+    }
+  }
+  auto existing = s.tx_reset.find(stream_id);
+  if (existing != s.tx_reset.end()) {
+    if (existing->second.error_code == error_code &&
+        existing->second.final_size == resolved_final) {
+      return std::vector<std::string>{};  // idempotent
+    }
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: conflicting RESET_STREAM for stream");
+  }
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  s.tx_reset[stream_id] = Impl::StreamAbort{true, error_code, resolved_final};
+  s.pending_stream.erase(stream_id);
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kResetStream);
+  frame.stream_id = stream_id;
+  frame.value = error_code;
+  frame.offset = resolved_final;
+  auto emitted = s.emit_frame(frame, true, ts);
+  if (!emitted) return emitted.error();
+  return emitted.value();
+}
+
+Result<std::vector<std::string>> QuicConnection::stop_sending(
+    std::uint64_t stream_id, std::uint64_t error_code,
+    std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (!s.has_recv_direction(stream_id)) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: STREAM_STATE_ERROR on STOP_SENDING");
+  }
+  auto existing = s.tx_stop_sending.find(stream_id);
+  if (existing != s.tx_stop_sending.end()) {
+    if (existing->second == error_code) return std::vector<std::string>{};
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: conflicting STOP_SENDING for stream");
+  }
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  s.tx_stop_sending[stream_id] = error_code;
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kStopSending);
+  frame.stream_id = stream_id;
+  frame.value = error_code;
+  auto emitted = s.emit_frame(frame, true, ts);
+  if (!emitted) return emitted.error();
+  return emitted.value();
 }
 
 Result<std::size_t> QuicConnection::receive_packet(
@@ -2597,15 +2834,26 @@ Result<QuicStreamData> QuicConnection::read_stream(std::uint64_t stream_id) {
   QuicStreamData result;
   result.stream_id = stream_id;
   result.fin = state.fin;
+  auto reset_it = impl_->rx_reset.find(stream_id);
+  if (reset_it != impl_->rx_reset.end()) {
+    result.reset = true;
+    result.reset_error_code = reset_it->second.error_code;
+    result.fin = true;
+  }
   while (state.bytes.count(state.read_cursor) != 0U) {
     result.data.push_back(state.bytes[state.read_cursor]);
     state.bytes.erase(state.read_cursor);
     ++state.read_cursor;
   }
+  if (result.reset) {
+    // Bytes beyond a gap can never arrive after RESET_STREAM; drop them so
+    // the receive side completes once all contiguous bytes are consumed.
+    state.bytes.clear();
+  }
   const std::size_t n = result.data.size();
   state.consumed += n;
   impl_->bytes_consumed += n;
-  const bool stream_complete = state.fin && state.bytes.empty();
+  const bool stream_complete = result.fin && state.bytes.empty();
   impl_->update_flow_credit(stream_id, stream_complete ? nullptr : &state);
   if (stream_complete) impl_->rx.erase(it);
   return result;
@@ -2758,6 +3006,24 @@ Result<std::vector<std::string>> QuicConnection::retransmit(
     s.largest_sent_pn = std::max(s.largest_sent_pn, entry.packet_number);
     out.insert(out.end(), emitted.value().begin(), emitted.value().end());
     ++cid_retransmitted;
+  }
+  // RFC 9000 section 3.5 / 19.4 / 19.5: retransmit unacknowledged
+  // RESET_STREAM / STOP_SENDING frames on PTO backoff; duplicates are
+  // idempotent at the receiver.
+  std::size_t stream_ctrl_retransmitted = 0U;
+  for (auto& entry : s.unacked_stream_frames) {
+    if (stream_ctrl_retransmitted >= 8U) break;
+    const std::int64_t backoff =
+        s.pto_ms * (1LL << std::min(entry.retries, 4));
+    if (ts - entry.sent_at_ms < backoff) continue;
+    auto emitted = s.emit_frame(entry.frame, false, ts);
+    if (!emitted) return emitted.error();
+    entry.packet_number = s.next_pn - 1U;
+    entry.sent_at_ms = ts;
+    ++entry.retries;
+    s.largest_sent_pn = std::max(s.largest_sent_pn, entry.packet_number);
+    out.insert(out.end(), emitted.value().begin(), emitted.value().end());
+    ++stream_ctrl_retransmitted;
   }
   // RFC 9000 section 9.4: retransmit the active PATH_CHALLENGE on PTO backoff
   // until the peer's matching PATH_RESPONSE validates the path.
@@ -3251,6 +3517,42 @@ Result<std::optional<std::string>> QuicConnection::stateless_reset_for(
                                          triggering_packet.size() - 1U);
   if (!pkt) return pkt.error();
   return std::optional<std::string>(std::move(pkt).take());
+}
+
+bool QuicConnection::stream_reset_sent(std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->tx_reset.count(stream_id) != 0U;
+}
+
+bool QuicConnection::stream_reset_received(
+    std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->rx_reset.count(stream_id) != 0U;
+}
+
+std::uint64_t QuicConnection::stream_reset_error_code(
+    std::uint64_t stream_id) const noexcept {
+  if (!impl_) return 0U;
+  auto it = impl_->rx_reset.find(stream_id);
+  return it != impl_->rx_reset.end() ? it->second.error_code : 0U;
+}
+
+bool QuicConnection::stop_sending_sent(std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->tx_stop_sending.count(stream_id) != 0U;
+}
+
+bool QuicConnection::stop_sending_received(
+    std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->rx_stop_sending.count(stream_id) != 0U;
+}
+
+std::uint64_t QuicConnection::stop_sending_error_code(
+    std::uint64_t stream_id) const noexcept {
+  if (!impl_) return 0U;
+  auto it = impl_->rx_stop_sending.find(stream_id);
+  return it != impl_->rx_stop_sending.end() ? it->second : 0U;
+}
+
+std::size_t QuicConnection::pending_stream_control_frames() const noexcept {
+  return impl_ ? impl_->unacked_stream_frames.size() : 0U;
 }
 
 std::uint64_t QuicConnection::close_error_code() const noexcept {

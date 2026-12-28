@@ -379,6 +379,20 @@ std::vector<std::string> Http3TlsClient::local_connection_ids() const noexcept {
   return impl_ ? impl_->tls.local_connection_ids() : std::vector<std::string>{};
 }
 
+Result<std::vector<std::string>> Http3TlsClient::reset_stream(
+    std::uint64_t stream_id, std::uint64_t error_code,
+    std::int64_t final_size, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.reset_stream(stream_id, error_code, final_size, now_ms);
+}
+
+Result<std::vector<std::string>> Http3TlsClient::stop_sending(
+    std::uint64_t stream_id, std::uint64_t error_code,
+    std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.stop_sending(stream_id, error_code, now_ms);
+}
+
 QuicTlsSession& Http3TlsClient::transport() noexcept { return impl_->tls; }
 const QuicTlsSession& Http3TlsClient::transport() const noexcept {
   return impl_->tls;
@@ -557,6 +571,20 @@ std::vector<std::string> Http3TlsServer::peer_connection_ids() const noexcept {
 
 std::vector<std::string> Http3TlsServer::local_connection_ids() const noexcept {
   return impl_ ? impl_->tls.local_connection_ids() : std::vector<std::string>{};
+}
+
+Result<std::vector<std::string>> Http3TlsServer::reset_stream(
+    std::uint64_t stream_id, std::uint64_t error_code,
+    std::int64_t final_size, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.reset_stream(stream_id, error_code, final_size, now_ms);
+}
+
+Result<std::vector<std::string>> Http3TlsServer::stop_sending(
+    std::uint64_t stream_id, std::uint64_t error_code,
+    std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.stop_sending(stream_id, error_code, now_ms);
 }
 
 QuicTlsSession& Http3TlsServer::transport() noexcept { return impl_->tls; }

@@ -58,6 +58,11 @@
 // stateless_reset_for() builds a reset packet from the local token for a
 // triggering short-header packet, and quic_derive_stateless_reset_token()
 // derives HMAC-SHA-256 based tokens from a static key and connection ID.
+// RFC 9000 section 3.5/19.4/19.5 stream abort: reset_stream() / stop_sending()
+// send RESET_STREAM / STOP_SENDING (PTO-retransmitted until acknowledged),
+// received RESET_STREAM validates the stream's final size (FINAL_SIZE_ERROR on
+// conflict) and is surfaced through read_stream() and stream_reset_received(),
+// and receiving STOP_SENDING queues a RESET_STREAM response for the send side.
 
 #include <cstddef>
 #include <cstdint>
@@ -406,6 +411,10 @@ struct QuicStreamData {
   std::uint64_t stream_id = 0;
   std::string data;
   bool fin = false;
+  // RFC 9000 section 3.5: set when the peer aborted this stream with
+  // RESET_STREAM; `data` holds bytes received before the reset.
+  bool reset = false;
+  std::uint64_t reset_error_code = 0U;
 };
 
 // A caller-driven single-encryption-level QUIC connection. One instance
@@ -431,6 +440,36 @@ class QuicConnection final {
   foundation::Result<std::vector<std::string>> send_stream(
       std::uint64_t stream_id, std::string_view data, bool fin = false,
       std::int64_t now_ms = -1);
+
+  // RFC 9000 section 19.4: aborts sending on `stream_id` with a RESET_STREAM
+  // frame (error_code, final_size). `final_size < 0` uses the highest offset
+  // already sent on the stream; an explicit final size smaller than bytes
+  // already sent is rejected. Queued unsent data is discarded, further
+  // send_stream() calls on the stream fail, and the returned protected
+  // datagram is retransmitted on PTO until acknowledged.
+  foundation::Result<std::vector<std::string>> reset_stream(
+      std::uint64_t stream_id, std::uint64_t error_code,
+      std::int64_t final_size = -1, std::int64_t now_ms = -1);
+
+  // RFC 9000 section 19.5: asks the peer to stop sending on `stream_id` with
+  // STOP_SENDING(error_code). The returned protected datagram is retransmitted
+  // on PTO until acknowledged; receiving STOP_SENDING from the peer makes this
+  // endpoint queue a RESET_STREAM for its send side (take_control()).
+  foundation::Result<std::vector<std::string>> stop_sending(
+      std::uint64_t stream_id, std::uint64_t error_code,
+      std::int64_t now_ms = -1);
+
+  // RFC 9000 section 3.5/19.4/19.5 stream abort state queries.
+  bool stream_reset_sent(std::uint64_t stream_id) const noexcept;
+  bool stream_reset_received(std::uint64_t stream_id) const noexcept;
+  // Application error code from a received RESET_STREAM (0 when none).
+  std::uint64_t stream_reset_error_code(std::uint64_t stream_id) const noexcept;
+  bool stop_sending_sent(std::uint64_t stream_id) const noexcept;
+  bool stop_sending_received(std::uint64_t stream_id) const noexcept;
+  // Application error code from a received STOP_SENDING (0 when none).
+  std::uint64_t stop_sending_error_code(std::uint64_t stream_id) const noexcept;
+  // Unacknowledged RESET_STREAM / STOP_SENDING frames tracked for PTO.
+  std::size_t pending_stream_control_frames() const noexcept;
 
   // Feeds one protected datagram, decrypting it and processing its frames.
   // Returns the number of frames processed. Queued STREAM data unblocked by

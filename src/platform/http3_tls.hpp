@@ -129,6 +129,14 @@ class Http3TlsClient final {
   std::vector<std::string> peer_connection_ids() const noexcept;
   std::vector<std::string> local_connection_ids() const noexcept;
 
+  // RFC 9000 section 19.4/19.5 stream abort forwarded to the 1-RTT transport.
+  foundation::Result<std::vector<std::string>> reset_stream(
+      std::uint64_t stream_id, std::uint64_t error_code,
+      std::int64_t final_size = -1, std::int64_t now_ms = -1);
+  foundation::Result<std::vector<std::string>> stop_sending(
+      std::uint64_t stream_id, std::uint64_t error_code,
+      std::int64_t now_ms = -1);
+
   // Direct access to the underlying TLS / QUIC session (ALPN, peer certificate
   // fingerprint, transport parameters, congestion stats via 1-RTT options).
   QuicTlsSession& transport() noexcept;
@@ -203,6 +211,14 @@ class Http3TlsServer final {
   std::uint64_t current_peer_dcid_sequence() const noexcept;
   std::vector<std::string> peer_connection_ids() const noexcept;
   std::vector<std::string> local_connection_ids() const noexcept;
+
+  // RFC 9000 section 19.4/19.5 stream abort forwarded to the 1-RTT transport.
+  foundation::Result<std::vector<std::string>> reset_stream(
+      std::uint64_t stream_id, std::uint64_t error_code,
+      std::int64_t final_size = -1, std::int64_t now_ms = -1);
+  foundation::Result<std::vector<std::string>> stop_sending(
+      std::uint64_t stream_id, std::uint64_t error_code,
+      std::int64_t now_ms = -1);
 
   QuicTlsSession& transport() noexcept;
   const QuicTlsSession& transport() const noexcept;

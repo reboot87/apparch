@@ -2722,6 +2722,95 @@ std::vector<std::uint64_t> QuicTlsSession::inbound_streams() const noexcept {
   return impl_->engine.one_rtt->inbound_streams();
 }
 
+foundation::Result<std::vector<std::string>> QuicTlsSession::reset_stream(
+    std::uint64_t stream_id, std::uint64_t error_code,
+    std::int64_t final_size, std::int64_t now_ms) {
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (!eng.connected_flag) {
+    return Error(ErrorCode::kInvalidState, "QUIC TLS handshake is not complete");
+  }
+  if (!eng.one_rtt) {
+    auto r = eng.setup_one_rtt_if_ready();
+    if (!r.ok()) return r.error();
+    if (!eng.one_rtt) {
+      return Error(ErrorCode::kInvalidState,
+                   "1-RTT keys or transport parameters not ready");
+    }
+  }
+  auto out = eng.one_rtt->reset_stream(stream_id, error_code, final_size,
+                                       now_ms);
+  if (!out.ok()) return out.error();
+  auto list = std::move(out).take();
+  eng.drain_one_rtt_aux(&list);
+  return eng.finish_datagrams(std::move(list));
+}
+
+foundation::Result<std::vector<std::string>> QuicTlsSession::stop_sending(
+    std::uint64_t stream_id, std::uint64_t error_code,
+    std::int64_t now_ms) {
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (!eng.connected_flag) {
+    return Error(ErrorCode::kInvalidState, "QUIC TLS handshake is not complete");
+  }
+  if (!eng.one_rtt) {
+    auto r = eng.setup_one_rtt_if_ready();
+    if (!r.ok()) return r.error();
+    if (!eng.one_rtt) {
+      return Error(ErrorCode::kInvalidState,
+                   "1-RTT keys or transport parameters not ready");
+    }
+  }
+  auto out = eng.one_rtt->stop_sending(stream_id, error_code, now_ms);
+  if (!out.ok()) return out.error();
+  auto list = std::move(out).take();
+  eng.drain_one_rtt_aux(&list);
+  return eng.finish_datagrams(std::move(list));
+}
+
+bool QuicTlsSession::stream_reset_sent(std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->engine.one_rtt &&
+         impl_->engine.one_rtt->stream_reset_sent(stream_id);
+}
+
+bool QuicTlsSession::stream_reset_received(
+    std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->engine.one_rtt &&
+         impl_->engine.one_rtt->stream_reset_received(stream_id);
+}
+
+std::uint64_t QuicTlsSession::stream_reset_error_code(
+    std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->engine.one_rtt
+             ? impl_->engine.one_rtt->stream_reset_error_code(stream_id)
+             : 0U;
+}
+
+bool QuicTlsSession::stop_sending_sent(std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->engine.one_rtt &&
+         impl_->engine.one_rtt->stop_sending_sent(stream_id);
+}
+
+bool QuicTlsSession::stop_sending_received(
+    std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->engine.one_rtt &&
+         impl_->engine.one_rtt->stop_sending_received(stream_id);
+}
+
+std::uint64_t QuicTlsSession::stop_sending_error_code(
+    std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->engine.one_rtt
+             ? impl_->engine.one_rtt->stop_sending_error_code(stream_id)
+             : 0U;
+}
+
+std::size_t QuicTlsSession::pending_stream_control_frames() const noexcept {
+  return impl_ && impl_->engine.one_rtt
+             ? impl_->engine.one_rtt->pending_stream_control_frames()
+             : 0U;
+}
+
 foundation::Result<std::vector<std::string>> QuicTlsSession::take_aux_datagrams() {
   if (!impl_) return std::vector<std::string>{};
   std::vector<std::string> out;
