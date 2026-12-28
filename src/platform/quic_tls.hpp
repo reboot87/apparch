@@ -191,6 +191,15 @@ struct QuicTlsOptions {
   // Servers advertise their token in transport parameter 0x02.
   std::string stateless_reset_key;
   std::string stateless_reset_token;
+  // RFC 9000 section 8.2.1 / 19.7 address validation tokens. Server:
+  // `address_token_key` is the shared HMAC secret for tokens issued in
+  // NEW_TOKEN frames and accepted in subsequent Initial packets (random per
+  // session when empty); `issue_new_token` emits one NEW_TOKEN frame once
+  // 1-RTT is ready. Client: `initial_token` is included in Initial packets
+  // (typically a token previously received via take_new_tokens()).
+  std::string address_token_key;
+  bool issue_new_token = false;
+  std::string initial_token;
 };
 
 // Caller-driven TLS 1.3 + QUIC handshake and 1-RTT stream session.
@@ -248,6 +257,15 @@ class QuicTlsSession final {
   bool stop_sending_received(std::uint64_t stream_id) const noexcept;
   std::uint64_t stop_sending_error_code(std::uint64_t stream_id) const noexcept;
   std::size_t pending_stream_control_frames() const noexcept;
+
+  // RFC 9000 section 4.6 / 19.6: raise local stream-count limits on 1-RTT.
+  foundation::Result<std::vector<std::string>> increase_max_streams(
+      std::uint64_t bidi_limit, std::uint64_t uni_limit,
+      std::int64_t now_ms = -1);
+  // RFC 9000 section 19.7: NEW_TOKEN frame payloads received from the peer.
+  std::vector<std::string> take_new_tokens();
+  // Server's address validation token issued after handshake (empty if none).
+  std::string issued_new_token() const noexcept;
 
   // Drains pending 1-RTT ACK, flow-control (MAX_DATA/MAX_STREAM_DATA) and
   // STREAM packets flushed internally (e.g. queued data unblocked by a received

@@ -1184,3 +1184,48 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS forwards RESET_STREAM and STOP_SENDING")
   APPARCH_CHECK_EQ(server.transport().stream_reset_error_code(8U),
                    std::uint64_t(44U));
 }
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS forwards MAX_STREAMS and NEW_TOKEN") {
+  if (!quic_tls_available()) return;
+  const std::string key = "h3-address-token-key";
+  auto server_opts = make_server_options();
+  server_opts.address_token_key = key;
+  server_opts.issue_new_token = true;
+  server_opts.transport_parameters.initial_max_streams_bidi = 1U;
+  auto cr = QuicTlsSession::create(make_client_options(false));
+  auto sr = QuicTlsSession::create(server_opts);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client_r = Http3TlsClient::create(std::move(cr).take());
+  auto server_r = Http3TlsServer::create(std::move(sr).take());
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+  std::int64_t now = 6000;
+  APPARCH_CHECK(!client.increase_max_streams(2U, 2U, now).ok());
+  auto c0 = client.start(now);
+  APPARCH_CHECK(c0.ok());
+  if (!c0.ok()) return;
+  APPARCH_CHECK(pump_http3_handshake(now, client, server,
+                                     std::move(c0).take(), {}));
+  APPARCH_CHECK(client.connected() && server.connected());
+  APPARCH_CHECK_EQ(server.issued_new_token(),
+                   server.transport().issued_new_token());
+  const std::string token = server.issued_new_token();
+  APPARCH_CHECK_EQ(token.size(), std::size_t(40U));
+  auto tokens = client.take_new_tokens();
+  bool saw = false;
+  for (const auto& t : tokens) {
+    if (t == token) saw = true;
+  }
+  APPARCH_CHECK(saw);
+
+  APPARCH_CHECK(client.transport().send_stream(0U, "s0", true, now + 10).ok());
+  APPARCH_CHECK(!client.transport().send_stream(4U, "s4", true, now + 15).ok());
+  auto raised = server.increase_max_streams(2U, 16U, now + 20);
+  APPARCH_CHECK(raised.ok());
+  std::vector<std::string> ignored;
+  deliver_into(client, raised.value(), now + 25, &ignored);
+  APPARCH_CHECK(client.transport().send_stream(4U, "s4", true, now + 30).ok());
+}

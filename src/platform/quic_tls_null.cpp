@@ -127,6 +127,19 @@ std::size_t QuicTlsSession::pending_stream_control_frames() const noexcept {
   return 0U;
 }
 
+foundation::Result<std::vector<std::string>> QuicTlsSession::increase_max_streams(
+    std::uint64_t bidi_limit, std::uint64_t uni_limit, std::int64_t now_ms) {
+  (void)bidi_limit;
+  (void)uni_limit;
+  (void)now_ms;
+  return foundation::Error(foundation::ErrorCode::kNotConfigured,
+                           "QUIC TLS 1.3 is not available");
+}
+
+std::vector<std::string> QuicTlsSession::take_new_tokens() { return {}; }
+
+std::string QuicTlsSession::issued_new_token() const noexcept { return {}; }
+
 foundation::Result<std::vector<std::string>> QuicTlsSession::take_aux_datagrams() {
   return std::vector<std::string>{};
 }

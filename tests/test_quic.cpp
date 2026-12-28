@@ -61,7 +61,10 @@ using apparch::platform::quic_protect;
 using apparch::platform::quic_protect_packet;
 using apparch::platform::quic_unprotect;
 using apparch::platform::quic_unprotect_packet;
+using apparch::platform::kQuicAddressTokenLifetimeMs;
 using apparch::platform::quic_derive_stateless_reset_token;
+using apparch::platform::quic_generate_address_token;
+using apparch::platform::quic_verify_address_token;
 using apparch::platform::quic_encode_stateless_reset;
 using apparch::platform::quic_is_stateless_reset;
 
@@ -2977,4 +2980,159 @@ APPARCH_TEST_CASE("QUIC RESET_STREAM / STOP_SENDING abort semantics and final si
   APPARCH_CHECK(!pto_client.reset_stream(3U, 0U, 0U, 1300).ok());
   APPARCH_CHECK(!pto_client.stop_sending(3U, 1U, 1300).ok());
   APPARCH_CHECK(pto_client.stop_sending(7U, 5U, 1300).ok());
+}
+
+APPARCH_TEST_CASE("QUIC MAX_STREAMS / STREAMS_BLOCKED and NEW_TOKEN frames") {
+  const QuicKeys c2s = make_keys(20);
+  const QuicKeys s2c = make_keys(40);
+  const auto decode_frames = [](const QuicKeys& keys, std::string_view pkt)
+      -> apparch::foundation::Result<std::vector<QuicFrame>> {
+    auto un = quic_unprotect(keys, pkt, 11U, 0U);
+    if (!un.ok()) return un.error();
+    auto frames = quic_decode_frames(un.value().payload);
+    if (!frames.ok()) return frames.error();
+    std::vector<QuicFrame> filtered;
+    for (const auto& f : frames.value()) {
+      if (f.type != static_cast<std::uint64_t>(QuicFrameType::kPadding)) {
+        filtered.push_back(f);
+      }
+    }
+    return apparch::foundation::Result<std::vector<QuicFrame>>(
+        std::move(filtered));
+  };
+
+  const auto kMaxStreams =
+      static_cast<std::uint64_t>(QuicFrameType::kMaxStreams);
+  const auto kStreamsBlocked =
+      static_cast<std::uint64_t>(QuicFrameType::kStreamsBlocked);
+  const auto kNewToken =
+      static_cast<std::uint64_t>(QuicFrameType::kNewToken);
+
+  auto copts = make_peer_options(true, c2s, s2c);
+  copts.peer_max_streams_bidi = 2U;
+  copts.peer_max_streams_uni = 1U;
+  copts.max_streams_bidi = 2U;
+  copts.max_streams_uni = 1U;
+  auto sopts = make_peer_options(false, c2s, s2c);
+  sopts.peer_max_streams_bidi = 16U;
+  sopts.peer_max_streams_uni = 16U;
+  sopts.max_streams_bidi = 2U;
+  sopts.max_streams_uni = 1U;
+  auto cr = QuicConnection::create(copts);
+  auto sr = QuicConnection::create(sopts);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+
+  // Two client-initiated bidi streams (IDs 0 and 4) fit the peer limit of 2;
+  // opening stream 8 emits STREAMS_BLOCKED(0x16, 2) and fails cleanly.
+  APPARCH_CHECK(client.send_stream(0U, "a", true, 1000).ok());
+  APPARCH_CHECK(client.send_stream(4U, "b", true, 1005).ok());
+  APPARCH_CHECK(!client.send_stream(8U, "c", true, 1010).ok());
+  APPARCH_CHECK_EQ(client.flow_stats().streams_blocked_sent, std::uint64_t(1U));
+  auto blocked = client.take_control(1012);
+  APPARCH_CHECK(blocked.ok());
+  APPARCH_CHECK(blocked.value().has_value());
+  if (blocked.ok() && blocked.value().has_value()) {
+    auto bf = decode_frames(c2s, blocked.value().value());
+    APPARCH_CHECK(bf.ok());
+    if (bf.ok()) {
+      APPARCH_CHECK_EQ(bf.value().size(), 1U);
+      APPARCH_CHECK_EQ(bf.value().front().type, kStreamsBlocked);
+      APPARCH_CHECK_EQ(bf.value().front().value, std::uint64_t(2U));
+    }
+    APPARCH_CHECK(server.receive_packet(blocked.value().value(), 1015).ok());
+    APPARCH_CHECK_EQ(server.flow_stats().streams_blocked_received,
+                     std::uint64_t(1U));
+  }
+  // Duplicate blocked attempt does not queue a second STREAMS_BLOCKED frame.
+  APPARCH_CHECK(!client.send_stream(8U, "c", true, 1020).ok());
+  APPARCH_CHECK_EQ(client.flow_stats().streams_blocked_sent, std::uint64_t(1U));
+
+  // Server raises its advertised limits via MAX_STREAMS (0x12 bidi, 0x13 uni).
+  APPARCH_CHECK(!server.increase_max_streams(1U, 1U, 1025).ok());
+  auto raised = server.increase_max_streams(4U, 3U, 1030);
+  APPARCH_CHECK(raised.ok());
+  int bidi_updates = 0;
+  int uni_updates = 0;
+  for (const auto& pkt : raised.value()) {
+    auto mf = decode_frames(s2c, pkt);
+    APPARCH_CHECK(mf.ok());
+    if (mf.ok()) {
+      for (const auto& f : mf.value()) {
+        if (f.type == kMaxStreams) {
+          APPARCH_CHECK_EQ(f.value, std::uint64_t(4U));
+          ++bidi_updates;
+        } else if (f.type == kMaxStreams + 1U) {
+          APPARCH_CHECK_EQ(f.value, std::uint64_t(3U));
+          ++uni_updates;
+        }
+      }
+    }
+    APPARCH_CHECK(client.receive_packet(pkt, 1035).ok());
+  }
+  APPARCH_CHECK_EQ(bidi_updates, 1);
+  APPARCH_CHECK_EQ(uni_updates, 1);
+  APPARCH_CHECK_EQ(client.peer_max_streams(true), std::uint64_t(4U));
+  APPARCH_CHECK_EQ(client.peer_max_streams(false), std::uint64_t(3U));
+  APPARCH_CHECK_EQ(server.local_max_streams(true), std::uint64_t(4U));
+  APPARCH_CHECK(client.send_stream(8U, "c", true, 1040).ok());
+  APPARCH_CHECK(!client.send_stream(16U, "d", true, 1045).ok());
+  // Uni streams opened locally respect the peer uni limit (3 -> IDs 2,6,10).
+  APPARCH_CHECK(client.send_stream(2U, "u0", false, 1046).ok());
+  APPARCH_CHECK(client.send_stream(6U, "u1", false, 1047).ok());
+  APPARCH_CHECK(client.send_stream(10U, "u2", false, 1048).ok());
+  APPARCH_CHECK(!client.send_stream(14U, "u3", false, 1049).ok());
+
+  // Peer-initiated streams beyond our local limit are STREAM_STATE_ERROR.
+  // A fresh sender (same keys) avoids the local final-size/FIN state above.
+  auto peer_opts = copts;
+  peer_opts.peer_max_streams_bidi = 16U;
+  peer_opts.peer_max_streams_uni = 16U;
+  auto peer_cr = QuicConnection::create(peer_opts);
+  APPARCH_CHECK(peer_cr.ok());
+  if (!peer_cr.ok()) return;
+  auto peer = std::move(peer_cr).take();
+  auto sent_ok = peer.send_stream(4U, "ok", true, 1050);
+  APPARCH_CHECK(sent_ok.ok());
+  APPARCH_CHECK(server.receive_packet(sent_ok.value().front(), 1055).ok());
+  auto sent_over = peer.send_stream(16U, "over-limit", true, 1060);
+  APPARCH_CHECK(sent_over.ok());
+  APPARCH_CHECK(!server.receive_packet(sent_over.value().front(), 1065).ok());
+
+  // NEW_TOKEN codec: HMAC-authenticated, expiring and bound to a shared key.
+  const std::string key = "shared-address-key-0123456789";
+  const std::string token = quic_generate_address_token(key, 500000);
+  APPARCH_CHECK_EQ(token.size(), std::size_t(40U));
+  APPARCH_CHECK(quic_verify_address_token(key, token, 500000));
+  APPARCH_CHECK(quic_verify_address_token(
+      key, token, 500000 + kQuicAddressTokenLifetimeMs - 1));
+  APPARCH_CHECK(!quic_verify_address_token(
+      key, token, 500000 + kQuicAddressTokenLifetimeMs + 1));
+  APPARCH_CHECK(!quic_verify_address_token("wrong-key", token, 500000));
+  APPARCH_CHECK(!quic_verify_address_token(key, token.substr(0, 39), 500000));
+  std::string tampered = token;
+  tampered[30] ^= 0x01;
+  APPARCH_CHECK(!quic_verify_address_token(key, tampered, 500000));
+  APPARCH_CHECK(!quic_verify_address_token(key, token, 400000));
+
+  // NEW_TOKEN frame emission / reception over a 1-RTT connection.
+  APPARCH_CHECK(!server.issue_new_token("").ok());
+  auto emitted = server.issue_new_token(token);
+  APPARCH_CHECK(emitted.ok());
+  if (emitted.ok()) {
+    auto nf = decode_frames(s2c, emitted.value());
+    APPARCH_CHECK(nf.ok());
+    if (nf.ok()) {
+      APPARCH_CHECK_EQ(nf.value().size(), 1U);
+      APPARCH_CHECK_EQ(nf.value().front().type, kNewToken);
+      APPARCH_CHECK_EQ(nf.value().front().data, token);
+    }
+    APPARCH_CHECK(client.receive_packet(emitted.value(), 1070).ok());
+    auto got = client.take_new_tokens();
+    APPARCH_CHECK_EQ(got.size(), std::size_t(1U));
+    if (got.size() == 1U) APPARCH_CHECK_EQ(got.front(), token);
+    APPARCH_CHECK(client.take_new_tokens().empty());
+  }
 }

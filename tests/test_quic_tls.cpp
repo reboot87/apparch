@@ -2137,3 +2137,105 @@ APPARCH_TEST_CASE("QuicTlsSession RESET_STREAM and STOP_SENDING end-to-end") {
   APPARCH_CHECK_EQ(client.pending_stream_control_frames(), std::size_t(0U));
   APPARCH_CHECK_EQ(server.pending_stream_control_frames(), std::size_t(0U));
 }
+
+APPARCH_TEST_CASE(
+    "QuicTlsSession stream-count flow control and NEW_TOKEN address validation") {
+  if (!quic_tls_available()) return;
+  const std::string key = "h3-address-token-key-0123456789";
+  auto server_opts = make_server_options();
+  server_opts.address_token_key = key;
+  server_opts.issue_new_token = true;
+  server_opts.require_address_validation = true;
+  server_opts.transport_parameters.initial_max_streams_bidi = 1U;
+  server_opts.transport_parameters.initial_max_streams_uni = 1U;
+  auto client_opts = make_client_options();
+  const std::string initial_token = quic_generate_address_token(key, 1000);
+  client_opts.initial_token = initial_token;
+
+  auto cr = QuicTlsSession::create(client_opts);
+  auto sr = QuicTlsSession::create(server_opts);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+  // No Retry is needed when the Initial carries a valid NEW_TOKEN.
+  APPARCH_CHECK(pump_handshake(client, server, 1000));
+  APPARCH_CHECK(client.connected() && server.connected());
+  APPARCH_CHECK(!client.retry_used());
+  const std::string issued = server.issued_new_token();
+  APPARCH_CHECK_EQ(issued.size(), std::size_t(40U));
+  APPARCH_CHECK(quic_verify_address_token(key, issued, 2000));
+  auto tokens = client.take_new_tokens();
+  bool saw_issued = false;
+  for (const auto& t : tokens) {
+    if (t == issued) saw_issued = true;
+  }
+  APPARCH_CHECK(saw_issued);
+  APPARCH_CHECK(client.take_new_tokens().empty());
+
+  // Client TP allows 1 bidi stream; opening stream 4 triggers STREAMS_BLOCKED.
+  APPARCH_CHECK(client.send_stream(0U, "first", true, 2000).ok());
+  APPARCH_CHECK(!client.send_stream(4U, "blocked", true, 2010).ok());
+  auto pump = [&](std::vector<std::string> to_server,
+                  std::vector<std::string> to_client, std::int64_t now) {
+    for (int i = 0; i < 8; ++i) {
+      bool ok = true;
+      std::vector<std::string> next_to_server;
+      std::vector<std::string> next_to_client;
+      deliver_all(client, to_client, now, &next_to_server, &ok);
+      deliver_all(server, to_server, now, &next_to_client, &ok);
+      APPARCH_CHECK(ok);
+      auto ca = client.take_aux_datagrams();
+      auto sa = server.take_aux_datagrams();
+      if (ca.ok()) {
+        for (auto& p : ca.value()) next_to_server.push_back(std::move(p));
+      }
+      if (sa.ok()) {
+        for (auto& p : sa.value()) next_to_client.push_back(std::move(p));
+      }
+      to_server = std::move(next_to_server);
+      to_client = std::move(next_to_client);
+      if (to_server.empty() && to_client.empty()) break;
+      now += 5;
+    }
+  };
+  pump({}, {}, 2015);  // flush the queued STREAMS_BLOCKED frame
+  APPARCH_CHECK(server.flow_stats().streams_blocked_received >= 1U);
+  auto raised = server.increase_max_streams(2U, 1U, 2020);
+  APPARCH_CHECK(raised.ok());
+  pump({}, std::move(raised).take(), 2025);
+  APPARCH_CHECK(client.send_stream(4U, "second", true, 2040).ok());
+
+  // A second client reuses the NEW_TOKEN on another server with the same key.
+  auto server2_opts = make_server_options();
+  server2_opts.address_token_key = key;
+  server2_opts.require_address_validation = true;
+  auto cr2 = QuicTlsSession::create(client_opts);
+  auto sr2 = QuicTlsSession::create(server2_opts);
+  APPARCH_CHECK(cr2.ok() && sr2.ok());
+  if (!cr2.ok() || !sr2.ok()) return;
+  auto client2 = std::move(cr2).take();
+  auto server2 = std::move(sr2).take();
+  APPARCH_CHECK(pump_handshake(client2, server2, 3000));
+  APPARCH_CHECK(client2.connected() && server2.connected());
+  APPARCH_CHECK(!client2.retry_used());
+
+  // An invalid token is rejected with INVALID_TOKEN per RFC 9000 section 8.1.2.
+  auto bad_opts = make_client_options();
+  bad_opts.initial_token = std::string(40U, 'X');
+  auto bad_cr = QuicTlsSession::create(bad_opts);
+  auto bad_sr = QuicTlsSession::create(server2_opts);
+  APPARCH_CHECK(bad_cr.ok() && bad_sr.ok());
+  if (!bad_cr.ok() || !bad_sr.ok()) return;
+  auto bad_client = std::move(bad_cr).take();
+  auto bad_server = std::move(bad_sr).take();
+  auto bad_start = bad_client.start(4000);
+  APPARCH_CHECK(bad_start.ok());
+  if (!bad_start.ok()) return;
+  bool ok = true;
+  std::vector<std::string> to_client;
+  deliver_all(bad_server, bad_start.value(), 4005, &to_client, &ok);
+  APPARCH_CHECK(ok);
+  APPARCH_CHECK(!to_client.empty());
+  APPARCH_CHECK(bad_server.closed());
+}

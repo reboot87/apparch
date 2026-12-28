@@ -393,6 +393,20 @@ Result<std::vector<std::string>> Http3TlsClient::stop_sending(
   return impl_->tls.stop_sending(stream_id, error_code, now_ms);
 }
 
+Result<std::vector<std::string>> Http3TlsClient::increase_max_streams(
+    std::uint64_t bidi_limit, std::uint64_t uni_limit, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.increase_max_streams(bidi_limit, uni_limit, now_ms);
+}
+
+std::vector<std::string> Http3TlsClient::take_new_tokens() {
+  return impl_ ? impl_->tls.take_new_tokens() : std::vector<std::string>{};
+}
+
+std::string Http3TlsClient::issued_new_token() const noexcept {
+  return impl_ ? impl_->tls.issued_new_token() : std::string{};
+}
+
 QuicTlsSession& Http3TlsClient::transport() noexcept { return impl_->tls; }
 const QuicTlsSession& Http3TlsClient::transport() const noexcept {
   return impl_->tls;
@@ -585,6 +599,20 @@ Result<std::vector<std::string>> Http3TlsServer::stop_sending(
     std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
   return impl_->tls.stop_sending(stream_id, error_code, now_ms);
+}
+
+Result<std::vector<std::string>> Http3TlsServer::increase_max_streams(
+    std::uint64_t bidi_limit, std::uint64_t uni_limit, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  return impl_->tls.increase_max_streams(bidi_limit, uni_limit, now_ms);
+}
+
+std::vector<std::string> Http3TlsServer::take_new_tokens() {
+  return impl_ ? impl_->tls.take_new_tokens() : std::vector<std::string>{};
+}
+
+std::string Http3TlsServer::issued_new_token() const noexcept {
+  return impl_ ? impl_->tls.issued_new_token() : std::string{};
 }
 
 QuicTlsSession& Http3TlsServer::transport() noexcept { return impl_->tls; }

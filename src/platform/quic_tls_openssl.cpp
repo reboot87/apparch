@@ -324,6 +324,9 @@ struct QuicTlsEngine {
   std::string local_reset_token;  // 16-byte Stateless Reset token for our SCID
   std::string retry_scid;     // server Retry SCID / client's expected retry_source_connection_id
   std::string retry_token;    // address validation token (server issued / client echoed)
+  std::string address_token_key;  // server HMAC secret for NEW_TOKEN / Initial tokens
+  std::string issued_new_token;   // server token emitted via NEW_TOKEN
+  std::vector<std::string> received_new_tokens;
   bool retry_used = false;    // Retry exchanged on this session
   bool server_packet_seen = false;  // client processed a server Initial/Handshake
 
@@ -1548,7 +1551,7 @@ struct QuicTlsEngine {
     return {};
   }
 
-  Result<void> setup_one_rtt_if_ready() {
+  Result<void> setup_one_rtt_if_ready(std::int64_t now_ms = -1) {
     if (one_rtt || peer_tp == std::nullopt || peer_scid.empty()) return {};
     if (one_rtt_read_secret.empty() || one_rtt_write_secret.empty()) return {};
     auto rkeys = derive_quic_keys(one_rtt_read_secret);
@@ -1578,6 +1581,10 @@ struct QuicTlsEngine {
         options.transport_parameters.initial_max_stream_data_bidi_remote;
     qo.max_stream_data_uni =
         options.transport_parameters.initial_max_stream_data_uni;
+    qo.peer_max_streams_bidi = peer_tp->initial_max_streams_bidi;
+    qo.peer_max_streams_uni = peer_tp->initial_max_streams_uni;
+    qo.max_streams_bidi = local_tp.initial_max_streams_bidi;
+    qo.max_streams_uni = local_tp.initial_max_streams_uni;
     qo.max_packet_payload = options.max_packet_payload;
     qo.max_datagram_frame_size = options.transport_parameters.max_datagram_frame_size;
     qo.peer_max_datagram_frame_size = peer_tp->max_datagram_frame_size;
@@ -1620,6 +1627,16 @@ struct QuicTlsEngine {
         if (issued.ok()) {
           pending_local_packets.push_back(std::move(issued).take());
         }
+      }
+    }
+    // RFC 9000 section 19.7: server issues one address validation token that
+    // the client can reuse in Initial packets of later connections.
+    if (options.is_server && options.issue_new_token && issued_new_token.empty()) {
+      issued_new_token = quic_generate_address_token(
+          address_token_key, effective_now(now_ms));
+      auto token_pkt = one_rtt->issue_new_token(issued_new_token);
+      if (token_pkt.ok()) {
+        pending_local_packets.push_back(std::move(token_pkt).take());
       }
     }
     return {};
@@ -2436,11 +2453,16 @@ struct QuicTlsEngine {
               }
               break;
             }
-            // A non-empty token that was not issued by this server cannot be
-            // validated; RFC 9000 section 8.1.2 forbids another Retry, so
-            // close with INVALID_TOKEN.
-            if (!retry_used ||
-                !foundation::constant_time_equal(env.token, retry_token)) {
+            // A non-empty token is either the Retry token from this handshake
+            // or a NEW_TOKEN address validation token signed by our key.
+            // RFC 9000 section 8.1.2 forbids another Retry, so anything else
+            // closes with INVALID_TOKEN.
+            const bool valid_retry =
+                retry_used &&
+                foundation::constant_time_equal(env.token, retry_token);
+            const bool valid_new_token = quic_verify_address_token(
+                address_token_key, env.token, effective_now(now_ms));
+            if (!valid_retry && !valid_new_token) {
               auto r = emit_initial_invalid_token_close(env, &out);
               if (!r.ok()) return r.error();
               return out;
@@ -2492,7 +2514,7 @@ struct QuicTlsEngine {
     auto e1 = emit_level(1U, &out, now_ms);
     if (!e1.ok()) return e1.error();
 
-    auto so = setup_one_rtt_if_ready();
+    auto so = setup_one_rtt_if_ready(effective_now(now_arg));
     if (!so.ok()) return so.error();
     if (one_rtt) {
       // 0-RTT state: seed early stream bytes / continue TX offsets or
@@ -2615,8 +2637,14 @@ foundation::Result<QuicTlsSession> QuicTlsSession::create(QuicTlsOptions options
     // RFC 9000 section 18.2: only servers advertise 0x02 for their SCID.
     eng.options.transport_parameters.stateless_reset_token =
         eng.local_reset_token;
+    if (eng.options.address_token_key.empty()) {
+      eng.address_token_key = random_cid(32U);
+    } else {
+      eng.address_token_key = eng.options.address_token_key;
+    }
   } else {
     eng.options.transport_parameters.stateless_reset_token.reset();
+    eng.retry_token = eng.options.initial_token;
   }
   eng.local_tp = eng.options.transport_parameters;
   eng.local_tp.initial_source_connection_id = eng.local_scid;
@@ -2816,6 +2844,44 @@ foundation::Result<std::vector<std::string>> QuicTlsSession::take_aux_datagrams(
   std::vector<std::string> out;
   impl_->engine.drain_one_rtt_aux(&out);
   return impl_->engine.finish_datagrams(std::move(out));
+}
+
+Result<std::vector<std::string>> QuicTlsSession::increase_max_streams(
+    std::uint64_t bidi_limit, std::uint64_t uni_limit, std::int64_t now_ms) {
+  if (!impl_) return invalid_error("session not created");
+  auto& eng = impl_->engine;
+  if (!eng.connected_flag) {
+    return Error(ErrorCode::kInvalidState, "QUIC TLS handshake is not complete");
+  }
+  if (!eng.one_rtt) {
+    auto r = eng.setup_one_rtt_if_ready();
+    if (!r.ok()) return r.error();
+    if (!eng.one_rtt) {
+      return Error(ErrorCode::kInvalidState,
+                   "1-RTT keys or transport parameters not ready");
+    }
+  }
+  auto out = eng.one_rtt->increase_max_streams(bidi_limit, uni_limit, now_ms);
+  if (!out.ok()) return out.error();
+  auto list = std::move(out).take();
+  eng.drain_one_rtt_aux(&list);
+  return eng.finish_datagrams(std::move(list));
+}
+
+std::vector<std::string> QuicTlsSession::take_new_tokens() {
+  if (!impl_) return {};
+  auto& eng = impl_->engine;
+  std::vector<std::string> out;
+  out.swap(eng.received_new_tokens);
+  if (eng.one_rtt) {
+    auto more = eng.one_rtt->take_new_tokens();
+    out.insert(out.end(), more.begin(), more.end());
+  }
+  return out;
+}
+
+std::string QuicTlsSession::issued_new_token() const noexcept {
+  return impl_ ? impl_->engine.issued_new_token : std::string{};
 }
 
 QuicCongestionStats QuicTlsSession::congestion_stats() const noexcept {

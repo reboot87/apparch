@@ -49,7 +49,8 @@
 //
 // Boundaries: `QuicConnection` itself does not run a TLS 1.3 handshake (use
 // `quic_tls.hpp` for TLS 1.3 over QUIC CRYPTO), no BBRv2, no multi-path
-// scheduling; stream-count limits (MAX_STREAMS) are decoded but not enforced.
+// scheduling; stream-count limits (MAX_STREAMS/STREAMS_BLOCKED) and NEW_TOKEN
+// address validation tokens are enforced and exchanged on 1-RTT.
 // NEW_/RETIRE_CONNECTION_ID frames are tracked for PTO retransmission until
 // acknowledged (or, for NEW_CONNECTION_ID, retired by the peer), and pending
 // PATH_CHALLENGE frames are re-sent on PTO backoff until PATH_RESPONSE arrives.
@@ -268,6 +269,16 @@ struct QuicVersionNegotiationPacket {
 foundation::Result<QuicVersionNegotiationPacket> quic_decode_version_negotiation(
     std::string_view packet);
 
+// RFC 9000 section 8.2.1 / 19.7: opaque address validation token carried in
+// Initial packets and NEW_TOKEN frames (8-byte big-endian issuance timestamp +
+// 16-byte random nonce + first 16 bytes of HMAC-SHA-256(key, first 24 bytes)).
+// Verification uses constant-time comparison and a 10-minute lifetime.
+constexpr std::int64_t kQuicAddressTokenLifetimeMs = 600000;
+std::string quic_generate_address_token(std::string_view key,
+                                        std::int64_t now_ms = -1);
+bool quic_verify_address_token(std::string_view key, std::string_view token,
+                               std::int64_t now_ms = -1) noexcept;
+
 // RFC 9000 section 10.3 Stateless Reset wire helpers. A Stateless Reset is a
 // short-header packet (fixed bit set) of at least 21 bytes whose last 16 bytes
 // are a Stateless Reset Token; the preceding bytes are unpredictable.
@@ -392,6 +403,15 @@ struct QuicConnectionOptions {
   // (from its transport parameters) used to detect a Stateless Reset.
   std::string stateless_reset_token;
   std::string peer_stateless_reset_token;
+  // RFC 9000 section 4.6 / 18.2 stream-count flow control (MAX_STREAMS /
+  // STREAMS_BLOCKED, RFC 9000 section 19.3/19.6). `peer_max_streams_*` are the
+  // peer's advertised limits on locally-initiated streams (updated by received
+  // MAX_STREAMS); `max_streams_*` are our own advertised limits enforced on
+  // peer-initiated streams. Values are counts of streams per direction.
+  std::uint64_t peer_max_streams_bidi = 16U;
+  std::uint64_t peer_max_streams_uni = 16U;
+  std::uint64_t max_streams_bidi = 16U;
+  std::uint64_t max_streams_uni = 16U;
 };
 
 // Read-only snapshot of RFC 9000 section 4 flow-control state.
@@ -405,6 +425,9 @@ struct QuicFlowControlStats {
   std::uint64_t max_data_updates_sent = 0;  // MAX_DATA frames queued (incl. retries excluded)
   std::uint64_t max_stream_data_updates_sent = 0;  // MAX_STREAM_DATA frames queued
   std::uint64_t flow_control_blocked_events = 0;   // times a send was capped by flow control
+  std::uint64_t max_streams_updates_sent = 0;      // MAX_STREAMS frames queued
+  std::uint64_t streams_blocked_sent = 0;          // STREAMS_BLOCKED frames queued
+  std::uint64_t streams_blocked_received = 0;      // STREAMS_BLOCKED frames received
 };
 
 struct QuicStreamData {
@@ -470,6 +493,21 @@ class QuicConnection final {
   std::uint64_t stop_sending_error_code(std::uint64_t stream_id) const noexcept;
   // Unacknowledged RESET_STREAM / STOP_SENDING frames tracked for PTO.
   std::size_t pending_stream_control_frames() const noexcept;
+
+  // RFC 9000 section 4.6 / 19.6: raises our advertised stream-count limits
+  // (monotonic; decrease is rejected) and queues MAX_STREAMS frames for
+  // take_control()/PTO retransmission until acknowledged.
+  foundation::Result<std::vector<std::string>> increase_max_streams(
+      std::uint64_t bidi_limit, std::uint64_t uni_limit,
+      std::int64_t now_ms = -1);
+  std::uint64_t local_max_streams(bool bidirectional) const noexcept;
+  std::uint64_t peer_max_streams(bool bidirectional) const noexcept;
+
+  // RFC 9000 section 19.7 / 8.2.1: NEW_TOKEN address validation token.
+  // issue_new_token() emits one protected short-header datagram carrying the
+  // opaque token; take_new_tokens() returns tokens received from the peer.
+  foundation::Result<std::string> issue_new_token(std::string_view token);
+  std::vector<std::string> take_new_tokens();
 
   // Feeds one protected datagram, decrypting it and processing its frames.
   // Returns the number of frames processed. Queued STREAM data unblocked by

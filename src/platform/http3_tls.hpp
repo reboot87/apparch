@@ -136,6 +136,12 @@ class Http3TlsClient final {
   foundation::Result<std::vector<std::string>> stop_sending(
       std::uint64_t stream_id, std::uint64_t error_code,
       std::int64_t now_ms = -1);
+  // RFC 9000 section 4.6 / 19.7 stream-count credit and NEW_TOKEN forwarding.
+  foundation::Result<std::vector<std::string>> increase_max_streams(
+      std::uint64_t bidi_limit, std::uint64_t uni_limit,
+      std::int64_t now_ms = -1);
+  std::vector<std::string> take_new_tokens();
+  std::string issued_new_token() const noexcept;
 
   // Direct access to the underlying TLS / QUIC session (ALPN, peer certificate
   // fingerprint, transport parameters, congestion stats via 1-RTT options).
@@ -219,6 +225,11 @@ class Http3TlsServer final {
   foundation::Result<std::vector<std::string>> stop_sending(
       std::uint64_t stream_id, std::uint64_t error_code,
       std::int64_t now_ms = -1);
+  foundation::Result<std::vector<std::string>> increase_max_streams(
+      std::uint64_t bidi_limit, std::uint64_t uni_limit,
+      std::int64_t now_ms = -1);
+  std::vector<std::string> take_new_tokens();
+  std::string issued_new_token() const noexcept;
 
   QuicTlsSession& transport() noexcept;
   const QuicTlsSession& transport() const noexcept;

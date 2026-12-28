@@ -855,6 +855,11 @@ struct QuicConnection::Impl {
   std::uint64_t rx_max_data = 0U;
   std::uint64_t max_data_updates_sent = 0U;
   std::uint64_t max_stream_data_updates_sent = 0U;
+  std::uint64_t max_streams_updates_sent = 0U;
+  std::uint64_t streams_blocked_sent = 0U;
+  std::uint64_t streams_blocked_received = 0U;
+  std::uint64_t highest_local_bidi_streams = 0U;
+  std::uint64_t highest_local_uni_streams = 0U;
   std::uint64_t flow_control_blocked_events = 0U;
   std::map<std::uint64_t, StreamTx> tx;
   std::map<std::uint64_t, std::uint64_t> tx_stream_limits;
@@ -871,7 +876,9 @@ struct QuicConnection::Impl {
   std::uint64_t tx_crypto_offset = 0U;
   std::map<std::uint64_t, std::deque<PendingStream>> pending_stream;
   std::map<std::uint64_t, std::uint64_t> last_stream_blocked_sent;
+  std::map<std::uint64_t, std::uint64_t> last_streams_blocked_sent;  // 0=bidi, 1=uni
   std::optional<std::uint64_t> last_data_blocked_sent;
+  std::vector<std::string> received_new_tokens;
 
   // RFC 9001 section 6 key update state.
   bool ku_enabled = false;
@@ -1092,6 +1099,59 @@ struct QuicConnection::Impl {
   }
   bool has_recv_direction(std::uint64_t sid) const {
     return (sid & 0x02U) == 0U || !is_uni_local_initiated(sid);
+  }
+  // RFC 9000 section 2.1: client-initiated stream IDs have bit 0 clear,
+  // server-initiated stream IDs have it set (both bidi and uni).
+  bool is_local_initiated(std::uint64_t sid) const {
+    return (sid & 0x01U) == (options.is_server ? 1U : 0U);
+  }
+  bool is_bidirectional(std::uint64_t sid) const {
+    return (sid & 0x02U) == 0U;
+  }
+  // RFC 9000 section 4.6: peer-initiated stream IDs must be below
+  // 4 * our advertised stream-count limit for that type.
+  Result<void> check_peer_initiated_stream_limit(std::uint64_t sid) const {
+    if (is_local_initiated(sid)) return {};
+    const std::uint64_t limit = is_bidirectional(sid)
+                                    ? options.max_streams_bidi
+                                    : options.max_streams_uni;
+    if (sid / 4U >= limit) {
+      return Error(ErrorCode::kInvalidState,
+                   "QUIC: STREAM_STATE_ERROR on stream limit");
+    }
+    return {};
+  }
+  void queue_streams_blocked(bool bidi) {
+    const std::uint64_t limit = bidi ? options.peer_max_streams_bidi
+                                     : options.peer_max_streams_uni;
+    const std::uint64_t key = bidi ? 0U : 1U;
+    auto it = last_streams_blocked_sent.find(key);
+    if (it != last_streams_blocked_sent.end() && it->second == limit) return;
+    last_streams_blocked_sent[key] = limit;
+    QuicFrame frame;
+    frame.type =
+        static_cast<std::uint64_t>(QuicFrameType::kStreamsBlocked) +
+        (bidi ? 0U : 1U);
+    frame.value = limit;
+    queue_control_frame(std::move(frame));
+    ++streams_blocked_sent;
+  }
+  Result<void> check_local_initiated_stream_limit(std::uint64_t sid) {
+    if (!is_local_initiated(sid)) return {};
+    const bool bidi = is_bidirectional(sid);
+    const std::uint64_t limit =
+        bidi ? options.peer_max_streams_bidi : options.peer_max_streams_uni;
+    if (sid / 4U < limit) {
+      const std::uint64_t count = sid / 4U + 1U;
+      std::uint64_t& highest = bidi ? highest_local_bidi_streams
+                                    : highest_local_uni_streams;
+      highest = std::max(highest, count);
+      return {};
+    }
+    queue_streams_blocked(bidi);
+    ++flow_control_blocked_events;
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: STREAMS_BLOCKED on local stream limit");
   }
   std::uint64_t tx_initial_stream_limit(std::uint64_t sid) const {
     if ((sid & 0x02U) != 0U) {
@@ -1772,19 +1832,30 @@ struct QuicConnection::Impl {
     const auto kMaxData = static_cast<std::uint64_t>(QuicFrameType::kMaxData);
     const auto kMaxStreamData =
         static_cast<std::uint64_t>(QuicFrameType::kMaxStreamData);
-    if (frame.type == kMaxData || frame.type == kMaxStreamData) {
+    const auto kMaxStreams =
+        static_cast<std::uint64_t>(QuicFrameType::kMaxStreams);
+    const bool is_max_streams =
+        frame.type == kMaxStreams || frame.type == kMaxStreams + 1U;
+    if (frame.type == kMaxData || frame.type == kMaxStreamData ||
+        is_max_streams) {
       std::vector<QuicFrame> kept;
       kept.reserve(pending_control.size());
       for (auto& existing : pending_control) {
+        const bool same_target =
+            frame.type == kMaxData ||
+            (frame.type == kMaxStreamData &&
+             existing.stream_id == frame.stream_id) ||
+            (is_max_streams && existing.type == frame.type);
         const bool superseded =
-            existing.type == frame.type &&
-            (frame.type == kMaxData || existing.stream_id == frame.stream_id) &&
+            same_target && existing.type == frame.type &&
             existing.value <= frame.value;
         if (!superseded) kept.push_back(std::move(existing));
       }
       pending_control = std::move(kept);
       if (frame.type == kMaxData) {
         ++max_data_updates_sent;
+      } else if (is_max_streams) {
+        ++max_streams_updates_sent;
       } else {
         ++max_stream_data_updates_sent;
       }
@@ -2146,8 +2217,43 @@ struct QuicConnection::Impl {
         static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
     const auto kPathResponse =
         static_cast<std::uint64_t>(QuicFrameType::kPathResponse);
+    const auto kNewToken =
+        static_cast<std::uint64_t>(QuicFrameType::kNewToken);
+    const auto kMaxStreams =
+        static_cast<std::uint64_t>(QuicFrameType::kMaxStreams);
+    const auto kStreamsBlocked =
+        static_cast<std::uint64_t>(QuicFrameType::kStreamsBlocked);
     if (frame.type == kPadding || frame.type == kPing ||
         frame.type == static_cast<std::uint64_t>(QuicFrameType::kHandshakeDone)) {
+      return {};
+    }
+    if (frame.type == kNewToken) {
+      if (frame.data.size() > 2048U) {
+        return Error(ErrorCode::kFormat, "QUIC: NEW_TOKEN frame too large");
+      }
+      received_new_tokens.push_back(frame.data);
+      return {};
+    }
+    if (frame.type == kMaxStreams || frame.type == kMaxStreams + 1U) {
+      const bool bidi = frame.type == kMaxStreams;
+      std::uint64_t& limit = bidi ? options.peer_max_streams_bidi
+                                  : options.peer_max_streams_uni;
+      const std::uint64_t opened = bidi ? highest_local_bidi_streams
+                                        : highest_local_uni_streams;
+      // RFC 9000 section 19.6: a limit below the count of streams already
+      // opened by the sender is a FRAME_ENCODING_ERROR.
+      if (frame.value < opened) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: FRAME_ENCODING_ERROR on MAX_STREAMS");
+      }
+      if (frame.value > limit) {
+        limit = frame.value;
+        last_streams_blocked_sent.erase(bidi ? 0U : 1U);
+      }
+      return {};
+    }
+    if (frame.type == kStreamsBlocked || frame.type == kStreamsBlocked + 1U) {
+      ++streams_blocked_received;
       return {};
     }
     if (frame.type == kAck || frame.type == kAckEcn) {
@@ -2219,6 +2325,8 @@ struct QuicConnection::Impl {
       return handle_stop_sending(frame);
     }
     if ((frame.type & ~0x07ULL) == kStream) {
+      auto lim = check_peer_initiated_stream_limit(frame.stream_id);
+      if (!lim) return lim.error();
       if (frame.data.size() > 0U && frame.offset > (1ULL << 62)) {
         return Error(ErrorCode::kFormat, "QUIC: STREAM offset out of range");
       }
@@ -2283,6 +2391,8 @@ struct QuicConnection::Impl {
       return {};
     }
     if (frame.type == kMaxStreamData) {
+      auto lim = check_peer_initiated_stream_limit(frame.stream_id);
+      if (!lim) return lim.error();
       if (frame.value > tx_stream_limit(frame.stream_id)) {
         tx_stream_limits[frame.stream_id] = frame.value;
         last_stream_blocked_sent.erase(frame.stream_id);
@@ -2301,6 +2411,8 @@ struct QuicConnection::Impl {
     }
     if (frame.type ==
         static_cast<std::uint64_t>(QuicFrameType::kStreamDataBlocked)) {
+      auto lim = check_peer_initiated_stream_limit(frame.stream_id);
+      if (!lim) return lim.error();
       auto it = rx.find(frame.stream_id);
       if (it != rx.end()) {
         StreamRx& state = get_rx(frame.stream_id);
@@ -2506,6 +2618,8 @@ struct QuicConnection::Impl {
   // RFC 9000 section 3.5 / 19.4: peer aborted its send side of `sid`.
   Result<void> handle_reset_stream(const QuicFrame& frame) {
     const std::uint64_t sid = frame.stream_id;
+    auto lim = check_peer_initiated_stream_limit(sid);
+    if (!lim) return lim.error();
     if (!has_recv_direction(sid)) {
       return Error(ErrorCode::kInvalidState,
                    "QUIC: STREAM_STATE_ERROR on RESET_STREAM");
@@ -2539,6 +2653,8 @@ struct QuicConnection::Impl {
   // RFC 9000 section 3.5 / 19.5: peer asked us to stop sending on `sid`.
   Result<void> handle_stop_sending(const QuicFrame& frame) {
     const std::uint64_t sid = frame.stream_id;
+    auto lim = check_peer_initiated_stream_limit(sid);
+    if (!lim) return lim.error();
     if (!has_send_direction(sid)) {
       return Error(ErrorCode::kInvalidState,
                    "QUIC: STREAM_STATE_ERROR on STOP_SENDING");
@@ -2598,6 +2714,11 @@ Result<std::vector<std::string>> QuicConnection::send_stream(
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
   auto& s = *impl_;
+  auto lim = s.check_local_initiated_stream_limit(stream_id);
+  if (!lim) {
+    s.note_activity(now_ms);
+    return lim.error();
+  }
   if (s.tx_reset.count(stream_id) != 0U ||
       s.rx_stop_sending.count(stream_id) != 0U) {
     return Error(ErrorCode::kInvalidState,
@@ -2641,6 +2762,11 @@ Result<std::vector<std::string>> QuicConnection::reset_stream(
   if (!s.has_send_direction(stream_id)) {
     return Error(ErrorCode::kInvalidState,
                  "QUIC: STREAM_STATE_ERROR on RESET_STREAM");
+  }
+  auto lim = s.check_local_initiated_stream_limit(stream_id);
+  if (!lim) {
+    s.note_activity(now_ms);
+    return lim.error();
   }
   const std::uint64_t sent_offset =
       s.tx.count(stream_id) != 0U ? s.tx[stream_id].offset : 0U;
@@ -3555,6 +3681,80 @@ std::size_t QuicConnection::pending_stream_control_frames() const noexcept {
   return impl_ ? impl_->unacked_stream_frames.size() : 0U;
 }
 
+Result<std::vector<std::string>> QuicConnection::increase_max_streams(
+    std::uint64_t bidi_limit, std::uint64_t uni_limit, std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (bidi_limit < s.options.max_streams_bidi ||
+      uni_limit < s.options.max_streams_uni) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: MAX_STREAMS cannot decrease local stream limits");
+  }
+  s.note_activity(now_ms);
+  if (bidi_limit > s.options.max_streams_bidi) {
+    s.options.max_streams_bidi = bidi_limit;
+    QuicFrame frame;
+    frame.type = static_cast<std::uint64_t>(QuicFrameType::kMaxStreams);
+    frame.value = bidi_limit;
+    s.queue_control_frame(std::move(frame));
+  }
+  if (uni_limit > s.options.max_streams_uni) {
+    s.options.max_streams_uni = uni_limit;
+    QuicFrame frame;
+    frame.type = static_cast<std::uint64_t>(QuicFrameType::kMaxStreams) + 1U;
+    frame.value = uni_limit;
+    s.queue_control_frame(std::move(frame));
+  }
+  std::vector<std::string> out;
+  for (int i = 0; i < 2; ++i) {
+    auto ctrl = take_control(now_ms);
+    if (!ctrl) return ctrl.error();
+    if (!ctrl.value().has_value()) break;
+    out.push_back(std::move(ctrl.value().value()));
+  }
+  return out;
+}
+
+std::uint64_t QuicConnection::local_max_streams(bool bidirectional) const
+    noexcept {
+  if (!impl_) return 0U;
+  return bidirectional ? impl_->options.max_streams_bidi
+                       : impl_->options.max_streams_uni;
+}
+
+std::uint64_t QuicConnection::peer_max_streams(bool bidirectional) const
+    noexcept {
+  if (!impl_) return 0U;
+  return bidirectional ? impl_->options.peer_max_streams_bidi
+                       : impl_->options.peer_max_streams_uni;
+}
+
+Result<std::string> QuicConnection::issue_new_token(std::string_view token) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  if (token.empty() || token.size() > 2048U) {
+    return Error(ErrorCode::kInvalidArgument, "QUIC: invalid NEW_TOKEN length");
+  }
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kNewToken);
+  frame.data.assign(token);
+  auto emitted = impl_->emit_frame(frame);
+  if (!emitted) return emitted.error();
+  impl_->largest_sent_pn =
+      std::max(impl_->largest_sent_pn, impl_->next_pn - 1U);
+  return std::move(emitted.value().front());
+}
+
+std::vector<std::string> QuicConnection::take_new_tokens() {
+  if (!impl_) return {};
+  std::vector<std::string> out;
+  out.swap(impl_->received_new_tokens);
+  return out;
+}
+
 std::uint64_t QuicConnection::close_error_code() const noexcept {
   return impl_ ? impl_->close_error_code_val : 0U;
 }
@@ -3597,6 +3797,9 @@ QuicFlowControlStats QuicConnection::flow_stats() const noexcept {
   stats.local_max_data = s.rx_max_data;
   stats.max_data_updates_sent = s.max_data_updates_sent;
   stats.max_stream_data_updates_sent = s.max_stream_data_updates_sent;
+  stats.max_streams_updates_sent = s.max_streams_updates_sent;
+  stats.streams_blocked_sent = s.streams_blocked_sent;
+  stats.streams_blocked_received = s.streams_blocked_received;
   stats.flow_control_blocked_events = s.flow_control_blocked_events;
   return stats;
 }
@@ -3885,6 +4088,47 @@ bool quic_is_stateless_reset(std::string_view packet,
   if ((first & 0xC0U) != 0x40U) return false;
   return foundation::constant_time_equal(
       packet.substr(packet.size() - 16U), reset_token);
+}
+
+std::string quic_generate_address_token(std::string_view key,
+                                        std::int64_t now_ms) {
+  const std::int64_t ts = now_ms < 0 ? steady_ms() : now_ms;
+  const std::uint64_t issued = static_cast<std::uint64_t>(ts);
+  std::string token(40U, '\0');
+  for (std::size_t i = 0U; i < 8U; ++i) {
+    token[i] = static_cast<char>((issued >> (56U - 8U * i)) & 0xFFU);
+  }
+  const std::string nonce = random_cid_bytes(16U);
+  token.replace(8U, 16U, nonce);
+  const auto digest = foundation::hmac_sha256(key, std::string_view(token).substr(0U, 24U));
+  for (std::size_t i = 0U; i < 16U; ++i) {
+    token[24U + i] = static_cast<char>(digest.bytes[i]);
+  }
+  return token;
+}
+
+bool quic_verify_address_token(std::string_view key, std::string_view token,
+                               std::int64_t now_ms) noexcept {
+  if (token.size() != 40U) return false;
+  const auto digest = foundation::hmac_sha256(key, token.substr(0U, 24U));
+  std::string expected(16U, '\0');
+  for (std::size_t i = 0U; i < 16U; ++i) {
+    expected[i] = static_cast<char>(digest.bytes[i]);
+  }
+  if (!foundation::constant_time_equal(token.substr(24U, 16U), expected)) {
+    return false;
+  }
+  const std::int64_t ts = now_ms < 0 ? steady_ms() : now_ms;
+  std::uint64_t issued = 0U;
+  for (std::size_t i = 0U; i < 8U; ++i) {
+    issued = (issued << 8U) |
+             static_cast<std::uint64_t>(
+                 static_cast<unsigned char>(token[i]));
+  }
+  // Allow small clock skew and reject expired tokens (RFC 9000 section 8.2.1).
+  return issued <= static_cast<std::uint64_t>(ts) + 60000U &&
+         static_cast<std::uint64_t>(ts) - issued <=
+             static_cast<std::uint64_t>(kQuicAddressTokenLifetimeMs);
 }
 
 }  // namespace apparch::platform
