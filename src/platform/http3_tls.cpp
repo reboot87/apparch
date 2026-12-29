@@ -223,6 +223,48 @@ Result<std::vector<std::string>> Http3TlsClient::submit(
   return out;
 }
 
+Result<std::uint64_t> Http3TlsClient::submit_connect(
+    std::string_view authority, std::string_view protocol,
+    const std::vector<HpackHeader>& fields, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  return impl_->http3->submit_connect(authority, protocol, fields);
+}
+
+Result<std::optional<Http3Response>> Http3TlsClient::take_connect_response(
+    std::uint64_t stream_id) {
+  if (!impl_ || !impl_->http3) return std::optional<Http3Response>{};
+  return impl_->http3->take_connect_response(stream_id);
+}
+
+Result<std::vector<std::string>> Http3TlsClient::send_connect_data(
+    std::uint64_t stream_id, std::string_view data, bool fin) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto sent = impl_->http3->send_connect_data(stream_id, data, fin);
+  if (!sent) return sent.error();
+  impl_->append_out(&sent.value());
+  return sent;
+}
+
+std::string Http3TlsClient::take_connect_data(std::uint64_t stream_id) {
+  if (!impl_ || !impl_->http3) return std::string{};
+  return impl_->http3->take_connect_data(stream_id);
+}
+
+Result<std::vector<std::string>> Http3TlsClient::finish_connect(
+    std::uint64_t stream_id) {
+  return send_connect_data(stream_id, {}, true);
+}
+
+bool Http3TlsClient::connect_closed(std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->http3 && impl_->http3->connect_closed(stream_id);
+}
+
 Result<Http3EarlySubmit> Http3TlsClient::submit_early(
     const Http3Request& request, std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
@@ -476,6 +518,31 @@ Result<std::optional<Http3Request>> Http3TlsServer::take_request(
 std::vector<std::uint64_t> Http3TlsServer::pending_request_streams() const noexcept {
   return (impl_ && impl_->http3) ? impl_->http3->pending_request_streams()
                                  : std::vector<std::uint64_t>{};
+}
+
+Result<std::vector<std::string>> Http3TlsServer::send_connect_data(
+    std::uint64_t stream_id, std::string_view data, bool fin) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto sent = impl_->http3->send_connect_data(stream_id, data, fin);
+  if (!sent) return sent.error();
+  impl_->append_out(&sent.value());
+  return sent;
+}
+
+std::string Http3TlsServer::take_connect_data(std::uint64_t stream_id) {
+  if (!impl_ || !impl_->http3) return std::string{};
+  return impl_->http3->take_connect_data(stream_id);
+}
+
+Result<std::vector<std::string>> Http3TlsServer::finish_connect(
+    std::uint64_t stream_id) {
+  return send_connect_data(stream_id, {}, true);
+}
+
+bool Http3TlsServer::connect_closed(std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->http3 && impl_->http3->connect_closed(stream_id);
 }
 
 Result<std::vector<std::string>> Http3TlsServer::cancel_stream(

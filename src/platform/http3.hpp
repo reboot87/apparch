@@ -13,9 +13,12 @@
 // Acknowledgment emission and Known Received Count tracking on the decoder
 // stream.
 //
-// Boundaries: no server push, no CONNECT / extended CONNECT, no Alt-Svc, no
-// automatic GOAWAY on shutdown, no congestion control or loss recovery
-// beyond QuicConnection.
+// CONNECT (RFC 9114 section 4.4) and Extended CONNECT (RFC 9220) are supported
+// through bidirectional DATA tunneling on the request stream once SETTINGS_
+// ENABLE_CONNECT_PROTOCOL (0x08) has been negotiated for :protocol requests.
+//
+// Boundaries: no server push, no Alt-Svc, no automatic GOAWAY on shutdown, no
+// congestion control or loss recovery beyond QuicConnection.
 
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +59,8 @@ constexpr std::uint64_t kQpackDecoderStreamType = 0x03;
 constexpr std::uint64_t kHttp3SettingQpackMaxTableCapacity = 0x01;
 constexpr std::uint64_t kHttp3SettingQpackBlockedStreams = 0x02;
 constexpr std::uint64_t kHttp3SettingMaxFieldSectionSize = 0x06;
+// RFC 9220 section 3: server advertises 1 to permit Extended CONNECT.
+constexpr std::uint64_t kHttp3SettingEnableConnectProtocol = 0x08;
 
 // RFC 9114 section 8.1 error codes.
 constexpr std::uint64_t kHttp3NoError = 0x0100;
@@ -100,10 +105,16 @@ foundation::Result<std::string> http3_encode_control_stream(
 foundation::Result<Http3Frame> http3_encode_goaway(std::uint64_t id);
 foundation::Result<std::uint64_t> http3_decode_goaway(std::string_view payload);
 
-// Pseudo-header helpers (RFC 9114 section 4.3).
+// Pseudo-header helpers (RFC 9114 section 4.3, section 4.4, RFC 9220).
+// For CONNECT, scheme and path must be empty, authority non-empty, and an
+// optional non-empty `protocol` emits `:protocol` for Extended CONNECT.
 foundation::Result<std::vector<HpackHeader>> http3_encode_request_headers(
     std::string_view method, std::string_view scheme, std::string_view authority,
-    std::string_view path, const std::vector<HpackHeader>& fields = {});
+    std::string_view path, const std::vector<HpackHeader>& fields = {},
+    std::string_view protocol = {});
+foundation::Result<std::vector<HpackHeader>> http3_encode_connect_headers(
+    std::string_view authority, std::string_view protocol = {},
+    const std::vector<HpackHeader>& fields = {});
 foundation::Result<std::vector<HpackHeader>> http3_encode_response_headers(
     int status, const std::vector<HpackHeader>& fields = {});
 
@@ -112,6 +123,8 @@ struct Http3Request {
   std::string scheme = "https";
   std::string authority;
   std::string path = "/";
+  // RFC 9220 `:protocol` value; only valid with method == "CONNECT".
+  std::string protocol;
   std::vector<HpackHeader> fields;
   std::string body;
 };
@@ -135,6 +148,9 @@ struct Http3SessionOptions {
   std::uint64_t qpack_blocked_streams = 16U;
   // Server-side request body cap (bytes).
   std::uint64_t max_request_body = 1U << 20;
+  // Server advertises SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08 = 1) and accepts
+  // Extended CONNECT requests carrying `:protocol` (RFC 9220).
+  bool enable_connect_protocol = false;
 };
 
 // External stream transport adapter (RFC 9114 section 3: HTTP/3 runs over
@@ -194,6 +210,32 @@ class Http3Session final {
   // QUIC datagrams to write. The request stream is finished (FIN) with the
   // last frame.
   foundation::Result<std::vector<std::string>> submit(const Http3Request& request);
+
+  // RFC 9114 section 4.4 / RFC 9220: opens a CONNECT (or Extended CONNECT when
+  // `protocol` is non-empty) tunnel on the next client bidirectional stream,
+  // sending HEADERS without FIN. Requires peer SETTINGS_ENABLE_CONNECT_PROTOCOL
+  // when `protocol` is non-empty. Returns the stream ID.
+  foundation::Result<std::uint64_t> submit_connect(
+      std::string_view authority, std::string_view protocol = {},
+      const std::vector<HpackHeader>& fields = {});
+
+  // Takes the 2xx CONNECT response headers (or a non-2xx response with FIN).
+  // Once established, inbound DATA frames belong to the tunnel and are read
+  // with take_connect_data() rather than appearing in Http3Response::body.
+  foundation::Result<std::optional<Http3Response>> take_connect_response(
+      std::uint64_t stream_id);
+
+  // Writes tunnel DATA frames on an established CONNECT stream. `fin = true`
+  // half-closes the sending direction (RFC 9114 section 4.4).
+  foundation::Result<std::vector<std::string>> send_connect_data(
+      std::uint64_t stream_id, std::string_view data, bool fin = false);
+  // Takes buffered inbound tunnel DATA frames.
+  std::string take_connect_data(std::uint64_t stream_id);
+  // Half-closes the sending direction with a FIN and no DATA frame.
+  foundation::Result<std::vector<std::string>> finish_connect(
+      std::uint64_t stream_id);
+  // True once a FIN has been observed from the peer on this stream.
+  bool connect_closed(std::uint64_t stream_id) const noexcept;
 
   // Feeds one protected QUIC datagram; parses any HTTP/3 frames on inbound
   // unidirectional and bidirectional streams. Returns frames processed.
@@ -277,10 +319,21 @@ class Http3ServerSession final {
   foundation::Result<std::size_t> poll_streams();
 
   // Sends response HEADERS (+ DATA if body non-empty) with FIN on `stream_id`.
+  // For an accepted CONNECT request (2xx status), HEADERS is sent WITHOUT FIN
+  // and subsequent bytes are exchanged via send_connect_data() /
+  // take_connect_data(); a non-2xx response still closes the stream.
   foundation::Result<std::vector<std::string>> submit_response(
       std::uint64_t stream_id, int status, std::string_view body = {},
       const std::vector<HpackHeader>& fields = {},
       std::int64_t now_ms = -1);
+
+  // Bidirectional tunnel DATA API for accepted CONNECT streams.
+  foundation::Result<std::vector<std::string>> send_connect_data(
+      std::uint64_t stream_id, std::string_view data, bool fin = false);
+  std::string take_connect_data(std::uint64_t stream_id);
+  foundation::Result<std::vector<std::string>> finish_connect(
+      std::uint64_t stream_id);
+  bool connect_closed(std::uint64_t stream_id) const noexcept;
 
   foundation::Result<std::size_t> receive_packet(std::string_view packet,
                                                 std::int64_t now_ms = -1);

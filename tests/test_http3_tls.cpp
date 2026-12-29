@@ -1229,3 +1229,132 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS forwards MAX_STREAMS and NEW_TOKEN") {
   deliver_into(client, raised.value(), now + 25, &ignored);
   APPARCH_CHECK(client.transport().send_stream(4U, "s4", true, now + 30).ok());
 }
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 tunnels CONNECT and Extended CONNECT") {
+  if (!quic_tls_available()) return;
+  Http3SessionOptions h3_opts;
+  h3_opts.enable_connect_protocol = true;
+  h3_opts.qpack_max_table_capacity = 4096U;
+  h3_opts.qpack_blocked_streams = 16U;
+
+  auto cr = QuicTlsSession::create(make_client_options(true));
+  auto sr = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client_r = Http3TlsClient::create(std::move(cr).take(), h3_opts);
+  auto server_r = Http3TlsServer::create(std::move(sr).take(), h3_opts);
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  std::int64_t now = 9000;
+  auto c0 = client.start(now);
+  auto s0 = server.start(now);
+  APPARCH_CHECK(c0.ok() && s0.ok());
+  if (!c0.ok() || !s0.ok()) return;
+  APPARCH_CHECK(pump_http3_handshake(now, client, server, std::move(c0).take(),
+                                     std::move(s0).take()));
+  APPARCH_CHECK(client.connected() && server.connected());
+  auto cs = client.take_peer_settings();
+  APPARCH_CHECK(cs.ok() && cs.value().has_value());
+  bool enabled = false;
+  if (cs.ok() && cs.value().has_value()) {
+    for (const auto& kv : cs.value().value()) {
+      if (kv.first == kHttp3SettingEnableConnectProtocol && kv.second == 1U) {
+        enabled = true;
+      }
+    }
+  }
+  APPARCH_CHECK(enabled);
+
+  auto sid = client.submit_connect("example.com:443", "websocket", {}, now);
+  APPARCH_CHECK(sid.ok() && sid.value() == 0U);
+  if (!sid.ok()) return;
+  std::vector<std::string> to_server;
+  std::vector<std::string> to_client;
+  auto flushed = client.receive({}, now + 5);
+  APPARCH_CHECK(flushed.ok());
+  if (flushed.ok()) {
+    for (auto& p : flushed.value()) to_server.push_back(std::move(p));
+  }
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+    if (server.pending_request_streams().size() == 1U) break;
+  }
+  APPARCH_CHECK_EQ(server.pending_request_streams().size(), 1U);
+  auto req = server.take_request(0U);
+  APPARCH_CHECK(req.ok() && req.value().has_value());
+  if (req.ok() && req.value().has_value()) {
+    APPARCH_CHECK_EQ(req.value().value().method, std::string("CONNECT"));
+    APPARCH_CHECK_EQ(req.value().value().authority,
+                     std::string("example.com:443"));
+    APPARCH_CHECK_EQ(req.value().value().protocol, std::string("websocket"));
+  }
+
+  auto accept = server.submit_response(0U, 200, {}, {}, now);
+  APPARCH_CHECK(accept.ok());
+  if (accept.ok()) {
+    for (auto& p : accept.value()) to_client.push_back(std::move(p));
+  }
+  std::optional<Http3Response> resp;
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+    auto got = client.take_connect_response(0U);
+    APPARCH_CHECK(got.ok());
+    if (got.ok() && got.value().has_value()) {
+      resp = std::move(got.value().value());
+      break;
+    }
+  }
+  APPARCH_CHECK(resp.has_value());
+  if (!resp.has_value()) return;
+  APPARCH_CHECK_EQ(resp.value().status, 200);
+
+  auto c2s = client.send_connect_data(0U, "tunnel ping", false);
+  APPARCH_CHECK(c2s.ok());
+  if (c2s.ok()) {
+    for (auto& p : c2s.value()) to_server.push_back(std::move(p));
+  }
+  std::string server_rx;
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+    std::string chunk = server.take_connect_data(0U);
+    if (!chunk.empty()) {
+      server_rx = std::move(chunk);
+      break;
+    }
+  }
+  APPARCH_CHECK_EQ(server_rx, std::string("tunnel ping"));
+
+  auto s2c = server.send_connect_data(0U, "tunnel pong", false);
+  APPARCH_CHECK(s2c.ok());
+  if (s2c.ok()) {
+    for (auto& p : s2c.value()) to_client.push_back(std::move(p));
+  }
+  std::string client_rx;
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+    std::string chunk = client.take_connect_data(0U);
+    if (!chunk.empty()) {
+      client_rx = std::move(chunk);
+      break;
+    }
+  }
+  APPARCH_CHECK_EQ(client_rx, std::string("tunnel pong"));
+
+  auto c_fin = client.finish_connect(0U);
+  APPARCH_CHECK(c_fin.ok());
+  if (c_fin.ok()) {
+    for (auto& p : c_fin.value()) to_server.push_back(std::move(p));
+  }
+  for (int round = 0; round < 40 && !server.connect_closed(0U); ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+  }
+  APPARCH_CHECK(server.connect_closed(0U));
+}

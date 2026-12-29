@@ -31,6 +31,7 @@ using apparch::platform::QuicKeys;
 using apparch::platform::kHttp3ControlStreamType;
 using apparch::platform::kHttp3NoError;
 using apparch::platform::kHttp3RequestCancelled;
+using apparch::platform::kHttp3SettingEnableConnectProtocol;
 using apparch::platform::kHttp3SettingMaxFieldSectionSize;
 using apparch::platform::kHttp3SettingQpackBlockedStreams;
 using apparch::platform::kHttp3SettingQpackMaxTableCapacity;
@@ -70,6 +71,7 @@ using apparch::platform::quic_unprotect;
 using apparch::platform::http3_decode_frame;
 using apparch::platform::http3_decode_frames;
 using apparch::platform::http3_decode_settings;
+using apparch::platform::http3_encode_connect_headers;
 using apparch::platform::http3_encode_control_stream;
 using apparch::platform::http3_encode_frame;
 using apparch::platform::http3_encode_request_headers;
@@ -275,6 +277,37 @@ APPARCH_TEST_CASE("HTTP/3 pseudo-header helpers") {
   APPARCH_CHECK(resp.ok());
   APPARCH_CHECK_EQ(resp.value()[0].name, std::string(":status"));
   APPARCH_CHECK_EQ(resp.value()[0].value, std::string("200"));
+
+  // RFC 9114 section 4.4 CONNECT and RFC 9220 Extended CONNECT.
+  auto plain = http3_encode_connect_headers("example.com:443");
+  APPARCH_CHECK(plain.ok());
+  APPARCH_CHECK_EQ(plain.value().size(), 2U);
+  APPARCH_CHECK_EQ(plain.value()[0].name, std::string(":method"));
+  APPARCH_CHECK_EQ(plain.value()[0].value, std::string("CONNECT"));
+  APPARCH_CHECK_EQ(plain.value()[1].name, std::string(":authority"));
+  APPARCH_CHECK_EQ(plain.value()[1].value, std::string("example.com:443"));
+  auto extended =
+      http3_encode_connect_headers("example.com:443", "websocket", {{"x-tag", "v"}});
+  APPARCH_CHECK(extended.ok());
+  APPARCH_CHECK_EQ(extended.value().size(), 4U);
+  APPARCH_CHECK_EQ(extended.value()[2].name, std::string(":protocol"));
+  APPARCH_CHECK_EQ(extended.value()[2].value, std::string("websocket"));
+  APPARCH_CHECK_EQ(extended.value()[3].name, std::string("x-tag"));
+  APPARCH_CHECK(!http3_encode_request_headers("CONNECT", "https", "example.com",
+                                              "/", {}, "websocket")
+                     .ok());
+  APPARCH_CHECK(!http3_encode_request_headers("CONNECT", "", "", "/").ok());
+  APPARCH_CHECK(!http3_encode_request_headers("GET", "https", "example.com",
+                                              "/", {}, "websocket")
+                     .ok());
+  auto setting = http3_encode_settings({{kHttp3SettingEnableConnectProtocol, 1U}});
+  APPARCH_CHECK(setting.ok());
+  auto decoded_setting = http3_decode_settings(setting.value());
+  APPARCH_CHECK(decoded_setting.ok());
+  APPARCH_CHECK_EQ(decoded_setting.value().size(), 1U);
+  APPARCH_CHECK_EQ(decoded_setting.value()[0].first,
+                   kHttp3SettingEnableConnectProtocol);
+  APPARCH_CHECK_EQ(decoded_setting.value()[0].second, 1U);
 }
 
 APPARCH_TEST_CASE("HTTP/3 session request and response over QUIC") {
@@ -1867,4 +1900,199 @@ APPARCH_TEST_CASE("HTTP/3 peer SETTINGS blocked-stream limit and cancel_stream")
     APPARCH_CHECK(client.value().receive_packet(p, 1035).ok());
   }
   APPARCH_CHECK(saw_server_cancel);
+}
+
+APPARCH_TEST_CASE("HTTP/3 CONNECT and Extended CONNECT tunnel over QUIC") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client_qopts = make_peer_options(true, c2s, s2c);
+  auto server_qopts = make_peer_options(false, c2s, s2c);
+  client_qopts.max_data = client_qopts.max_stream_data =
+      client_qopts.peer_max_data = client_qopts.peer_max_stream_data = 1U << 20;
+  server_qopts.max_data = server_qopts.max_stream_data =
+      server_qopts.peer_max_data = server_qopts.peer_max_stream_data = 1U << 20;
+
+  Http3SessionOptions sopts;
+  sopts.enable_connect_protocol = true;
+  auto server =
+      Http3ServerSession::create(create_quic_or_throw(server_qopts), sopts);
+  auto client = Http3Session::create(create_quic_or_throw(client_qopts));
+  APPARCH_CHECK(server.ok() && client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto pump = [&](int rounds, std::int64_t start_ms) {
+    std::int64_t now = start_ms;
+    for (int i = 0; i < rounds; ++i) {
+      auto c_out = client.value().drain(now);
+      if (!c_out.ok()) return false;
+      for (const auto& p : c_out.value()) {
+        if (!server.value().receive_packet(p, now).ok()) return false;
+      }
+      auto s_out = server.value().drain(now);
+      if (!s_out.ok()) return false;
+      for (const auto& p : s_out.value()) {
+        if (!client.value().receive_packet(p, now).ok()) return false;
+      }
+      now += 5;
+    }
+    return true;
+  };
+  auto deliver = [](auto& dst,
+                    const apparch::foundation::Result<std::vector<std::string>>& out,
+                    std::int64_t now) {
+    if (!out.ok()) return false;
+    for (const auto& p : out.value()) {
+      if (!dst.receive_packet(p, now).ok()) return false;
+    }
+    return true;
+  };
+
+  APPARCH_CHECK(pump(3, 1000));
+  auto c_settings = client.value().take_peer_settings();
+  APPARCH_CHECK(c_settings.ok() && c_settings.value().has_value());
+  bool saw_enable_connect = false;
+  if (c_settings.ok() && c_settings.value().has_value()) {
+    for (const auto& kv : c_settings.value().value()) {
+      if (kv.first == kHttp3SettingEnableConnectProtocol) {
+        saw_enable_connect = kv.second == 1U;
+      }
+    }
+  }
+  APPARCH_CHECK(saw_enable_connect);
+
+  // Extended CONNECT is refused before the peer advertises 0x08.
+  {
+    auto unnegotiated = Http3Session::create(create_quic_or_throw(client_qopts));
+    APPARCH_CHECK(unnegotiated.ok());
+    if (unnegotiated.ok()) {
+      APPARCH_CHECK(!unnegotiated.value()
+                         .submit_connect("example.com:443", "websocket")
+                         .ok());
+    }
+  }
+
+  // Plain CONNECT rejected with 403 + body + FIN.
+  auto sid0 = client.value().submit_connect("blocked.example:443");
+  APPARCH_CHECK(sid0.ok() && sid0.value() == 0U);
+  APPARCH_CHECK(pump(3, 1100));
+  auto rejected_req = server.value().take_request(0U);
+  APPARCH_CHECK(rejected_req.ok() && rejected_req.value().has_value());
+  if (rejected_req.ok() && rejected_req.value().has_value()) {
+    APPARCH_CHECK_EQ(rejected_req.value().value().method, std::string("CONNECT"));
+    APPARCH_CHECK_EQ(rejected_req.value().value().authority,
+                     std::string("blocked.example:443"));
+    APPARCH_CHECK(rejected_req.value().value().protocol.empty());
+  }
+  auto deny = server.value().submit_response(0U, 403, "forbidden");
+  APPARCH_CHECK(deliver(client.value(), deny, 1150));
+  auto deny_resp = client.value().take_connect_response(0U);
+  APPARCH_CHECK(deny_resp.ok() && deny_resp.value().has_value());
+  if (deny_resp.ok() && deny_resp.value().has_value()) {
+    APPARCH_CHECK_EQ(deny_resp.value().value().status, 403);
+    APPARCH_CHECK_EQ(deny_resp.value().value().body, std::string("forbidden"));
+  }
+  APPARCH_CHECK(client.value().connect_closed(0U));
+  APPARCH_CHECK(!client.value().send_connect_data(0U, "nope").ok());
+
+  // Extended CONNECT tunnel accepted with 200 and bidirectional DATA.
+  auto sid4 = client.value().submit_connect("example.com:443", "websocket",
+                                            {{"x-proxy-tag", "tunnel-1"}});
+  APPARCH_CHECK(sid4.ok() && sid4.value() == 4U);
+  APPARCH_CHECK(pump(3, 1200));
+  auto tunnel_req = server.value().take_request(4U);
+  APPARCH_CHECK(tunnel_req.ok() && tunnel_req.value().has_value());
+  if (tunnel_req.ok() && tunnel_req.value().has_value()) {
+    APPARCH_CHECK_EQ(tunnel_req.value().value().method, std::string("CONNECT"));
+    APPARCH_CHECK_EQ(tunnel_req.value().value().authority,
+                     std::string("example.com:443"));
+    APPARCH_CHECK_EQ(tunnel_req.value().value().protocol,
+                     std::string("websocket"));
+    APPARCH_CHECK_EQ(tunnel_req.value().value().fields.size(), 1U);
+  }
+  APPARCH_CHECK(!server.value().connect_closed(4U));
+  APPARCH_CHECK(!client.value().send_connect_data(4U, "early").ok());
+
+  auto accept = server.value().submit_response(4U, 200);
+  APPARCH_CHECK(deliver(client.value(), accept, 1250));
+  auto accept_resp = client.value().take_connect_response(4U);
+  APPARCH_CHECK(accept_resp.ok() && accept_resp.value().has_value());
+  if (accept_resp.ok() && accept_resp.value().has_value()) {
+    APPARCH_CHECK_EQ(accept_resp.value().value().status, 200);
+    APPARCH_CHECK(accept_resp.value().value().body.empty());
+  }
+  APPARCH_CHECK(!client.value().connect_closed(4U));
+  APPARCH_CHECK(!server.value().connect_closed(4U));
+
+  auto c_data = client.value().send_connect_data(4U, "hello tunnel from client");
+  APPARCH_CHECK(deliver(server.value(), c_data, 1300));
+  APPARCH_CHECK_EQ(server.value().take_connect_data(4U),
+                   std::string("hello tunnel from client"));
+  APPARCH_CHECK(server.value().take_connect_data(4U).empty());
+
+  auto s_data = server.value().send_connect_data(4U, "hello tunnel from server");
+  APPARCH_CHECK(deliver(client.value(), s_data, 1310));
+  APPARCH_CHECK_EQ(client.value().take_connect_data(4U),
+                   std::string("hello tunnel from server"));
+
+  auto c_fin = client.value().finish_connect(4U);
+  APPARCH_CHECK(deliver(server.value(), c_fin, 1320));
+  APPARCH_CHECK(server.value().connect_closed(4U));
+  APPARCH_CHECK(!client.value().send_connect_data(4U, "late").ok());
+
+  auto s_fin = server.value().finish_connect(4U);
+  APPARCH_CHECK(deliver(client.value(), s_fin, 1330));
+  APPARCH_CHECK(client.value().connect_closed(4U));
+  APPARCH_CHECK(!server.value().send_connect_data(4U, "late").ok());
+  APPARCH_CHECK(pump(2, 1340));
+}
+
+APPARCH_TEST_CASE(
+    "HTTP/3 server rejects Extended CONNECT without SETTINGS_ENABLE_CONNECT_PROTOCOL") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto server = Http3ServerSession::create(
+      create_quic_or_throw(make_peer_options(false, c2s, s2c)));
+  APPARCH_CHECK(server.ok());
+  if (!server.ok()) return;
+  auto server_ctl = server.value().drain(0);
+  APPARCH_CHECK(server_ctl.ok() && !server_ctl.value().empty());
+  for (const auto& p : server_ctl.value()) {
+    auto u = quic_unprotect(s2c, p, 11U, 0U);
+    APPARCH_CHECK(u.ok());
+    if (!u.ok()) continue;
+    auto qf = quic_decode_frames(u.value().payload);
+    APPARCH_CHECK(qf.ok());
+    if (!qf.ok()) continue;
+    for (const auto& frame : qf.value()) {
+      if (frame.stream_id != 3U) continue;
+      auto h3 = http3_decode_frames(frame.data.substr(1U));
+      APPARCH_CHECK(h3.ok());
+      if (!h3.ok() || h3.value().empty()) continue;
+      auto settings = http3_decode_settings(h3.value().front().payload);
+      APPARCH_CHECK(settings.ok());
+      if (!settings.ok()) continue;
+      bool advertised = false;
+      for (const auto& entry : settings.value()) {
+        if (entry.first == kHttp3SettingEnableConnectProtocol) advertised = true;
+      }
+      APPARCH_CHECK(!advertised);
+    }
+  }
+
+  auto sender = create_quic_or_throw(make_peer_options(true, c2s, s2c));
+  auto hdrs = http3_encode_connect_headers("example.com:443", "websocket");
+  APPARCH_CHECK(hdrs.ok());
+  auto section = qpack_encode_field_section(hdrs.value());
+  APPARCH_CHECK(section.ok());
+  auto h3_frame = http3_encode_frame(
+      {static_cast<std::uint64_t>(Http3FrameType::kHeaders),
+       section.value()});
+  APPARCH_CHECK(h3_frame.ok());
+  auto sent = sender.send_stream(0U, h3_frame.value(), true, 100);
+  APPARCH_CHECK(sent.ok());
+  if (sent.ok()) {
+    for (const auto& p : sent.value()) {
+      APPARCH_CHECK(!server.value().receive_packet(p, 100).ok());
+    }
+  }
 }

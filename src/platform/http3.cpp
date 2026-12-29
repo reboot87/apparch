@@ -155,14 +155,40 @@ Result<std::uint64_t> http3_decode_goaway(std::string_view payload) {
 
 Result<std::vector<HpackHeader>> http3_encode_request_headers(
     std::string_view method, std::string_view scheme, std::string_view authority,
-    std::string_view path, const std::vector<HpackHeader>& fields) {
+    std::string_view path, const std::vector<HpackHeader>& fields,
+    std::string_view protocol) {
+  const bool is_connect = method == "CONNECT";
+  if (is_connect) {
+    // RFC 9114 section 4.4 / RFC 9220 section 4.
+    if (!scheme.empty() || !path.empty()) {
+      return Error(ErrorCode::kFormat,
+                   "HTTP/3: CONNECT must not include :scheme or :path");
+    }
+    if (authority.empty()) {
+      return Error(ErrorCode::kFormat, "HTTP/3: CONNECT requires :authority");
+    }
+  } else if (!protocol.empty()) {
+    return Error(ErrorCode::kFormat, "HTTP/3: :protocol requires CONNECT");
+  }
   std::vector<HpackHeader> out;
   out.push_back({":method", std::string(method)});
-  out.push_back({":scheme", std::string(scheme)});
-  if (!authority.empty()) out.push_back({":authority", std::string(authority)});
-  out.push_back({":path", std::string(path)});
+  if (is_connect) {
+    out.push_back({":authority", std::string(authority)});
+    if (!protocol.empty()) out.push_back({":protocol", std::string(protocol)});
+  } else {
+    out.push_back({":scheme", std::string(scheme)});
+    if (!authority.empty()) out.push_back({":authority", std::string(authority)});
+    out.push_back({":path", std::string(path)});
+  }
   for (const auto& field : fields) out.push_back(field);
   return out;
+}
+
+Result<std::vector<HpackHeader>> http3_encode_connect_headers(
+    std::string_view authority, std::string_view protocol,
+    const std::vector<HpackHeader>& fields) {
+  return http3_encode_request_headers("CONNECT", {}, authority, {}, fields,
+                                      protocol);
 }
 
 Result<std::vector<HpackHeader>> http3_encode_response_headers(
@@ -206,6 +232,12 @@ struct Http3Session::Impl {
   std::map<std::uint64_t, std::uint64_t> stream_types;
   std::map<std::uint64_t, bool> response_ready;
   std::map<std::uint64_t, Http3Response> responses;
+  // RFC 9114 section 4.4 / RFC 9220 CONNECT tunnel state.
+  std::set<std::uint64_t> connect_streams;
+  std::set<std::uint64_t> connect_established;
+  std::set<std::uint64_t> local_fin_streams;
+  std::map<std::uint64_t, std::string> connect_data;
+  bool peer_enable_connect_protocol = false;
   std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>>
       peer_settings;
   std::vector<std::string> pending_out;
@@ -327,13 +359,62 @@ struct Http3Session::Impl {
     return {};
   }
 
+  // Opens a CONNECT / Extended CONNECT stream without FIN.
+  Result<std::pair<std::uint64_t, std::vector<std::string>>> open_connect(
+      std::string_view authority, std::string_view protocol,
+      const std::vector<HpackHeader>& fields) {
+    if (peer_goaway_id.has_value() && next_bidi >= peer_goaway_id.value()) {
+      return Error(ErrorCode::kInvalidState,
+                   "HTTP/3: peer GOAWAY blocks new streams");
+    }
+    if (is_closed()) {
+      return Error(ErrorCode::kInvalidState, "HTTP/3: connection is closed");
+    }
+    if (!protocol.empty() && !peer_enable_connect_protocol) {
+      return Error(ErrorCode::kInvalidState,
+                   "HTTP/3: peer has not enabled Extended CONNECT");
+    }
+    auto headers = http3_encode_connect_headers(authority, protocol, fields);
+    if (!headers) return headers.error();
+    const std::uint64_t stream_id = next_bidi;
+    std::string qpack_section;
+    std::vector<std::string> out;
+    if (dynamic_qpack()) {
+      auto encoded =
+          qpack_encoder.encode_field_section(headers.value(), stream_id);
+      if (!encoded) return encoded.error();
+      qpack_encoder_stream_out.append(encoded.value().encoder_stream);
+      qpack_section = std::move(encoded.value().field_section);
+      auto flushed = flush_qpack_streams();
+      if (!flushed) return flushed.error();
+      out.insert(out.end(), flushed.value().begin(), flushed.value().end());
+    } else {
+      auto encoded = qpack_encode_field_section(headers.value());
+      if (!encoded) return encoded.error();
+      qpack_section = std::move(encoded.value());
+    }
+    std::string payload = http3_encode_frame(
+                              {static_cast<std::uint64_t>(Http3FrameType::kHeaders),
+                               std::move(qpack_section)})
+                              .value();
+    auto sent = send_on_stream(stream_id, payload, false);
+    if (!sent) return sent.error();
+    out.insert(out.end(), sent.value().begin(), sent.value().end());
+    next_bidi += 4U;
+    connect_streams.insert(stream_id);
+    return std::make_pair(stream_id, std::move(out));
+  }
+
   // Applies decoded HEADERS fields to a response and signals completion.
   Result<void> apply_response_headers(std::uint64_t stream_id,
                                       const std::vector<HpackHeader>& fields) {
     Http3Response& response = responses[stream_id];
     bool has_status = false;
     for (const auto& field : fields) {
-      if (field.name == ":status") {
+      if (!field.name.empty() && field.name[0] == ':') {
+        if (field.name != ":status") {
+          return Error(ErrorCode::kFormat, "HTTP/3: unexpected response pseudo-header");
+        }
         response.status = std::atoi(field.value.c_str());
         if (response.status < 100 || response.status > 599) {
           return Error(ErrorCode::kFormat, "HTTP/3: invalid :status");
@@ -345,6 +426,19 @@ struct Http3Session::Impl {
     }
     if (!has_status) {
       return Error(ErrorCode::kFormat, "HTTP/3: missing :status");
+    }
+    if (connect_streams.count(stream_id) != 0U) {
+      // RFC 9114 section 4.4 / RFC 9220 section 4: a 2xx response turns the
+      // stream into a bidirectional byte tunnel; no FIN is sent by the server.
+      if (response.status >= 200 && response.status <= 299) {
+        for (const auto& field : response.fields) {
+          if (field.name == "transfer-encoding") {
+            return Error(ErrorCode::kFormat,
+                         "HTTP/3: 2xx CONNECT response must not use transfer-encoding");
+          }
+        }
+        connect_established.insert(stream_id);
+      }
     }
     response_ready[stream_id] = true;
     return {};
@@ -394,6 +488,10 @@ struct Http3Session::Impl {
     blocked_headers.erase(stream_id);
     responses.erase(stream_id);
     response_ready.erase(stream_id);
+    connect_streams.erase(stream_id);
+    connect_established.erase(stream_id);
+    connect_data.erase(stream_id);
+    local_fin_streams.erase(stream_id);
     return drain_decoder_instructions();
   }
 
@@ -502,6 +600,12 @@ struct Http3Session::Impl {
         if (!settings) return settings.error();
         auto applied = apply_peer_qpack_settings(qpack_encoder, settings.value());
         if (!applied) return applied;
+        for (const auto& entry : settings.value()) {
+          if (entry.first == kHttp3SettingEnableConnectProtocol &&
+              entry.second == 1U) {
+            peer_enable_connect_protocol = true;
+          }
+        }
         peer_settings = std::move(settings.value());
       } else if (frame.type ==
                  static_cast<std::uint64_t>(Http3FrameType::kGoaway)) {
@@ -545,6 +649,14 @@ struct Http3Session::Impl {
       return apply_response_headers(stream_id, fields);
     }
     if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kData)) {
+      if (connect_established.count(stream_id) != 0U) {
+        std::string& tunnel = connect_data[stream_id];
+        if (tunnel.size() + frame.payload.size() > options.max_response_body) {
+          return Error(ErrorCode::kFormat, "HTTP/3: CONNECT tunnel buffer too large");
+        }
+        tunnel.append(frame.payload);
+        return {};
+      }
       Http3Response& response = responses[stream_id];
       if (response.body.size() + frame.payload.size() >
           options.max_response_body) {
@@ -608,6 +720,18 @@ Result<std::string> Http3Session::client_control_stream(
 Result<std::vector<std::string>> Http3Session::submit(
     const Http3Request& request) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (request.method == "CONNECT") {
+    auto opened = impl_->open_connect(request.authority, request.protocol,
+                                      request.fields);
+    if (!opened) return opened.error();
+    std::vector<std::string> out = std::move(opened.value().second);
+    if (!request.body.empty()) {
+      auto sent = send_connect_data(opened.value().first, request.body);
+      if (!sent) return sent.error();
+      out.insert(out.end(), sent.value().begin(), sent.value().end());
+    }
+    return out;
+  }
   if (impl_->peer_goaway_id.has_value() &&
       impl_->next_bidi >= impl_->peer_goaway_id.value()) {
     return Error(ErrorCode::kInvalidState, "HTTP/3: peer GOAWAY blocks new streams");
@@ -617,7 +741,7 @@ Result<std::vector<std::string>> Http3Session::submit(
   }
   auto headers = http3_encode_request_headers(
       request.method, request.scheme, request.authority, request.path,
-      request.fields);
+      request.fields, request.protocol);
   if (!headers) return headers.error();
   std::string qpack_section;
   std::vector<std::string> out;
@@ -654,6 +778,87 @@ Result<std::vector<std::string>> Http3Session::submit(
   impl_->next_bidi += 4U;
   out.insert(out.end(), sent.value().begin(), sent.value().end());
   return out;
+}
+
+Result<std::uint64_t> Http3Session::submit_connect(
+    std::string_view authority, std::string_view protocol,
+    const std::vector<HpackHeader>& fields) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  auto opened = impl_->open_connect(authority, protocol, fields);
+  if (!opened) return opened.error();
+  // Owned-QUIC mode returns datagrams from open_connect(); keep them in
+  // pending_out so drain() delivers them to the caller.
+  impl_->pending_out.insert(impl_->pending_out.end(),
+                            opened.value().second.begin(),
+                            opened.value().second.end());
+  return opened.value().first;
+}
+
+Result<std::optional<Http3Response>> Http3Session::take_connect_response(
+    std::uint64_t stream_id) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (impl_->connect_streams.count(stream_id) == 0U) {
+    return Error(ErrorCode::kInvalidArgument, "HTTP/3: not a CONNECT stream");
+  }
+  if (!impl_->response_ready[stream_id]) {
+    return std::optional<Http3Response>{};
+  }
+  const bool established = impl_->connect_established.count(stream_id) != 0U;
+  if (!established && !impl_->stream_fin[stream_id]) {
+    return std::optional<Http3Response>{};
+  }
+  Http3Response result = std::move(impl_->responses[stream_id]);
+  impl_->responses.erase(stream_id);
+  impl_->response_ready.erase(stream_id);
+  return std::optional<Http3Response>(std::move(result));
+}
+
+Result<std::vector<std::string>> Http3Session::send_connect_data(
+    std::uint64_t stream_id, std::string_view data, bool fin) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (impl_->connect_established.count(stream_id) == 0U) {
+    return Error(ErrorCode::kInvalidState,
+                 "HTTP/3: CONNECT tunnel is not established");
+  }
+  // FIN is directional in RFC 9000: receiving the peer's FIN must not prevent
+  // sending our own FIN on the opposite half of the tunnel.
+  if (impl_->local_fin_streams.count(stream_id) != 0U) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: CONNECT stream is closed");
+  }
+  if (impl_->is_closed()) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: connection is closed");
+  }
+  std::string payload;
+  if (!data.empty()) {
+    auto frame = http3_encode_frame(
+        {static_cast<std::uint64_t>(Http3FrameType::kData), std::string(data)});
+    if (!frame) return frame.error();
+    payload = std::move(frame.value());
+  }
+  auto sent = impl_->send_on_stream(stream_id, payload, fin);
+  if (!sent) return sent.error();
+  if (fin) impl_->local_fin_streams.insert(stream_id);
+  return sent;
+}
+
+std::string Http3Session::take_connect_data(std::uint64_t stream_id) {
+  if (!impl_) return {};
+  auto it = impl_->connect_data.find(stream_id);
+  if (it == impl_->connect_data.end()) return {};
+  std::string out = std::move(it->second);
+  impl_->connect_data.erase(it);
+  return out;
+}
+
+Result<std::vector<std::string>> Http3Session::finish_connect(
+    std::uint64_t stream_id) {
+  return send_connect_data(stream_id, {}, true);
+}
+
+bool Http3Session::connect_closed(std::uint64_t stream_id) const noexcept {
+  if (!impl_) return false;
+  auto it = impl_->stream_fin.find(stream_id);
+  return it != impl_->stream_fin.end() && it->second;
 }
 
 Result<std::size_t> Http3Session::receive_packet(std::string_view packet,
@@ -792,14 +997,15 @@ bool is_client_request_stream(std::uint64_t stream_id) {
 }
 
 Result<void> apply_request_fields(const std::vector<HpackHeader>& fields,
+                                  const Http3SessionOptions& options,
                                   Http3Request* request) {
   Http3Request tmp;
-  tmp.body.clear();
   bool pseudo_phase = true;
   bool has_method = false;
   bool has_scheme = false;
   bool has_path = false;
   bool has_authority = false;
+  bool has_protocol = false;
   for (const auto& field : fields) {
     if (field.name.empty()) {
       return Error(ErrorCode::kFormat, "HTTP/3: empty header name");
@@ -829,6 +1035,12 @@ Result<void> apply_request_fields(const std::vector<HpackHeader>& fields,
         }
         has_authority = true;
         tmp.authority = field.value;
+      } else if (field.name == ":protocol") {
+        if (has_protocol || field.value.empty()) {
+          return Error(ErrorCode::kFormat, "HTTP/3: invalid :protocol");
+        }
+        has_protocol = true;
+        tmp.protocol = field.value;
       } else {
         return Error(ErrorCode::kFormat, "HTTP/3: unsupported request pseudo-header");
       }
@@ -837,8 +1049,28 @@ Result<void> apply_request_fields(const std::vector<HpackHeader>& fields,
       tmp.fields.push_back(field);
     }
   }
-  if (!has_method || !has_scheme || !has_path) {
-    return Error(ErrorCode::kFormat, "HTTP/3: missing request pseudo-header");
+  if (!has_method) {
+    return Error(ErrorCode::kFormat, "HTTP/3: missing :method");
+  }
+  if (tmp.method == "CONNECT") {
+    // RFC 9114 section 4.4 and RFC 9220 section 4.
+    if (has_scheme || has_path) {
+      return Error(ErrorCode::kFormat,
+                   "HTTP/3: CONNECT must not include :scheme or :path");
+    }
+    if (!has_authority || tmp.authority.empty()) {
+      return Error(ErrorCode::kFormat, "HTTP/3: CONNECT requires :authority");
+    }
+    if (has_protocol && !options.enable_connect_protocol) {
+      return Error(ErrorCode::kFormat, "HTTP/3: Extended CONNECT not enabled");
+    }
+  } else {
+    if (has_protocol) {
+      return Error(ErrorCode::kFormat, "HTTP/3: :protocol requires CONNECT");
+    }
+    if (!has_scheme || !has_path) {
+      return Error(ErrorCode::kFormat, "HTTP/3: missing request pseudo-header");
+    }
   }
   *request = std::move(tmp);
   return {};
@@ -867,6 +1099,12 @@ struct Http3ServerSession::Impl {
   std::set<std::uint64_t> received_requests;
   std::set<std::uint64_t> responded_streams;
   std::set<std::uint64_t> ignored_streams;
+  // RFC 9114 section 4.4 / RFC 9220 CONNECT tunnel state.
+  std::set<std::uint64_t> connect_streams;
+  std::set<std::uint64_t> connect_accepted;
+  std::set<std::uint64_t> local_fin_streams;
+  std::map<std::uint64_t, std::string> connect_data;
+  bool peer_enable_connect_protocol = false;
 
   std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> peer_settings;
   std::optional<std::uint64_t> client_goaway_id;
@@ -987,17 +1225,22 @@ struct Http3ServerSession::Impl {
     requests.erase(stream_id);
     request_headers_ready.erase(stream_id);
     received_requests.erase(stream_id);
+    connect_streams.erase(stream_id);
+    connect_accepted.erase(stream_id);
+    connect_data.erase(stream_id);
+    local_fin_streams.erase(stream_id);
     return drain_decoder_instructions();
   }
 
   Result<void> apply_request_headers(std::uint64_t stream_id,
                                      const std::vector<HpackHeader>& fields) {
     Http3Request parsed;
-    auto ok = apply_request_fields(fields, &parsed);
+    auto ok = apply_request_fields(fields, options, &parsed);
     if (!ok) return ok;
     if (requests.count(stream_id) != 0U) {
       parsed.body = std::move(requests[stream_id].body);
     }
+    if (parsed.method == "CONNECT") connect_streams.insert(stream_id);
     requests[stream_id] = std::move(parsed);
     request_headers_ready[stream_id] = true;
     received_requests.insert(stream_id);
@@ -1069,6 +1312,9 @@ struct Http3ServerSession::Impl {
       settings_values.emplace_back(kHttp3SettingQpackBlockedStreams,
                                    options.qpack_blocked_streams);
     }
+    if (options.enable_connect_protocol) {
+      settings_values.emplace_back(kHttp3SettingEnableConnectProtocol, 1U);
+    }
     Http3Frame settings;
     settings.type = static_cast<std::uint64_t>(Http3FrameType::kSettings);
     auto payload = http3_encode_settings(settings_values);
@@ -1104,6 +1350,12 @@ struct Http3ServerSession::Impl {
       if (!settings) return settings.error();
       auto applied = apply_peer_qpack_settings(qpack_encoder, settings.value());
       if (!applied) return applied;
+      for (const auto& entry : settings.value()) {
+        if (entry.first == kHttp3SettingEnableConnectProtocol &&
+            entry.second == 1U) {
+          peer_enable_connect_protocol = true;
+        }
+      }
       peer_settings = std::move(settings.value());
       return {};
     }
@@ -1162,6 +1414,14 @@ struct Http3ServerSession::Impl {
       return apply_request_headers(stream_id, fields.value());
     }
     if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kData)) {
+      if (connect_accepted.count(stream_id) != 0U) {
+        std::string& tunnel = connect_data[stream_id];
+        if (tunnel.size() + frame.payload.size() > options.max_request_body) {
+          return Error(ErrorCode::kFormat, "HTTP/3: CONNECT tunnel buffer too large");
+        }
+        tunnel.append(frame.payload);
+        return {};
+      }
       auto& body = requests[stream_id].body;
       if (body.size() + frame.payload.size() > options.max_request_body) {
         return Error(ErrorCode::kFormat, "HTTP/3: request body too large");
@@ -1293,6 +1553,16 @@ Result<std::vector<std::string>> Http3ServerSession::submit_response(
   if (body.size() > impl_->options.max_response_body) {
     return Error(ErrorCode::kInvalidArgument, "HTTP/3: response body too large");
   }
+  const bool is_connect = impl_->connect_streams.count(stream_id) != 0U;
+  const bool accepted_connect = is_connect && status >= 200 && status <= 299;
+  if (accepted_connect) {
+    for (const auto& field : fields) {
+      if (field.name == "transfer-encoding") {
+        return Error(ErrorCode::kInvalidArgument,
+                     "HTTP/3: 2xx CONNECT response must not use transfer-encoding");
+      }
+    }
+  }
   impl_->current_now_ms = now_ms;
   auto headers = http3_encode_response_headers(status, fields);
   if (!headers) return headers.error();
@@ -1329,11 +1599,60 @@ Result<std::vector<std::string>> Http3ServerSession::submit_response(
                         std::string(body)})
                        .value());
   }
-  auto sent = impl_->send_on_stream(stream_id, payload, true);
+  auto sent = impl_->send_on_stream(stream_id, payload, !accepted_connect);
   if (!sent) return sent.error();
   impl_->responded_streams.insert(stream_id);
+  if (accepted_connect) impl_->connect_accepted.insert(stream_id);
   out.insert(out.end(), sent.value().begin(), sent.value().end());
   return out;
+}
+
+Result<std::vector<std::string>> Http3ServerSession::send_connect_data(
+    std::uint64_t stream_id, std::string_view data, bool fin) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (impl_->connect_accepted.count(stream_id) == 0U) {
+    return Error(ErrorCode::kInvalidState,
+                 "HTTP/3: CONNECT tunnel is not accepted");
+  }
+  // FIN is directional in RFC 9000: receiving the peer's FIN must not prevent
+  // sending our own FIN on the opposite half of the tunnel.
+  if (impl_->local_fin_streams.count(stream_id) != 0U) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: CONNECT stream is closed");
+  }
+  if (impl_->is_closed()) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: connection is closed");
+  }
+  std::string payload;
+  if (!data.empty()) {
+    auto frame = http3_encode_frame(
+        {static_cast<std::uint64_t>(Http3FrameType::kData), std::string(data)});
+    if (!frame) return frame.error();
+    payload = std::move(frame.value());
+  }
+  auto sent = impl_->send_on_stream(stream_id, payload, fin);
+  if (!sent) return sent.error();
+  if (fin) impl_->local_fin_streams.insert(stream_id);
+  return sent;
+}
+
+std::string Http3ServerSession::take_connect_data(std::uint64_t stream_id) {
+  if (!impl_) return {};
+  auto it = impl_->connect_data.find(stream_id);
+  if (it == impl_->connect_data.end()) return {};
+  std::string out = std::move(it->second);
+  impl_->connect_data.erase(it);
+  return out;
+}
+
+Result<std::vector<std::string>> Http3ServerSession::finish_connect(
+    std::uint64_t stream_id) {
+  return send_connect_data(stream_id, {}, true);
+}
+
+bool Http3ServerSession::connect_closed(std::uint64_t stream_id) const noexcept {
+  if (!impl_) return false;
+  auto it = impl_->stream_fin.find(stream_id);
+  return it != impl_->stream_fin.end() && it->second;
 }
 
 Result<std::size_t> Http3ServerSession::receive_packet(std::string_view packet,
@@ -1361,7 +1680,8 @@ Result<std::optional<Http3Request>> Http3ServerSession::take_request(
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
   auto it = impl_->requests.find(stream_id);
   if (it == impl_->requests.end() || !impl_->request_headers_ready[stream_id] ||
-      !impl_->stream_fin[stream_id] ||
+      (!impl_->stream_fin[stream_id] &&
+       impl_->connect_streams.count(stream_id) == 0U) ||
       impl_->ignored_streams.count(stream_id) != 0U) {
     return std::optional<Http3Request>{};
   }
@@ -1376,7 +1696,9 @@ std::vector<std::uint64_t> Http3ServerSession::pending_request_streams()
   std::vector<std::uint64_t> out;
   if (!impl_) return out;
   for (const auto& entry : impl_->request_headers_ready) {
-    if (entry.second && impl_->stream_fin[entry.first] &&
+    if (entry.second &&
+        (impl_->stream_fin[entry.first] ||
+         impl_->connect_streams.count(entry.first) != 0U) &&
         impl_->requests.count(entry.first) != 0U &&
         impl_->ignored_streams.count(entry.first) == 0U) {
       out.push_back(entry.first);

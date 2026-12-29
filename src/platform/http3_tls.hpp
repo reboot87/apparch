@@ -88,6 +88,19 @@ class Http3TlsClient final {
   bool early_data_accepted() const noexcept;
   std::uint64_t response_stream_id(std::uint64_t early_stream_id) const noexcept;
 
+  // RFC 9114 section 4.4 / RFC 9220 CONNECT tunnel API passthroughs.
+  foundation::Result<std::uint64_t> submit_connect(
+      std::string_view authority, std::string_view protocol = {},
+      const std::vector<HpackHeader>& fields = {}, std::int64_t now_ms = -1);
+  foundation::Result<std::optional<Http3Response>> take_connect_response(
+      std::uint64_t stream_id);
+  foundation::Result<std::vector<std::string>> send_connect_data(
+      std::uint64_t stream_id, std::string_view data, bool fin = false);
+  std::string take_connect_data(std::uint64_t stream_id);
+  foundation::Result<std::vector<std::string>> finish_connect(
+      std::uint64_t stream_id);
+  bool connect_closed(std::uint64_t stream_id) const noexcept;
+
   foundation::Result<std::optional<Http3Response>> take_response(
       std::uint64_t stream_id);
   std::uint64_t next_stream_id() const noexcept;
@@ -182,6 +195,13 @@ class Http3TlsServer final {
   foundation::Result<std::optional<Http3Request>> take_request(
       std::uint64_t stream_id);
   std::vector<std::uint64_t> pending_request_streams() const noexcept;
+  // RFC 9114 section 4.4 / RFC 9220 CONNECT tunnel API passthroughs.
+  foundation::Result<std::vector<std::string>> send_connect_data(
+      std::uint64_t stream_id, std::string_view data, bool fin = false);
+  std::string take_connect_data(std::uint64_t stream_id);
+  foundation::Result<std::vector<std::string>> finish_connect(
+      std::uint64_t stream_id);
+  bool connect_closed(std::uint64_t stream_id) const noexcept;
   foundation::Result<std::vector<std::string>> cancel_stream(
       std::uint64_t stream_id);
   foundation::Result<std::optional<
