@@ -152,6 +152,10 @@ QuicHandshakeLossStats QuicTlsSession::handshake_loss_stats() const noexcept {
   return QuicHandshakeLossStats{};
 }
 
+QuicAmplificationStats QuicTlsSession::anti_amplification_stats() const noexcept {
+  return QuicAmplificationStats{};
+}
+
 QuicFlowControlStats QuicTlsSession::flow_stats() const noexcept {
   return QuicFlowControlStats{};
 }

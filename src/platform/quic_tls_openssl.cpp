@@ -350,6 +350,12 @@ struct QuicTlsEngine {
   std::string issued_new_token;   // server token emitted via NEW_TOKEN
   std::vector<std::string> received_new_tokens;
   bool retry_used = false;    // Retry exchanged on this session
+  // RFC 9000 section 8.1: server anti-amplification accounting until the
+  // client's address is validated by a token or a Handshake/1-RTT packet.
+  std::uint64_t unvalidated_rx_bytes = 0U;
+  std::uint64_t unvalidated_tx_bytes = 0U;
+  std::uint64_t amplification_limited_packets = 0U;
+  bool client_address_validated = false;
   bool server_packet_seen = false;  // client processed a server Initial/Handshake
   bool handshake_confirmed = false;    // server: client ACKed a Handshake packet
   bool handshake_done_sent = false;    // server: HANDSHAKE_DONE emitted
@@ -1275,11 +1281,37 @@ struct QuicTlsEngine {
                 pending_local_packets.end());
       pending_local_packets.clear();
     }
-    if (!options.coalesce_packets || in.empty()) return in;
-    const std::size_t limit = options.max_datagram_size != 0U
-                                  ? options.max_datagram_size
-                                  : 4U * options.max_packet_payload;
-    return quic_coalesce_datagrams(in, limit);
+    std::vector<std::string> out;
+    if (!options.coalesce_packets || in.empty()) {
+      out = std::move(in);
+    } else {
+      const std::size_t limit = options.max_datagram_size != 0U
+                                    ? options.max_datagram_size
+                                    : 4U * options.max_packet_payload;
+      auto merged = quic_coalesce_datagrams(in, limit);
+      if (!merged.ok()) return merged.error();
+      out = std::move(merged).take();
+    }
+    // RFC 9000 section 8.1: before validating the client address, a server
+    // MUST NOT send more than three times the bytes received from that address.
+    // Drop whole datagrams that would exceed the remaining budget.
+    if (options.is_server && options.enforce_anti_amplification &&
+        !client_address_validated) {
+      const std::uint64_t allowed = 3ULL * unvalidated_rx_bytes;
+      std::uint64_t budget =
+          allowed > unvalidated_tx_bytes ? allowed - unvalidated_tx_bytes : 0U;
+      std::size_t keep = 0U;
+      for (; keep < out.size(); ++keep) {
+        if (out[keep].size() > budget) {
+          ++amplification_limited_packets;
+          break;
+        }
+        budget -= out[keep].size();
+        unvalidated_tx_bytes += out[keep].size();
+      }
+      out.resize(keep);
+    }
+    return out;
   }
 
   // ---- RFC 9002 per-space RTT, loss detection and PTO ----
@@ -2045,6 +2077,11 @@ struct QuicTlsEngine {
     const std::uint64_t largest = ls.has_rx_pn ? ls.largest_rx_pn : 0U;
     auto decoded = quic_unprotect(ls.read_keys, packet_bytes, local_scid.size(), largest);
     if (!decoded.ok()) return decoded.error();
+    // RFC 9000 section 8.1: an authenticated Handshake packet proves the
+    // client received our Initial, so its address is considered validated.
+    if (options.is_server && env.long_type == QuicLongPacketType::kHandshake) {
+      client_address_validated = true;
+    }
     const std::uint64_t pn = decoded.value().packet_number;
     if (!ls.has_rx_pn || pn > ls.largest_rx_pn) {
       ls.largest_rx_pn = pn;
@@ -2574,6 +2611,10 @@ struct QuicTlsEngine {
       return Error(ErrorCode::kInvalidState, "QUIC TLS session is closed or failed");
     }
     std::vector<std::string> out;
+    if (options.is_server && options.enforce_anti_amplification &&
+        !client_address_validated) {
+      unvalidated_rx_bytes += datagram.size();
+    }
     std::size_t pos = 0U;
     while (pos < datagram.size()) {
       const std::size_t remain = datagram.size() - pos;
@@ -2746,6 +2787,9 @@ struct QuicTlsEngine {
               if (!r.ok()) return r.error();
               return out;
             }
+            // RFC 9000 section 8.1.2/8.1.3: a valid Retry or NEW_TOKEN token
+            // validates the client address and lifts the 3x send limit.
+            client_address_validated = true;
           }
           if (levels[0].read_keys.key.size() != 16U) {
             adopt_initial_dcid_for_server(env.dcid);
@@ -3193,6 +3237,18 @@ QuicHandshakeLossStats QuicTlsSession::handshake_loss_stats() const noexcept {
   stats.handshake_pto_count = hs.pto_count;
   stats.handshake_lost_packets = hs.loss_packets;
   stats.handshake_pto_probes = hs.pto_probes;
+  return stats;
+}
+
+QuicAmplificationStats QuicTlsSession::anti_amplification_stats() const noexcept {
+  QuicAmplificationStats stats;
+  if (!impl_) return stats;
+  const auto& eng = impl_->engine;
+  stats.received_bytes = eng.unvalidated_rx_bytes;
+  stats.sent_bytes = eng.unvalidated_tx_bytes;
+  stats.limit_bytes = 3ULL * eng.unvalidated_rx_bytes;
+  stats.limited_packets = eng.amplification_limited_packets;
+  stats.address_validated = eng.client_address_validated;
   return stats;
 }
 

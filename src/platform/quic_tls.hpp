@@ -138,6 +138,16 @@ struct QuicHandshakeLossStats {
   std::uint64_t handshake_pto_probes = 0;
 };
 
+// RFC 9000 section 8.1 server anti-amplification limit before client address
+// validation (at most 3x the bytes received from an unvalidated address).
+struct QuicAmplificationStats {
+  std::uint64_t received_bytes = 0U;
+  std::uint64_t sent_bytes = 0U;
+  std::uint64_t limit_bytes = 0U;
+  std::uint64_t limited_packets = 0U;
+  bool address_validated = false;
+};
+
 struct QuicTlsOptions {
   bool is_server = false;
   // Client: Initial Destination Connection ID (0x1..0x14 bytes; an 8-byte
@@ -220,6 +230,11 @@ struct QuicTlsOptions {
   std::string address_token_key;
   bool issue_new_token = false;
   std::string initial_token;
+  // RFC 9000 section 8.1: server enforces the 3x anti-amplification limit on
+  // datagrams sent to an unvalidated client address until the client proves
+  // address ownership (valid Retry/NEW_TOKEN token or Handshake/1-RTT packet).
+  // Enabled by default; disable only for controlled test environments.
+  bool enforce_anti_amplification = true;
 };
 
 // Caller-driven TLS 1.3 + QUIC handshake and 1-RTT stream session.
@@ -299,6 +314,8 @@ class QuicTlsSession final {
   QuicCongestionStats congestion_stats() const noexcept;
   // RFC 9002 loss/PTO state of the Initial and Handshake packet number spaces.
   QuicHandshakeLossStats handshake_loss_stats() const noexcept;
+  // RFC 9000 section 8.1 server anti-amplification accounting.
+  QuicAmplificationStats anti_amplification_stats() const noexcept;
   QuicFlowControlStats flow_stats() const noexcept;
   QuicEcnStats ecn_stats() const noexcept;
   // ECN codepoint for the IP header of datagrams emitted by this session.

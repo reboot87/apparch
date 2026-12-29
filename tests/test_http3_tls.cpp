@@ -498,7 +498,12 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 survives dropped Handshake flight vi
   if (!quic_tls_available()) return;
 
   auto client_raw = QuicTlsSession::create(make_client_options(true));
-  auto server_raw = QuicTlsSession::create(make_server_options());
+  // Simulates a client whose address was already validated via NEW_TOKEN;
+  // otherwise RFC 9000 section 8.1 caps the server at 3x received bytes while
+  // this test deliberately drops the entire Handshake flight.
+  auto server_tls_opts = make_server_options();
+  server_tls_opts.enforce_anti_amplification = false;
+  auto server_raw = QuicTlsSession::create(server_tls_opts);
   APPARCH_CHECK(client_raw.ok() && server_raw.ok());
   if (!client_raw.ok() || !server_raw.ok()) return;
 

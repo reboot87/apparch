@@ -413,6 +413,10 @@ APPARCH_TEST_CASE("QuicTlsSession handles coalesced datagrams and PTO retransmis
 
   QuicTlsOptions client_opts = make_client_options();
   QuicTlsOptions server_opts = make_server_options();
+  // Simulates a client whose address was already validated (e.g. via
+  // NEW_TOKEN): dropping whole flights requires unbounded PTO retransmits,
+  // whereas an unvalidated address is capped at 3x by RFC 9000 section 8.1.
+  server_opts.enforce_anti_amplification = false;
 
   // Part 1: coalesced Initial+Handshake packets in a single UDP datagram.
   {
@@ -1160,6 +1164,7 @@ APPARCH_TEST_CASE("QuicTlsSession Retry address validation end-to-end") {
   APPARCH_CHECK(tag_ok.ok() && tag_ok.value());
   APPARCH_CHECK(server.retry_used());
   APPARCH_CHECK(!server.connected());
+  APPARCH_CHECK(!server.anti_amplification_stats().address_validated);
   APPARCH_CHECK_EQ(server.local_scid(), retry.value().scid);
   const std::string retry_scid = retry.value().scid;
   const std::string retry_token = retry.value().token;
@@ -1222,6 +1227,7 @@ APPARCH_TEST_CASE("QuicTlsSession Retry address validation end-to-end") {
   // Complete the handshake using the token-carrying Initial(s).
   APPARCH_CHECK(pump_connected(client, server, cr2.value(), {}, 1020));
   APPARCH_CHECK(client.connected() && server.connected());
+  APPARCH_CHECK(server.anti_amplification_stats().address_validated);
   APPARCH_CHECK_EQ(client.alpn(), std::string("h3"));
   APPARCH_CHECK_EQ(client.initial_dcid(), std::string("Initial1"));
   APPARCH_CHECK_EQ(server.initial_dcid(), std::string("Initial1"));
@@ -1334,6 +1340,75 @@ APPARCH_TEST_CASE("QuicTlsSession Retry address validation end-to-end") {
       }
     }
   }
+}
+
+APPARCH_TEST_CASE("QuicTlsSession enforces RFC 9000 anti-amplification limit") {
+  if (!quic_tls_available()) return;
+
+  auto co = make_client_options();
+  co.initial_pto_ms = 20;
+  auto so = make_server_options();
+  so.initial_pto_ms = 20;
+  auto cr = QuicTlsSession::create(co);
+  auto sr = QuicTlsSession::create(so);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client = std::move(cr).take();
+  auto server = std::move(sr).take();
+
+  auto c0 = client.start(1000);
+  APPARCH_CHECK(c0.ok());
+  if (!c0.ok()) return;
+  const std::string initial = c0.value().front();
+  auto s0 = server.receive(initial, 1001);
+  APPARCH_CHECK(s0.ok());
+  if (!s0.ok()) return;
+
+  std::uint64_t tx = 0U;
+  for (const auto& pkt : s0.value()) tx += pkt.size();
+  auto stats = server.anti_amplification_stats();
+  APPARCH_CHECK_EQ(stats.received_bytes, std::uint64_t(initial.size()));
+  APPARCH_CHECK_EQ(stats.limit_bytes, std::uint64_t(3U * initial.size()));
+  APPARCH_CHECK_EQ(stats.sent_bytes, tx);
+  APPARCH_CHECK(!stats.address_validated);
+  APPARCH_CHECK(tx <= stats.limit_bytes);
+
+  // Repeated PTO probes without fresh client datagrams must stay within 3x.
+  std::int64_t now = 1001;
+  for (int i = 0; i < 24; ++i) {
+    now += 25;
+    auto r = server.retransmit(now);
+    APPARCH_CHECK(r.ok());
+    if (!r.ok()) return;
+    for (const auto& pkt : r.value()) tx += pkt.size();
+    stats = server.anti_amplification_stats();
+    APPARCH_CHECK_EQ(stats.sent_bytes, tx);
+    APPARCH_CHECK(tx <= stats.limit_bytes);
+  }
+  APPARCH_CHECK(stats.limited_packets > 0U);
+  APPARCH_CHECK(!stats.address_validated);
+
+  // An authenticated Handshake packet from the client proves address
+  // ownership and lifts the limit.
+  for (const auto& pkt : s0.value()) {
+    auto rr = client.receive(pkt, 1010);
+    APPARCH_CHECK(rr.ok());
+    if (!rr.ok()) return;
+    for (const auto& hs : rr.value()) {
+      auto sr2 = server.receive(hs, 1011);
+      APPARCH_CHECK(sr2.ok());
+      if (!sr2.ok()) return;
+      for (const auto& p : sr2.value()) tx += p.size();
+    }
+  }
+  stats = server.anti_amplification_stats();
+  APPARCH_CHECK(stats.address_validated);
+  const auto before = stats;
+  auto more = server.retransmit(now + 30);
+  APPARCH_CHECK(more.ok());
+  stats = server.anti_amplification_stats();
+  APPARCH_CHECK_EQ(stats.received_bytes, before.received_bytes);
+  APPARCH_CHECK_EQ(stats.sent_bytes, before.sent_bytes);
 }
 
 APPARCH_TEST_CASE("QuicTlsSession resumes TLS 1.3 sessions via NewSessionTicket") {
