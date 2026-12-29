@@ -50,9 +50,9 @@
 // short-header packets matching a known peer token close the session, and
 // stateless_reset_for() builds a reset packet from the local token.
 //
-// Boundaries: TLS_AES_128_GCM_SHA256 only; CRYPTO and 1-RTT ACK/loss state are
-// tracked per encryption level with simple PTO backoff for handshake CRYPTO
-// retransmission (not full RFC 9002 PTO for Initial/Handshake spaces).
+// Boundaries: TLS_AES_128_GCM_SHA256 only; per-space Initial/Handshake loss
+// detection uses RFC 9002 packet/time thresholds and PTO probing without
+// handshake-space congestion control (cwnd/pacing apply to 1-RTT only).
 
 #include <cstddef>
 #include <cstdint>
@@ -118,6 +118,24 @@ class QuicEarlyDataReplayCache {
  private:
   mutable std::mutex mutex_;
   std::unordered_set<std::string> seen_;
+};
+
+// RFC 9002 section 5.2 / 5.3 / 6.2 per-space loss detection and PTO snapshot
+// for the Initial and Handshake packet number spaces. 1-RTT recovery metrics
+// remain in QuicCongestionStats.
+struct QuicHandshakeLossStats {
+  std::int64_t initial_smoothed_rtt_ms = 0;
+  std::int64_t initial_min_rtt_ms = 0;
+  std::int64_t initial_pto_ms = 0;
+  int initial_pto_count = 0;
+  std::uint64_t initial_lost_packets = 0;
+  std::uint64_t initial_pto_probes = 0;
+  std::int64_t handshake_smoothed_rtt_ms = 0;
+  std::int64_t handshake_min_rtt_ms = 0;
+  std::int64_t handshake_pto_ms = 0;
+  int handshake_pto_count = 0;
+  std::uint64_t handshake_lost_packets = 0;
+  std::uint64_t handshake_pto_probes = 0;
 };
 
 struct QuicTlsOptions {
@@ -232,8 +250,9 @@ class QuicTlsSession final {
       std::string_view datagram = {}, std::int64_t now_ms = -1,
       QuicEcnCodepoint ecn = QuicEcnCodepoint::kNotEct);
 
-  // Retransmits unacknowledged Initial/Handshake CRYPTO after PTO backoff and
-  // runs 1-RTT loss recovery once 1-RTT state is established.
+  // Recovers lost Initial/Handshake CRYPTO via RFC 9002 packet/time thresholds
+  // and exponential-backoff PTO probes, and runs 1-RTT loss recovery once
+  // 1-RTT state is established.
   foundation::Result<std::vector<std::string>> retransmit(std::int64_t now_ms);
 
   // 1-RTT application streams (require connected() == true).
@@ -278,6 +297,8 @@ class QuicTlsSession final {
   // Read-only metrics from the internal 1-RTT QuicConnection. Returns default
   // (zero / not validated) values before 1-RTT state is established.
   QuicCongestionStats congestion_stats() const noexcept;
+  // RFC 9002 loss/PTO state of the Initial and Handshake packet number spaces.
+  QuicHandshakeLossStats handshake_loss_stats() const noexcept;
   QuicFlowControlStats flow_stats() const noexcept;
   QuicEcnStats ecn_stats() const noexcept;
   // ECN codepoint for the IP header of datagrams emitted by this session.

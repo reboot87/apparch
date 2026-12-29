@@ -148,6 +148,10 @@ QuicCongestionStats QuicTlsSession::congestion_stats() const noexcept {
   return QuicCongestionStats{};
 }
 
+QuicHandshakeLossStats QuicTlsSession::handshake_loss_stats() const noexcept {
+  return QuicHandshakeLossStats{};
+}
+
 QuicFlowControlStats QuicTlsSession::flow_stats() const noexcept {
   return QuicFlowControlStats{};
 }

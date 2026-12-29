@@ -2323,3 +2323,126 @@ APPARCH_TEST_CASE(
     APPARCH_CHECK(got.value().fin);
   }
 }
+
+APPARCH_TEST_CASE(
+    "QuicTlsSession RFC 9002 Initial/Handshake RTT, loss thresholds and PTO") {
+  if (!quic_tls_available()) return;
+
+  // 1) Each handshake packet number space samples its own RTT and PTO.
+  {
+    auto cr = QuicTlsSession::create(make_client_options());
+    auto sr = QuicTlsSession::create(make_server_options());
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    APPARCH_CHECK(pump_handshake(cr.value(), sr.value(), 1000));
+    const auto cs = cr.value().handshake_loss_stats();
+    const auto ss = sr.value().handshake_loss_stats();
+    APPARCH_CHECK(cs.initial_smoothed_rtt_ms > 0);
+    APPARCH_CHECK(cs.handshake_smoothed_rtt_ms > 0);
+    APPARCH_CHECK(cs.initial_min_rtt_ms <= cs.initial_smoothed_rtt_ms);
+    APPARCH_CHECK(cs.handshake_min_rtt_ms <= cs.handshake_smoothed_rtt_ms);
+    APPARCH_CHECK(cs.initial_pto_ms >= cs.initial_smoothed_rtt_ms);
+    APPARCH_CHECK(cs.handshake_pto_ms >= cs.handshake_smoothed_rtt_ms);
+    APPARCH_CHECK(ss.initial_smoothed_rtt_ms > 0);
+    APPARCH_CHECK(ss.handshake_smoothed_rtt_ms > 0);
+    APPARCH_CHECK_EQ(cs.initial_pto_probes, 0U);
+    APPARCH_CHECK_EQ(cs.handshake_pto_probes, 0U);
+  }
+
+  // 2) Packet-threshold loss retransmits on ACK before any PTO expires, and
+  // PTO probes follow exponential backoff once the timer does expire.
+  {
+    auto co = make_client_options();
+    auto so = make_server_options();
+    co.max_packet_payload = 128U;  // split ClientHello into >= 3 Initial packets
+    so.max_packet_payload = 128U;
+    co.initial_pto_ms = 10000;     // no PTO during the loss-threshold phase
+    so.initial_pto_ms = 10000;
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(so);
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto& client = cr.value();
+    auto& server = sr.value();
+
+    auto start = client.start(1000);
+    APPARCH_CHECK(start.ok());
+    if (!start.ok() || start.value().size() < 3U) return;
+    std::vector<std::string> to_server;
+    for (std::size_t i = 1U; i < start.value().size(); ++i) {
+      to_server.push_back(start.value()[i]);
+    }
+    std::vector<std::string> to_client;
+    bool ok = true;
+    deliver_all(server, to_server, 1005, &to_client, &ok);
+    APPARCH_CHECK(ok);
+    deliver_all(client, to_client, 1010, &to_server, &ok);
+    APPARCH_CHECK(ok);
+    const auto fast = client.handshake_loss_stats();
+    APPARCH_CHECK(fast.initial_lost_packets > 0U);
+    APPARCH_CHECK_EQ(fast.initial_pto_probes, 0U);
+    APPARCH_CHECK(!to_server.empty());
+
+    // Now drive PTO with a short interval using the still-unacked flight.
+    co.initial_pto_ms = 200;
+    auto cr2 = QuicTlsSession::create(co);
+    auto sr2 = QuicTlsSession::create(so);
+    APPARCH_CHECK(cr2.ok() && sr2.ok());
+    if (!cr2.ok() || !sr2.ok()) return;
+    auto& c2 = cr2.value();
+    auto& s2 = sr2.value();
+    auto start2 = c2.start(2000);
+    APPARCH_CHECK(start2.ok());
+    if (!start2.ok() || start2.value().size() < 3U) return;
+    std::vector<std::string> q2s;
+    for (std::size_t i = 1U; i < start2.value().size(); ++i) {
+      q2s.push_back(start2.value()[i]);
+    }
+    std::vector<std::string> q2c;
+    deliver_all(s2, q2s, 2005, &q2c, &ok);
+    deliver_all(c2, q2c, 2010, &q2s, &ok);
+    APPARCH_CHECK(ok);
+    const std::int64_t pto = c2.handshake_loss_stats().initial_pto_ms;
+    APPARCH_CHECK(pto > 0);
+    APPARCH_CHECK_EQ(c2.handshake_loss_stats().initial_pto_probes, 0U);
+    auto p1 = c2.retransmit(2020 + pto);
+    APPARCH_CHECK(p1.ok());
+    APPARCH_CHECK_EQ(c2.handshake_loss_stats().initial_pto_probes, 1U);
+    auto p2 = c2.retransmit(2020 + 3 * pto - 1);
+    APPARCH_CHECK(p2.ok());
+    APPARCH_CHECK_EQ(c2.handshake_loss_stats().initial_pto_probes, 1U);
+    auto p3 = c2.retransmit(2020 + 3 * pto);
+    APPARCH_CHECK(p3.ok());
+    APPARCH_CHECK_EQ(c2.handshake_loss_stats().initial_pto_probes, 2U);
+
+    // Finish the interrupted handshake through retransmissions.
+    auto recover = client.retransmit(1020);
+    APPARCH_CHECK(recover.ok());
+    if (recover.ok()) {
+      for (auto& p : recover.value()) to_server.push_back(std::move(p));
+    }
+    std::int64_t now = 1030;
+    for (int round = 0; round < 80 && !(client.connected() && server.connected());
+         ++round) {
+      now += 100;
+      std::vector<std::string> next_c2s;
+      std::vector<std::string> next_s2c;
+      deliver_all(server, to_server, now, &next_s2c, &ok);
+      deliver_all(client, to_client, now, &next_c2s, &ok);
+      APPARCH_CHECK(ok);
+      to_server = std::move(next_c2s);
+      to_client = std::move(next_s2c);
+      auto crx = client.retransmit(now);
+      auto srx = server.retransmit(now);
+      if (crx.ok()) for (auto& p : crx.value()) to_server.push_back(std::move(p));
+      if (srx.ok()) for (auto& p : srx.value()) to_client.push_back(std::move(p));
+      if (to_server.empty() && to_client.empty()) {
+        auto ca = client.receive({}, now);
+        auto sa = server.receive({}, now);
+        if (ca.ok()) for (auto& p : ca.value()) to_server.push_back(std::move(p));
+        if (sa.ok()) for (auto& p : sa.value()) to_client.push_back(std::move(p));
+      }
+    }
+    APPARCH_CHECK(client.connected() && server.connected());
+  }
+}
