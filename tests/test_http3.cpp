@@ -2123,10 +2123,11 @@ APPARCH_TEST_CASE("HTTP/3 server push frame helpers") {
     APPARCH_CHECK_EQ(decoded.value().first, 7U);
     APPARCH_CHECK_EQ(decoded.value().second, std::string_view(section.value()));
   }
-  auto odd = http3_decode_push_promise(quic_encode_varint(1U).value() +
-                                       quic_encode_varint(2U).value());
+  const std::string odd_payload = quic_encode_varint(1U).value() +
+                                  quic_encode_varint(2U).value();
+  auto odd = http3_decode_push_promise(odd_payload);
   APPARCH_CHECK(odd.ok() && odd.value().first == 1U &&
-                odd.value().second == std::string("\x02", 1));
+                odd.value().second == std::string_view("\x02", 1));
   APPARCH_CHECK(!http3_decode_push_promise("").ok());
 
   auto cancel = http3_encode_cancel_push(3U);
