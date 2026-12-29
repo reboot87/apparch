@@ -1254,7 +1254,7 @@ TurnOptions mini_turn_client_options() {
   TurnOptions options;
   options.username = "turnuser";
   options.password = "turnpass";
-  options.timeout_ms = 2000;
+  options.timeout_ms = 4000;  // align with the WebRtcSession ICE timeout
   options.auto_refresh_margin_seconds = 60;
   return options;
 }

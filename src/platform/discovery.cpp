@@ -635,15 +635,38 @@ class TurnTransport {
       for (TurnFrame& f : pending_) merged.push_back(std::move(f));
       pending_ = std::move(merged);
     };
+    // RFC 8656 section 7.2.1 / RFC 5389 section 7.2.1: UDP transactions must
+    // be retransmitted over an exponentially backed off RTO while the total
+    // transaction time stays within `timeout_ms`. Stream/DTLS transports have
+    // their own reliability layer and do not duplicate requests here.
+    const bool retransmit = !stream_ && dtls_ == nullptr;
+    std::int64_t rto =
+        std::min<std::int64_t>(500, std::max<std::int64_t>(50, timeout_ms / 4));
+    std::int64_t next_retransmit = now_ms() + rto;
+    int retransmits = 0;
     while (now_ms() < deadline) {
-      const int remaining = static_cast<int>(
-          std::min<std::int64_t>(deadline - now_ms(), 60000));
+      const std::int64_t slice =
+          std::min(deadline, retransmit ? next_retransmit : deadline) - now_ms();
+      const int remaining = static_cast<int>(std::min<std::int64_t>(
+          std::max<std::int64_t>(1, slice), 60000));
       auto waited = wait_frame(remaining);
       if (!waited) {
         restore_deferred();
         return waited.error();
       }
       if (!waited.value().has_value()) {
+        if (retransmit && now_ms() < deadline &&
+            now_ms() >= next_retransmit && retransmits < 8) {
+          auto retry = send(message);
+          if (!retry) {
+            restore_deferred();
+            return retry.error();
+          }
+          ++retransmits;
+          rto = std::min<std::int64_t>(rto * 2, timeout_ms);
+          next_retransmit = now_ms() + rto;
+          continue;
+        }
         restore_deferred();
         return io_error(__func__, "timed out waiting for TURN response");
       }

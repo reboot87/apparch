@@ -1542,3 +1542,54 @@ APPARCH_TEST_CASE("TURN TCP relay rejects a UDP control connection") {
   auto allocated = TurnSession::allocate({"127.0.0.1", 3478U}, options);
   APPARCH_CHECK(!allocated.ok());
 }
+
+APPARCH_TEST_CASE("TURN UDP Allocate retransmits a dropped transaction") {
+  class DropFirstProxy {
+   public:
+    explicit DropFirstProxy(UdpSocket& socket) : socket_(socket) {}
+
+    apparch::foundation::Result<std::size_t> send_to(
+        const Endpoint& to, const void* payload, std::size_t size) {
+      if (attempts.fetch_add(1) == 0) {
+        dropped.fetch_add(1);
+        return size;
+      }
+      return socket_.send_to(to, payload, size);
+    }
+
+    IoResult receive_from(void* data, std::size_t capacity, int timeout_ms,
+                          Endpoint* from) {
+      return socket_.receive_from(data, capacity, timeout_ms, from);
+    }
+
+    std::atomic<int> attempts{0};
+    std::atomic<int> dropped{0};
+
+   private:
+    UdpSocket& socket_;
+  };
+
+  auto bound = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(bound.ok());
+  if (!bound.ok()) return;
+  auto udp = std::move(bound).take();
+  DropFirstProxy proxy(*udp);
+  FakeTurnState state;
+  std::thread server([&] { serve_turn(proxy, state); });
+  ServerGuard guard{state, server};
+
+  TurnOptions options;
+  options.username = kUsername;
+  options.password = kPassword;
+  options.timeout_ms = 2000;
+  auto allocated =
+      TurnSession::allocate({"127.0.0.1", udp->port()}, options);
+  APPARCH_CHECK(allocated.ok());
+  APPARCH_CHECK_EQ(proxy.dropped.load(), 1);
+  if (allocated.ok()) {
+    APPARCH_CHECK_EQ(allocated.value().allocation().relayed.host,
+                     std::string("198.51.100.10"));
+    APPARCH_CHECK_EQ(allocated.value().allocation().relayed.port,
+                     static_cast<std::uint16_t>(50001));
+  }
+}
