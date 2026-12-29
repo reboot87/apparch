@@ -17,8 +17,14 @@
 // through bidirectional DATA tunneling on the request stream once SETTINGS_
 // ENABLE_CONNECT_PROTOCOL (0x08) has been negotiated for :protocol requests.
 //
-// Boundaries: no server push, no Alt-Svc, no automatic GOAWAY on shutdown, no
-// congestion control or loss recovery beyond QuicConnection.
+// Server push (RFC 9114 sections 4.6, 6.2.2, 7.2.3, 7.2.5, 7.2.7) is supported
+// via client MAX_PUSH_ID, server PUSH_PROMISE on request streams, server-
+// initiated push streams (type 0x01) and CANCEL_PUSH from either endpoint,
+// including QPACK dynamic-table encoding of promised request and pushed
+// response field sections.
+//
+// Boundaries: no Alt-Svc, no automatic GOAWAY on shutdown, no congestion
+// control or loss recovery beyond QuicConnection.
 
 #include <cstddef>
 #include <cstdint>
@@ -66,6 +72,7 @@ constexpr std::uint64_t kHttp3SettingEnableConnectProtocol = 0x08;
 constexpr std::uint64_t kHttp3NoError = 0x0100;
 constexpr std::uint64_t kHttp3GeneralProtocolError = 0x0101;
 constexpr std::uint64_t kHttp3InternalError = 0x0102;
+constexpr std::uint64_t kHttp3StreamCreationError = 0x0103;
 constexpr std::uint64_t kHttp3ClosedCriticalStream = 0x0104;
 constexpr std::uint64_t kHttp3FrameUnexpected = 0x0105;
 constexpr std::uint64_t kHttp3FrameError = 0x0106;
@@ -105,6 +112,22 @@ foundation::Result<std::string> http3_encode_control_stream(
 foundation::Result<Http3Frame> http3_encode_goaway(std::uint64_t id);
 foundation::Result<std::uint64_t> http3_decode_goaway(std::string_view payload);
 
+// Server push frame helpers (RFC 9114 sections 7.2.3, 7.2.5, 7.2.7, 6.2.2).
+foundation::Result<Http3Frame> http3_encode_push_promise(
+    std::uint64_t push_id, std::string_view encoded_field_section);
+foundation::Result<std::pair<std::uint64_t, std::string_view>>
+http3_decode_push_promise(std::string_view payload);
+foundation::Result<Http3Frame> http3_encode_cancel_push(std::uint64_t push_id);
+foundation::Result<std::uint64_t> http3_decode_cancel_push(
+    std::string_view payload);
+foundation::Result<Http3Frame> http3_encode_max_push_id(
+    std::uint64_t max_push_id);
+foundation::Result<std::uint64_t> http3_decode_max_push_id(
+    std::string_view payload);
+// Push stream: stream type 0x01, push ID varint, then HTTP/3 frames.
+foundation::Result<std::string> http3_encode_push_stream(
+    std::uint64_t push_id, const std::vector<Http3Frame>& frames);
+
 // Pseudo-header helpers (RFC 9114 section 4.3, section 4.4, RFC 9220).
 // For CONNECT, scheme and path must be empty, authority non-empty, and an
 // optional non-empty `protocol` emits `:protocol` for Extended CONNECT.
@@ -135,6 +158,15 @@ struct Http3Response {
   std::string body;
 };
 
+// A fulfilled server push (RFC 9114 section 4.6): the promised request fields
+// from PUSH_PROMISE plus the final response from the matching push stream.
+struct Http3PushResponse {
+  std::uint64_t push_id = 0U;
+  Http3Request request;
+  Http3Response response;
+  std::vector<std::uint64_t> associated_request_streams;
+};
+
 struct Http3SessionOptions {
   std::uint64_t max_field_section_size = 16384U;
   std::uint64_t max_response_body = 1U << 20;
@@ -151,6 +183,10 @@ struct Http3SessionOptions {
   // Server advertises SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08 = 1) and accepts
   // Extended CONNECT requests carrying `:protocol` (RFC 9220).
   bool enable_connect_protocol = false;
+  // Client: when set, sends MAX_PUSH_ID(value) on its control stream, allowing
+  // the server to promise push IDs <= value (RFC 9114 section 7.2.7).
+  // nullopt leaves push disabled (no MAX_PUSH_ID frame is sent).
+  std::optional<std::uint64_t> max_push_id;
 };
 
 // External stream transport adapter (RFC 9114 section 3: HTTP/3 runs over
@@ -236,6 +272,21 @@ class Http3Session final {
       std::uint64_t stream_id);
   // True once a FIN has been observed from the peer on this stream.
   bool connect_closed(std::uint64_t stream_id) const noexcept;
+
+  // RFC 9114 section 7.2.7: raises the maximum push ID advertised to the
+  // server (never decreases) and returns the control-stream datagrams.
+  foundation::Result<std::vector<std::string>> increase_max_push_id(
+      std::uint64_t max_push_id);
+  // RFC 9114 section 7.2.3: asks the server to cancel a promised push and
+  // drops any buffered push state for `push_id`.
+  foundation::Result<std::vector<std::string>> cancel_push(
+      std::uint64_t push_id);
+  // Takes a fulfilled push once both PUSH_PROMISE and the final push stream
+  // have been received; returns nullopt otherwise.
+  foundation::Result<std::optional<Http3PushResponse>> take_push_response(
+      std::uint64_t push_id);
+  std::vector<std::uint64_t> pending_push_ids() const noexcept;
+  std::vector<std::uint64_t> promised_push_ids() const noexcept;
 
   // Feeds one protected QUIC datagram; parses any HTTP/3 frames on inbound
   // unidirectional and bidirectional streams. Returns frames processed.
@@ -334,6 +385,24 @@ class Http3ServerSession final {
   foundation::Result<std::vector<std::string>> finish_connect(
       std::uint64_t stream_id);
   bool connect_closed(std::uint64_t stream_id) const noexcept;
+
+  // RFC 9114 sections 4.6 / 7.2.5: sends PUSH_PROMISE on `request_stream_id`
+  // and returns the allocated push ID (sequential from 0, bounded by the
+  // client's MAX_PUSH_ID). Passing `push_id` associates the same push with an
+  // additional request stream; its promised request fields must match exactly.
+  foundation::Result<std::uint64_t> promise_push(
+      std::uint64_t request_stream_id, const Http3Request& pushed_request,
+      const std::optional<std::uint64_t>& push_id = {});
+  // RFC 9114 section 6.2.2: fulfills a promise on a server-initiated push
+  // stream (type 0x01 + push ID + HEADERS [+ DATA] + FIN).
+  foundation::Result<std::vector<std::string>> submit_push_response(
+      std::uint64_t push_id, int status, std::string_view body = {},
+      const std::vector<HpackHeader>& fields = {});
+  // RFC 9114 section 7.2.3: tells the client the promise will not be fulfilled
+  // and drops local push state.
+  foundation::Result<std::vector<std::string>> cancel_push(
+      std::uint64_t push_id);
+  std::optional<std::uint64_t> client_max_push_id() const noexcept;
 
   foundation::Result<std::size_t> receive_packet(std::string_view packet,
                                                 std::int64_t now_ms = -1);

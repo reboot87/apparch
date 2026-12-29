@@ -101,6 +101,16 @@ class Http3TlsClient final {
       std::uint64_t stream_id);
   bool connect_closed(std::uint64_t stream_id) const noexcept;
 
+  // RFC 9114 server push API passthroughs (client side).
+  foundation::Result<std::vector<std::string>> increase_max_push_id(
+      std::uint64_t max_push_id);
+  foundation::Result<std::vector<std::string>> cancel_push(
+      std::uint64_t push_id);
+  foundation::Result<std::optional<Http3PushResponse>> take_push_response(
+      std::uint64_t push_id);
+  std::vector<std::uint64_t> pending_push_ids() const noexcept;
+  std::vector<std::uint64_t> promised_push_ids() const noexcept;
+
   foundation::Result<std::optional<Http3Response>> take_response(
       std::uint64_t stream_id);
   std::uint64_t next_stream_id() const noexcept;
@@ -202,6 +212,16 @@ class Http3TlsServer final {
   foundation::Result<std::vector<std::string>> finish_connect(
       std::uint64_t stream_id);
   bool connect_closed(std::uint64_t stream_id) const noexcept;
+  // RFC 9114 server push API passthroughs (server side).
+  foundation::Result<std::uint64_t> promise_push(
+      std::uint64_t request_stream_id, const Http3Request& pushed_request,
+      const std::optional<std::uint64_t>& push_id = {}, std::int64_t now_ms = -1);
+  foundation::Result<std::vector<std::string>> submit_push_response(
+      std::uint64_t push_id, int status, std::string_view body = {},
+      const std::vector<HpackHeader>& fields = {}, std::int64_t now_ms = -1);
+  foundation::Result<std::vector<std::string>> cancel_push(
+      std::uint64_t push_id);
+  std::optional<std::uint64_t> client_max_push_id() const noexcept;
   foundation::Result<std::vector<std::string>> cancel_stream(
       std::uint64_t stream_id);
   foundation::Result<std::optional<

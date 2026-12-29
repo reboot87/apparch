@@ -1358,3 +1358,139 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 tunnels CONNECT and Extended CONNECT
   }
   APPARCH_CHECK(server.connect_closed(0U));
 }
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 exchanges server pushes") {
+  if (!quic_tls_available()) return;
+  Http3SessionOptions h3_opts;
+  h3_opts.qpack_max_table_capacity = 4096U;
+  h3_opts.qpack_blocked_streams = 16U;
+  h3_opts.max_push_id = 2U;
+
+  auto cr = QuicTlsSession::create(make_client_options(true));
+  auto sr = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client_r = Http3TlsClient::create(std::move(cr).take(), h3_opts);
+  auto server_r = Http3TlsServer::create(std::move(sr).take(), h3_opts);
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  std::int64_t now = 9500;
+  auto c0 = client.start(now);
+  auto s0 = server.start(now);
+  APPARCH_CHECK(c0.ok() && s0.ok());
+  if (!c0.ok() || !s0.ok()) return;
+  APPARCH_CHECK(pump_http3_handshake(now, client, server, std::move(c0).take(),
+                                     std::move(s0).take()));
+  APPARCH_CHECK(client.connected() && server.connected());
+  auto max_push = server.client_max_push_id();
+  APPARCH_CHECK(max_push.has_value() && max_push.value() == 2U);
+  APPARCH_CHECK(!client.increase_max_push_id(1U).ok());
+
+  Http3Request index;
+  index.method = "GET";
+  index.scheme = "https";
+  index.authority = "example.com";
+  index.path = "/index.html";
+  auto sent = client.submit(index, now);
+  APPARCH_CHECK(sent.ok());
+  std::vector<std::string> to_server = std::move(sent).take();
+  std::vector<std::string> to_client;
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+    if (server.pending_request_streams().size() == 1U) break;
+  }
+  APPARCH_CHECK_EQ(server.pending_request_streams().size(), 1U);
+  auto req = server.take_request(0U);
+  APPARCH_CHECK(req.ok() && req.value().has_value());
+
+  Http3Request bundle;
+  bundle.method = "GET";
+  bundle.scheme = "https";
+  bundle.authority = "example.com";
+  bundle.path = "/bundle.js";
+  auto p0 = server.promise_push(0U, bundle, {}, now);
+  APPARCH_CHECK(p0.ok() && p0.value() == 0U);
+  Http3Request css = bundle;
+  css.path = "/style.css";
+  auto p1 = server.promise_push(0U, css, {}, now);
+  APPARCH_CHECK(p1.ok() && p1.value() == 1U);
+  auto flush_promises = server.receive({}, now);
+  APPARCH_CHECK(flush_promises.ok());
+  if (flush_promises.ok()) {
+    for (auto& p : flush_promises.value()) to_client.push_back(std::move(p));
+  }
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+    if (client.promised_push_ids().size() == 2U) break;
+  }
+  APPARCH_CHECK_EQ(client.promised_push_ids().size(), 2U);
+
+  auto cancel = client.cancel_push(1U);
+  APPARCH_CHECK(cancel.ok());
+  if (cancel.ok()) {
+    for (auto& p : cancel.value()) to_server.push_back(std::move(p));
+  }
+  auto flush_cancel = client.receive({}, now);
+  APPARCH_CHECK(flush_cancel.ok());
+  if (flush_cancel.ok()) {
+    for (auto& p : flush_cancel.value()) to_server.push_back(std::move(p));
+  }
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+    if (!server.submit_push_response(1U, 200, "body{}").ok()) break;
+  }
+  APPARCH_CHECK(!server.submit_push_response(1U, 200, "body{}").ok());
+
+  auto fulfilled = server.submit_push_response(
+      0U, 200, "bundle();", {{"content-type", "application/javascript"}}, now);
+  APPARCH_CHECK(fulfilled.ok());
+  if (fulfilled.ok()) {
+    for (auto& p : fulfilled.value()) to_client.push_back(std::move(p));
+  }
+  auto main = server.submit_response(0U, 200, "<html/>", {}, now);
+  APPARCH_CHECK(main.ok());
+  if (main.ok()) {
+    for (auto& p : main.value()) to_client.push_back(std::move(p));
+  }
+  std::optional<Http3PushResponse> got;
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+    auto taken = client.take_push_response(0U);
+    APPARCH_CHECK(taken.ok());
+    if (taken.ok() && taken.value().has_value()) {
+      got = std::move(taken.value().value());
+      break;
+    }
+  }
+  APPARCH_CHECK(got.has_value());
+  if (got.has_value()) {
+    APPARCH_CHECK_EQ(got.value().push_id, 0U);
+    APPARCH_CHECK_EQ(got.value().request.path, std::string("/bundle.js"));
+    APPARCH_CHECK_EQ(got.value().response.status, 200);
+    APPARCH_CHECK_EQ(got.value().response.body, std::string("bundle();"));
+    APPARCH_CHECK_EQ(got.value().response.fields.size(), 1U);
+    APPARCH_CHECK_EQ(got.value().associated_request_streams.size(), 1U);
+  }
+  auto raised = client.increase_max_push_id(7U);
+  APPARCH_CHECK(raised.ok());
+  if (raised.ok()) {
+    for (auto& p : raised.value()) to_server.push_back(std::move(p));
+  }
+  for (int round = 0; round < 10; ++round) {
+    now += 5;
+    exchange_once(client, server, now, to_server, to_client);
+    if (server.client_max_push_id().has_value() &&
+        server.client_max_push_id().value() == 7U) {
+      break;
+    }
+  }
+  APPARCH_CHECK(server.client_max_push_id().has_value() &&
+                server.client_max_push_id().value() == 7U);
+}

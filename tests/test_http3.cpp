@@ -17,6 +17,7 @@ namespace {
 using apparch::platform::HpackHeader;
 using apparch::platform::Http3Frame;
 using apparch::platform::Http3FrameType;
+using apparch::platform::Http3PushResponse;
 using apparch::platform::Http3Request;
 using apparch::platform::Http3Response;
 using apparch::platform::Http3ServerSession;
@@ -71,9 +72,16 @@ using apparch::platform::quic_unprotect;
 using apparch::platform::http3_decode_frame;
 using apparch::platform::http3_decode_frames;
 using apparch::platform::http3_decode_settings;
+using apparch::platform::http3_decode_cancel_push;
+using apparch::platform::http3_decode_max_push_id;
+using apparch::platform::http3_decode_push_promise;
+using apparch::platform::http3_encode_cancel_push;
 using apparch::platform::http3_encode_connect_headers;
 using apparch::platform::http3_encode_control_stream;
 using apparch::platform::http3_encode_frame;
+using apparch::platform::http3_encode_max_push_id;
+using apparch::platform::http3_encode_push_promise;
+using apparch::platform::http3_encode_push_stream;
 using apparch::platform::http3_encode_request_headers;
 using apparch::platform::http3_encode_response_headers;
 using apparch::platform::http3_encode_settings;
@@ -2094,5 +2102,429 @@ APPARCH_TEST_CASE(
     for (const auto& p : sent.value()) {
       APPARCH_CHECK(!server.value().receive_packet(p, 100).ok());
     }
+  }
+}
+
+APPARCH_TEST_CASE("HTTP/3 server push frame helpers") {
+  auto section = qpack_encode_field_section({{":method", "GET"},
+                                             {":scheme", "https"},
+                                             {":authority", "example.com"},
+                                             {":path", "/app.js"}});
+  APPARCH_CHECK(section.ok());
+  if (!section.ok()) return;
+  auto promise = http3_encode_push_promise(7U, section.value());
+  APPARCH_CHECK(promise.ok());
+  if (!promise.ok()) return;
+  APPARCH_CHECK_EQ(promise.value().type,
+                   static_cast<std::uint64_t>(Http3FrameType::kPushPromise));
+  auto decoded = http3_decode_push_promise(promise.value().payload);
+  APPARCH_CHECK(decoded.ok());
+  if (decoded.ok()) {
+    APPARCH_CHECK_EQ(decoded.value().first, 7U);
+    APPARCH_CHECK_EQ(decoded.value().second, std::string_view(section.value()));
+  }
+  auto odd = http3_decode_push_promise(quic_encode_varint(1U).value() +
+                                       quic_encode_varint(2U).value());
+  APPARCH_CHECK(odd.ok() && odd.value().first == 1U &&
+                odd.value().second == std::string("\x02", 1));
+  APPARCH_CHECK(!http3_decode_push_promise("").ok());
+
+  auto cancel = http3_encode_cancel_push(3U);
+  APPARCH_CHECK(cancel.ok());
+  APPARCH_CHECK_EQ(cancel.value().type,
+                   static_cast<std::uint64_t>(Http3FrameType::kCancelPush));
+  auto cancel_id = http3_decode_cancel_push(cancel.value().payload);
+  APPARCH_CHECK(cancel_id.ok() && cancel_id.value() == 3U);
+  APPARCH_CHECK(!http3_decode_cancel_push(std::string("\x00\x00", 2)).ok());
+
+  auto max_push = http3_encode_max_push_id(15U);
+  APPARCH_CHECK(max_push.ok());
+  APPARCH_CHECK_EQ(max_push.value().type,
+                   static_cast<std::uint64_t>(Http3FrameType::kMaxPushId));
+  auto max_id = http3_decode_max_push_id(max_push.value().payload);
+  APPARCH_CHECK(max_id.ok() && max_id.value() == 15U);
+  APPARCH_CHECK(!http3_decode_max_push_id("").ok());
+
+  std::vector<Http3Frame> push_frames;
+  push_frames.push_back(
+      {static_cast<std::uint64_t>(Http3FrameType::kHeaders), section.value()});
+  push_frames.push_back(
+      {static_cast<std::uint64_t>(Http3FrameType::kData), "payload"});
+  auto push_stream = http3_encode_push_stream(4U, push_frames);
+  APPARCH_CHECK(push_stream.ok());
+  if (push_stream.ok()) {
+    APPARCH_CHECK_EQ(push_stream.value().substr(0U, 2U),
+                     std::string("\x01\x04", 2));
+    auto frames = http3_decode_frames(push_stream.value().substr(2U));
+    APPARCH_CHECK(frames.ok());
+    if (frames.ok()) {
+      APPARCH_CHECK_EQ(frames.value().size(), 2U);
+      APPARCH_CHECK_EQ(frames.value()[0].type,
+                       static_cast<std::uint64_t>(Http3FrameType::kHeaders));
+      APPARCH_CHECK_EQ(frames.value()[1].payload, std::string("payload"));
+    }
+  }
+}
+
+APPARCH_TEST_CASE(
+    "HTTP/3 server push PUSH_PROMISE, push stream and CANCEL_PUSH over QUIC") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client_qopts = make_peer_options(true, c2s, s2c);
+  auto server_qopts = make_peer_options(false, c2s, s2c);
+  client_qopts.max_data = client_qopts.max_stream_data =
+      client_qopts.peer_max_data = client_qopts.peer_max_stream_data = 1U << 20;
+  server_qopts.max_data = server_qopts.max_stream_data =
+      server_qopts.peer_max_data = server_qopts.peer_max_stream_data = 1U << 20;
+
+  Http3SessionOptions copts;
+  copts.max_push_id = 3U;
+  auto server =
+      Http3ServerSession::create(create_quic_or_throw(server_qopts));
+  auto client =
+      Http3Session::create(create_quic_or_throw(client_qopts), copts);
+  APPARCH_CHECK(server.ok() && client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto deliver = [](auto& dst,
+                    const apparch::foundation::Result<std::vector<std::string>>& out,
+                    std::int64_t now) {
+    if (!out.ok()) return false;
+    for (const auto& p : out.value()) {
+      if (!dst.receive_packet(p, now).ok()) return false;
+    }
+    return true;
+  };
+  auto pump = [&](int rounds, std::int64_t start_ms) {
+    std::int64_t now = start_ms;
+    for (int i = 0; i < rounds; ++i) {
+      if (!deliver(server.value(), client.value().drain(now), now)) return false;
+      if (!deliver(client.value(), server.value().drain(now), now)) return false;
+      now += 5;
+    }
+    return true;
+  };
+
+  APPARCH_CHECK(pump(3, 1000));
+  auto advertised = server.value().client_max_push_id();
+  APPARCH_CHECK(advertised.has_value() && advertised.value() == 3U);
+
+  Http3Request app_js;
+  app_js.method = "GET";
+  app_js.scheme = "https";
+  app_js.authority = "example.com";
+  app_js.path = "/app.js";
+  APPARCH_CHECK(!server.value().promise_push(0U, app_js).ok());
+
+  Http3Request index;
+  index.method = "GET";
+  index.scheme = "https";
+  index.authority = "example.com";
+  index.path = "/index.html";
+  Http3Request page2 = index;
+  page2.path = "/page2.html";
+  APPARCH_CHECK(deliver(server.value(), client.value().submit(index), 1080));
+  APPARCH_CHECK(deliver(server.value(), client.value().submit(page2), 1085));
+  APPARCH_CHECK(pump(3, 1100));
+  auto req0 = server.value().take_request(0U);
+  auto req4 = server.value().take_request(4U);
+  APPARCH_CHECK(req0.ok() && req0.value().has_value());
+  APPARCH_CHECK(req4.ok() && req4.value().has_value());
+
+  // PUSH_PROMISE frames must precede the final responses on request streams.
+  auto push0 = server.value().promise_push(0U, app_js);
+  APPARCH_CHECK(push0.ok() && push0.value() == 0U);
+  auto duplicate = server.value().promise_push(4U, app_js, 0U);
+  APPARCH_CHECK(duplicate.ok() && duplicate.value() == 0U);
+  Http3Request other_js = app_js;
+  other_js.path = "/other.js";
+  APPARCH_CHECK(!server.value().promise_push(0U, other_js, 0U).ok());
+  Http3Request unsafe;
+  unsafe.method = "POST";
+  unsafe.scheme = "https";
+  unsafe.authority = "example.com";
+  unsafe.path = "/app.js";
+  APPARCH_CHECK(!server.value().promise_push(0U, unsafe).ok());
+
+  Http3Request css = app_js;
+  css.path = "/style.css";
+  auto push1 = server.value().promise_push(0U, css);
+  APPARCH_CHECK(push1.ok() && push1.value() == 1U);
+  Http3Request icon = app_js;
+  icon.path = "/icon.png";
+  auto push2 = server.value().promise_push(0U, icon);
+  APPARCH_CHECK(push2.ok() && push2.value() == 2U);
+  Http3Request extra = app_js;
+  extra.path = "/extra.js";
+  auto push3 = server.value().promise_push(0U, extra);
+  APPARCH_CHECK(push3.ok() && push3.value() == 3U);
+  extra.path = "/overflow.js";
+  APPARCH_CHECK(!server.value().promise_push(0U, extra).ok());
+  APPARCH_CHECK(deliver(client.value(), server.value().drain(1120), 1120));
+  auto promised = client.value().promised_push_ids();
+  APPARCH_CHECK_EQ(promised.size(), 4U);
+
+  // Client cancels push 1 before the server opens its push stream.
+  APPARCH_CHECK(!client.value().cancel_push(99U).ok());
+  auto client_cancel = client.value().cancel_push(1U);
+  APPARCH_CHECK(deliver(server.value(), client_cancel, 1150));
+  APPARCH_CHECK(!server.value().submit_push_response(1U, 200, "body{}").ok());
+
+  // Server fulfills push 0 and cancels push 2.
+  auto fulfilled = server.value().submit_push_response(
+      0U, 200, "console.log(1);",
+      {{"content-type", "application/javascript"}});
+  APPARCH_CHECK(fulfilled.ok());
+  APPARCH_CHECK(deliver(client.value(), fulfilled, 1170));
+  APPARCH_CHECK(!server.value().submit_push_response(0U, 200, "again").ok());
+  auto server_cancel = server.value().cancel_push(2U);
+  APPARCH_CHECK(server_cancel.ok());
+  APPARCH_CHECK(deliver(client.value(), server_cancel, 1175));
+  APPARCH_CHECK(!server.value().cancel_push(2U).ok());
+
+  // Final responses on the triggering request streams.
+  auto main_resp = server.value().submit_response(0U, 200, "<html>ok</html>");
+  APPARCH_CHECK(deliver(client.value(), main_resp, 1180));
+  auto page2_resp = server.value().submit_response(4U, 200, "<html>two</html>");
+  APPARCH_CHECK(deliver(client.value(), page2_resp, 1185));
+
+  auto ready = client.value().pending_push_ids();
+  APPARCH_CHECK_EQ(ready.size(), 1U);
+  if (!ready.empty()) APPARCH_CHECK_EQ(ready[0], 0U);
+  auto taken = client.value().take_push_response(0U);
+  APPARCH_CHECK(taken.ok() && taken.value().has_value());
+  if (taken.ok() && taken.value().has_value()) {
+    const Http3PushResponse& push = taken.value().value();
+    APPARCH_CHECK_EQ(push.push_id, 0U);
+    APPARCH_CHECK_EQ(push.request.path, std::string("/app.js"));
+    APPARCH_CHECK_EQ(push.request.authority, std::string("example.com"));
+    APPARCH_CHECK_EQ(push.response.status, 200);
+    APPARCH_CHECK_EQ(push.response.body, std::string("console.log(1);"));
+    APPARCH_CHECK_EQ(push.response.fields.size(), 1U);
+    APPARCH_CHECK_EQ(push.response.fields[0].name, std::string("content-type"));
+    APPARCH_CHECK_EQ(push.associated_request_streams.size(), 2U);
+    APPARCH_CHECK_EQ(push.associated_request_streams[0], 0U);
+    APPARCH_CHECK_EQ(push.associated_request_streams[1], 4U);
+  }
+  APPARCH_CHECK(!client.value().take_push_response(0U).value().has_value());
+  promised = client.value().promised_push_ids();
+  APPARCH_CHECK_EQ(promised.size(), 1U);
+  if (!promised.empty()) APPARCH_CHECK_EQ(promised[0], 3U);
+
+  // MAX_PUSH_ID can be raised but never lowered.
+  APPARCH_CHECK(!client.value().increase_max_push_id(2U).ok());
+  auto raised = client.value().increase_max_push_id(7U);
+  APPARCH_CHECK(deliver(server.value(), raised, 1200));
+  advertised = server.value().client_max_push_id();
+  APPARCH_CHECK(advertised.has_value() && advertised.value() == 7U);
+  Http3Request page3 = index;
+  page3.path = "/page3.html";
+  APPARCH_CHECK(deliver(server.value(), client.value().submit(page3), 1210));
+  APPARCH_CHECK(pump(3, 1250));
+  auto req8 = server.value().take_request(8U);
+  APPARCH_CHECK(req8.ok() && req8.value().has_value());
+  extra.path = "/extra.js";
+  auto push4 = server.value().promise_push(8U, extra);
+  APPARCH_CHECK(push4.ok() && push4.value() == 4U);
+  APPARCH_CHECK(deliver(client.value(), server.value().drain(1270), 1270));
+  APPARCH_CHECK(deliver(client.value(),
+                        server.value().submit_push_response(4U, 200, "more"),
+                        1275));
+  APPARCH_CHECK(deliver(client.value(),
+                        server.value().submit_response(8U, 200, "<html>3</html>"),
+                        1280));
+  auto taken4 = client.value().take_push_response(4U);
+  APPARCH_CHECK(taken4.ok() && taken4.value().has_value());
+  if (taken4.ok() && taken4.value().has_value()) {
+    APPARCH_CHECK_EQ(taken4.value().value().request.path, std::string("/extra.js"));
+    APPARCH_CHECK_EQ(taken4.value().value().response.body, std::string("more"));
+  }
+  APPARCH_CHECK(pump(2, 1300));
+}
+
+APPARCH_TEST_CASE("HTTP/3 server push protocol errors") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto packet = [](const QuicKeys& keys, std::string_view dcid,
+                   std::uint64_t pn, std::uint64_t stream_id,
+                   std::string_view data, bool fin) {
+    QuicFrame frame;
+    frame.type = static_cast<std::uint64_t>(QuicFrameType::kStream) |
+                 kQuicStreamBitOff | kQuicStreamBitLen |
+                 (fin ? kQuicStreamBitFin : 0U);
+    frame.stream_id = stream_id;
+    frame.offset = 0U;
+    frame.fin = fin;
+    frame.data.assign(data);
+    std::string payload = quic_encode_frame(frame).value();
+    QuicHeader hdr;
+    hdr.long_header = false;
+    hdr.dcid.assign(dcid);
+    hdr.packet_number = pn;
+    auto enc = quic_encode_header(hdr, quic_packet_number_length(pn, 0U),
+                                  payload.size());
+    return quic_protect_packet(keys, false, enc.value().bytes,
+                               enc.value().pn_offset, enc.value().pn_length, pn,
+                               payload)
+        .value();
+  };
+  auto settings_frame = []() {
+    return http3_encode_frame(
+               {static_cast<std::uint64_t>(Http3FrameType::kSettings),
+                http3_encode_settings(
+                    {{kHttp3SettingMaxFieldSectionSize, 16384U}})
+                    .value()})
+        .value();
+  };
+
+  // Client rejects MAX_PUSH_ID sent by the server on the control stream.
+  {
+    auto client = Http3Session::create(create_quic_or_throw(
+        make_peer_options(true, c2s, s2c)));
+    APPARCH_CHECK(client.ok());
+    if (!client.ok()) return;
+    std::string data = quic_encode_varint(kHttp3ControlStreamType).value();
+    data.append(settings_frame());
+    data.append(http3_encode_frame(http3_encode_max_push_id(5U).value()).value());
+    APPARCH_CHECK(!client.value()
+                       .receive_packet(packet(s2c, "client-scid", 1U, 3U, data,
+                                              false),
+                                       100)
+                       .ok());
+  }
+  // Client rejects a push stream referencing a push ID above MAX_PUSH_ID.
+  {
+    Http3SessionOptions opts;
+    opts.max_push_id = 1U;
+    auto client = Http3Session::create(
+        create_quic_or_throw(make_peer_options(true, c2s, s2c)), opts);
+    APPARCH_CHECK(client.ok());
+    if (!client.ok()) return;
+    auto frames = std::vector<Http3Frame>{
+        {static_cast<std::uint64_t>(Http3FrameType::kHeaders), "section"}};
+    auto stream = http3_encode_push_stream(9U, frames);
+    APPARCH_CHECK(stream.ok());
+    if (stream.ok()) {
+      APPARCH_CHECK(!client.value()
+                         .receive_packet(packet(s2c, "client-scid", 1U, 15U,
+                                                stream.value(), true),
+                                         100)
+                         .ok());
+    }
+  }
+  // Server rejects a decreasing MAX_PUSH_ID and an unpromised CANCEL_PUSH.
+  {
+    auto server = Http3ServerSession::create(create_quic_or_throw(
+        make_peer_options(false, c2s, s2c)));
+    APPARCH_CHECK(server.ok());
+    if (!server.ok()) return;
+    std::string data = quic_encode_varint(kHttp3ControlStreamType).value();
+    data.append(settings_frame());
+    data.append(http3_encode_frame(http3_encode_max_push_id(5U).value()).value());
+    data.append(http3_encode_frame(http3_encode_max_push_id(3U).value()).value());
+    APPARCH_CHECK(!server.value()
+                       .receive_packet(packet(c2s, "server-scid", 1U, 2U, data,
+                                              false),
+                                       100)
+                       .ok());
+  }
+  {
+    auto server = Http3ServerSession::create(create_quic_or_throw(
+        make_peer_options(false, c2s, s2c)));
+    APPARCH_CHECK(server.ok());
+    if (!server.ok()) return;
+    std::string data = quic_encode_varint(kHttp3ControlStreamType).value();
+    data.append(settings_frame());
+    data.append(http3_encode_frame(http3_encode_max_push_id(5U).value()).value());
+    data.append(http3_encode_frame(http3_encode_cancel_push(2U).value()).value());
+    APPARCH_CHECK(!server.value()
+                       .receive_packet(packet(c2s, "server-scid", 1U, 2U, data,
+                                              false),
+                                       100)
+                       .ok());
+  }
+}
+
+APPARCH_TEST_CASE(
+    "HTTP/3 server push with QPACK dynamic table and Section Acknowledgment") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client_qopts = make_peer_options(true, c2s, s2c);
+  auto server_qopts = make_peer_options(false, c2s, s2c);
+  client_qopts.max_data = client_qopts.max_stream_data =
+      client_qopts.peer_max_data = client_qopts.peer_max_stream_data = 1U << 20;
+  server_qopts.max_data = server_qopts.max_stream_data =
+      server_qopts.peer_max_data = server_qopts.peer_max_stream_data = 1U << 20;
+
+  Http3SessionOptions opts;
+  opts.qpack_max_table_capacity = 1024U;
+  opts.qpack_blocked_streams = 16U;
+  Http3SessionOptions copts = opts;
+  copts.max_push_id = 2U;
+  auto server = Http3ServerSession::create(
+      create_quic_or_throw(server_qopts), opts);
+  auto client = Http3Session::create(
+      create_quic_or_throw(client_qopts), copts);
+  APPARCH_CHECK(server.ok() && client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto deliver = [](auto& dst,
+                    const apparch::foundation::Result<std::vector<std::string>>& out,
+                    std::int64_t now) {
+    if (!out.ok()) return false;
+    for (const auto& p : out.value()) {
+      if (!dst.receive_packet(p, now).ok()) return false;
+    }
+    return true;
+  };
+  auto pump = [&](int rounds, std::int64_t start_ms) {
+    std::int64_t now = start_ms;
+    for (int i = 0; i < rounds; ++i) {
+      if (!deliver(server.value(), client.value().drain(now), now)) return false;
+      if (!deliver(client.value(), server.value().drain(now), now)) return false;
+      now += 5;
+    }
+    return true;
+  };
+
+  APPARCH_CHECK(pump(3, 1000));
+  Http3Request index;
+  index.method = "GET";
+  index.scheme = "https";
+  index.authority = "example.com";
+  index.path = "/index.html";
+  auto sent = client.value().submit(index);
+  APPARCH_CHECK(sent.ok());
+  APPARCH_CHECK(deliver(server.value(), sent, 1080));
+  APPARCH_CHECK(pump(3, 1100));
+  auto req = server.value().take_request(0U);
+  APPARCH_CHECK(req.ok() && req.value().has_value());
+  Http3Request pushed;
+  pushed.method = "GET";
+  pushed.scheme = "https";
+  pushed.authority = "example.com";
+  pushed.path = "/generated/app.js";
+  auto id = server.value().promise_push(0U, pushed);
+  APPARCH_CHECK(id.ok() && id.value() == 0U);
+  auto fulfilled = server.value().submit_push_response(
+      0U, 200, "let x = 'dynamic qpack';",
+      {{"content-type", "application/javascript"},
+       {"cache-control", "max-age=600"}});
+  APPARCH_CHECK(fulfilled.ok());
+  APPARCH_CHECK(deliver(client.value(), fulfilled, 1150));
+  APPARCH_CHECK(deliver(client.value(),
+                        server.value().submit_response(0U, 200, "<html/>"),
+                        1155));
+  APPARCH_CHECK(pump(4, 1200));
+  APPARCH_CHECK(server.value().qpack_known_received_count() > 0U);
+  auto push = client.value().take_push_response(0U);
+  APPARCH_CHECK(push.ok() && push.value().has_value());
+  if (push.ok() && push.value().has_value()) {
+    APPARCH_CHECK_EQ(push.value().value().request.path,
+                     std::string("/generated/app.js"));
+    APPARCH_CHECK_EQ(push.value().value().response.status, 200);
+    APPARCH_CHECK_EQ(push.value().value().response.body,
+                     std::string("let x = 'dynamic qpack';"));
+    APPARCH_CHECK_EQ(push.value().value().response.fields.size(), 2U);
   }
 }
