@@ -990,6 +990,17 @@ struct QuicConnection::Impl {
   std::uint64_t bbr_startup_round_end_pn = 0;
   double bbr_startup_base_bw = 0.0;
   std::uint32_t bbr_rounds_no_growth = 0U;
+  // BBRv2 loss/ECN-aware state (active when algorithm == kBbrV2).
+  std::uint64_t bbr2_inflight_hi_bytes = 0U;
+  std::uint64_t bbr2_max_inflight_bytes = 0U;
+  std::deque<std::uint64_t> bbr2_inflight_window;
+  std::uint64_t bbr2_delivered_packets = 0U;
+  std::uint64_t bbr2_loss_packets = 0U;
+  std::uint64_t bbr2_ce_packets = 0U;
+  std::uint64_t bbr2_marked_packets = 0U;
+  double bbr2_loss_rate = 0.0;
+  double bbr2_ecn_rate = 0.0;
+  std::int64_t bbr2_last_reduce_ms = -1000000;
   std::uint64_t delivered_bytes = 0;
   std::int64_t delivered_time_ms = 0;
   std::int64_t first_sent_time_ms = 0;
@@ -1265,6 +1276,16 @@ struct QuicConnection::Impl {
     bbr_startup_round_end_pn = 0U;
     bbr_startup_base_bw = 0.0;
     bbr_rounds_no_growth = 0U;
+    bbr2_inflight_hi_bytes = 0U;
+    bbr2_max_inflight_bytes = 0U;
+    bbr2_inflight_window.clear();
+    bbr2_delivered_packets = 0U;
+    bbr2_loss_packets = 0U;
+    bbr2_ce_packets = 0U;
+    bbr2_marked_packets = 0U;
+    bbr2_loss_rate = 0.0;
+    bbr2_ecn_rate = 0.0;
+    bbr2_last_reduce_ms = -1000000;
     delivered_bytes = 0U;
     delivered_time_ms = 0;
     first_sent_time_ms = 0;
@@ -1276,6 +1297,142 @@ struct QuicConnection::Impl {
   // ---------------- BBR and token-bucket pacing helpers ----------------
   bool is_bbr() const noexcept {
     return options.congestion.algorithm == QuicCongestionAlgorithm::kBbr;
+  }
+  bool is_bbr2() const noexcept {
+    return options.congestion.algorithm == QuicCongestionAlgorithm::kBbrV2;
+  }
+  bool is_bbr_family() const noexcept { return is_bbr() || is_bbr2(); }
+
+  double bbr2_loss_threshold() const noexcept {
+    return std::min(0.5, std::max(0.001, options.congestion.bbr2_loss_threshold));
+  }
+  double bbr2_ecn_threshold() const noexcept {
+    return std::min(0.5, std::max(0.0001, options.congestion.bbr2_ecn_threshold));
+  }
+  double bbr2_beta() const noexcept {
+    return std::min(0.95, std::max(0.1, options.congestion.bbr2_beta));
+  }
+  double bbr2_headroom() const noexcept {
+    return std::min(0.5, std::max(0.0, options.congestion.bbr2_inflight_hi_headroom));
+  }
+  double bbr2_inflight_target_bytes() const {
+    const double bdp = bbr_bdp_bytes_value();
+    double target = bbr_cwnd_gain_factor() * bdp;
+    if (bbr2_inflight_hi_bytes > 0U) {
+      target = std::min(
+          target,
+          static_cast<double>(bbr2_inflight_hi_bytes) * (1.0 - bbr2_headroom()));
+    }
+    return std::max<double>(target, 4.0 * static_cast<double>(mss_bytes()));
+  }
+  void bbr2_update_inflight_filter() {
+    bbr2_inflight_window.push_back(bytes_in_flight);
+    if (bbr2_inflight_window.size() > 10U) bbr2_inflight_window.pop_front();
+    bbr2_max_inflight_bytes = *std::max_element(bbr2_inflight_window.begin(),
+                                                bbr2_inflight_window.end());
+  }
+  // BBRv2 inflight_hi reduction on sustained loss or ECN-CE (once per RTT).
+  void bbr2_reduce_inflight(std::int64_t now_ms, bool from_ecn) {
+    if (!is_bbr2()) return;
+    if (from_ecn ? bbr2_ecn_rate < bbr2_ecn_threshold()
+                 : bbr2_loss_rate < bbr2_loss_threshold()) {
+      return;
+    }
+    const std::uint64_t floor = 4U * mss_bytes();
+    if (now_ms - bbr2_last_reduce_ms < std::max<std::int64_t>(1, pto_ms)) return;
+    bbr2_last_reduce_ms = now_ms;
+    std::uint64_t hi = bbr2_inflight_hi_bytes;
+    const std::uint64_t observed =
+        bbr2_max_inflight_bytes > 0U ? bbr2_max_inflight_bytes : bytes_in_flight;
+    if (hi == 0U || (observed > 0U && hi > observed)) hi = observed;
+    if (hi == 0U) hi = cwnd_bytes;
+    hi = std::max<std::uint64_t>(
+        floor,
+        static_cast<std::uint64_t>(
+            std::llround(bbr2_beta() * static_cast<double>(hi))));
+    bbr2_inflight_hi_bytes = hi;
+    if (from_ecn && bbr_max_bw_bps > 0.0) {
+      bbr_max_bw_bps *=
+          (1.0 - bbr2_beta() * std::min(0.2, bbr2_ecn_rate));
+      // Drop stale samples so the attenuated BtlBw is not immediately undone
+      // by the next windowed-max recomputation.
+      bbr_bw_window.clear();
+    }
+    const std::uint64_t target = std::max<std::uint64_t>(
+        floor, static_cast<std::uint64_t>(std::llround(
+                   static_cast<double>(hi) * (1.0 - bbr2_headroom()))));
+    cwnd_bytes = std::min(cwnd_bytes, target);
+    if (bbr_state == BbrState::kStartup) {
+      bbr_enter_mode(BbrState::kDrain, now_ms);
+    }
+  }
+  // Keep loss/ECN rate estimates scoped to recent packets (~32-64) instead of
+  // diluting a congested round with the entire connection history (BBRv2 uses
+  // a per-round loss/ECN rate).
+  void bbr2_decay_samples() {
+    const std::uint64_t total =
+        bbr2_delivered_packets + bbr2_loss_packets + bbr2_marked_packets;
+    if (total > 64U) {
+      bbr2_delivered_packets /= 2U;
+      bbr2_loss_packets /= 2U;
+      bbr2_ce_packets /= 2U;
+      bbr2_marked_packets /= 2U;
+    }
+  }
+
+  void bbr2_on_loss_sample(std::uint64_t lost_packets, std::int64_t now_ms) {
+    if (!is_bbr2() || lost_packets == 0U) return;
+    bbr2_decay_samples();
+    bbr2_loss_packets += lost_packets;
+    // Loss fraction over the recent packet window (BBRv2 tracks loss rate per
+    // round rather than over the whole connection history).
+    const double total = std::max<double>(
+        1.0, static_cast<double>(bbr2_delivered_packets + bbr2_loss_packets));
+    bbr2_loss_rate = std::min(
+        1.0, static_cast<double>(bbr2_loss_packets) / total);
+    if (bbr2_loss_rate >= bbr2_loss_threshold()) {
+      bbr2_reduce_inflight(now_ms, false);
+    }
+  }
+  void bbr2_on_ecn_sample(std::uint64_t ce_packets, std::uint64_t marked_packets,
+                          std::int64_t now_ms) {
+    if (!is_bbr2() || marked_packets == 0U || ce_packets == 0U) return;
+    bbr2_decay_samples();
+    bbr2_ce_packets += ce_packets;
+    bbr2_marked_packets += marked_packets;
+    bbr2_ecn_rate = std::min(
+        1.0, static_cast<double>(bbr2_ce_packets) /
+                 static_cast<double>(std::max<std::uint64_t>(
+                     1U, bbr2_marked_packets)));
+    if (bbr2_ecn_rate >= bbr2_ecn_threshold()) {
+      bbr2_reduce_inflight(now_ms, true);
+    }
+  }
+  void bbr2_on_ack(std::uint64_t acked_total_bytes) {
+    if (!is_bbr2()) return;
+    bbr2_decay_samples();
+    bbr2_update_inflight_filter();
+    bbr2_delivered_packets +=
+        acked_total_bytes / std::max<std::uint64_t>(1U, mss_bytes());
+    if (bbr_state == BbrState::kProbeBw && bbr_cycle_index == 0U &&
+        bbr2_loss_rate <= bbr2_loss_threshold() &&
+        bbr2_ecn_rate <= bbr2_ecn_threshold()) {
+      // Up-probe: grow inflight_hi while the path shows no loss or ECN-CE,
+      // bounded by a 2 * cwnd_gain * BDP ceiling.
+      const std::uint64_t growth = std::max<std::uint64_t>(
+          mss_bytes(), acked_total_bytes / 2U);
+      const std::uint64_t max_hi = std::max<std::uint64_t>(
+          bbr2_max_inflight_bytes,
+          static_cast<std::uint64_t>(std::llround(
+              2.0 * bbr_cwnd_gain_factor() * bbr_bdp_bytes_value())));
+      const std::uint64_t candidate = std::max<std::uint64_t>(
+          bbr2_max_inflight_bytes, cwnd_bytes) + growth;
+      bbr2_inflight_hi_bytes = std::max<std::uint64_t>(
+          bbr2_inflight_hi_bytes, std::min(max_hi, candidate));
+    }
+    const std::uint64_t cap = static_cast<std::uint64_t>(
+        std::llround(bbr2_inflight_target_bytes()));
+    cwnd_bytes = std::min(cwnd_bytes, std::max(4U * mss_bytes(), cap));
   }
 
   std::uint64_t mss_bytes() const noexcept {
@@ -1353,13 +1510,13 @@ struct QuicConnection::Impl {
   }
 
   bool pacing_allows(std::size_t est_packet_bytes, std::int64_t now_ms) {
-    if (!is_bbr()) return true;
+    if (!is_bbr_family()) return true;
     update_pacing(now_ms);
     return pacing_credit_bytes + 1e-6 >= static_cast<double>(est_packet_bytes);
   }
 
   void charge_pacing(std::size_t packet_bytes) {
-    if (!is_bbr()) return;
+    if (!is_bbr_family()) return;
     pacing_credit_bytes =
         std::max(0.0, pacing_credit_bytes - static_cast<double>(packet_bytes));
   }
@@ -1555,9 +1712,11 @@ struct QuicConnection::Impl {
           std::llround(cubic_cwnd_mss * static_cast<double>(mss)));
       cubic_k = std::cbrt(cubic_w_max_mss * (1.0 - beta) / kCubicC);
       cubic_epoch_active = false;
-    } else if (options.congestion.algorithm == QuicCongestionAlgorithm::kBbr) {
+    } else if (is_bbr_family()) {
       // BBR models bottleneck bandwidth rather than halving on loss; loss in
-      // Startup signals a full pipe and exits Startup into Drain.
+      // Startup signals a full pipe and exits Startup into Drain. BBRv2 also
+      // bounds inflight_hi when loss/ECN exceeds its threshold.
+      bbr2_reduce_inflight(now_ms, !from_loss);
       if (bbr_state == BbrState::kStartup) {
         bbr_enter_mode(BbrState::kDrain, now_ms);
       }
@@ -1715,7 +1874,7 @@ struct QuicConnection::Impl {
     record.sent_at_ms = now_ms;
     record.packet_size = packet.size();
     record.is_retransmission = is_retransmission;
-    if (is_bbr()) {
+    if (is_bbr_family()) {
       if (unacked.empty()) {
         first_sent_time_ms = now_ms;
         delivered_time_ms = now_ms;
@@ -1729,6 +1888,7 @@ struct QuicConnection::Impl {
   largest_sent_pn = std::max(largest_sent_pn, record.packet_number);
     unacked.push_back(std::move(record));
     bytes_in_flight += packet.size();
+    if (is_bbr2()) bbr2_update_inflight_filter();
     tx[frame.stream_id].offset += static_cast<std::uint64_t>(frame.data.size());
     bytes_sent += static_cast<std::uint64_t>(frame.data.size());
   }
@@ -1994,6 +2154,10 @@ struct QuicConnection::Impl {
           ecn_ect0_acked = frame.ecn_ect0;
           ecn_ect1_acked = frame.ecn_ect1;
           ecn_ce_acked = frame.ecn_ce;
+          if (ce_delta > 0U) {
+            bbr2_on_ecn_sample(ce_delta, ect0_delta + ect1_delta + ce_delta,
+                               now_ms);
+          }
           if (ce_delta > 0U &&
               (!has_ecn_event ||
                now_ms - ecn_last_event_ms >=
@@ -2017,7 +2181,7 @@ struct QuicConnection::Impl {
     std::vector<SentFrame> remaining;
     std::vector<SentFrame> lost;
     bool rtt_sampled = false;
-    const bool bbr_active = is_bbr();
+    const bool bbr_active = is_bbr_family();
     std::uint64_t bbr_acked_total = 0U;
     const SentFrame* bbr_sample_frame = nullptr;
     const std::int64_t loss_time = static_cast<std::int64_t>(
@@ -2081,6 +2245,12 @@ struct QuicConnection::Impl {
     if (bbr_active) {
       on_bbr_ack(bbr_sample_frame, bbr_acked_total, now_ms, rtt_sampled,
                  frame.largest_ack);
+      if (is_bbr2()) {
+        bbr2_on_ack(bbr_acked_total);
+        if (!lost.empty()) {
+          bbr2_on_loss_sample(static_cast<std::uint64_t>(lost.size()), now_ms);
+        }
+      }
     }
     unacked = std::move(remaining);
     if (!unacked_control.empty()) {
@@ -2155,6 +2325,7 @@ struct QuicConnection::Impl {
       }
     }
     if (!lost.empty()) {
+      bbr2_on_loss_sample(static_cast<std::uint64_t>(lost.size()), now_ms);
       const bool new_loss = std::any_of(
           lost.begin(), lost.end(), [&](const SentFrame& f) {
             return f.packet_number > largest_sent_before_loss;
@@ -3563,7 +3734,7 @@ QuicCongestionStats QuicConnection::congestion_stats() const noexcept {
         static_cast<double>(std::max<std::uint64_t>(
             1U, s.options.max_packet_payload))));
   }
-  if (s.is_bbr()) {
+  if (s.is_bbr_family()) {
     stats.bbr_max_bw_bytes_per_sec =
         static_cast<std::uint64_t>(std::llround(s.bbr_max_bw_bps));
     stats.bbr_pacing_rate_bytes_per_sec =
@@ -3572,6 +3743,13 @@ QuicCongestionStats QuicConnection::congestion_stats() const noexcept {
         static_cast<std::uint64_t>(std::llround(s.bbr_bdp_bytes_value()));
     stats.bbr_mode = static_cast<std::uint8_t>(s.bbr_state);
     stats.bbr_cycle_phase = s.bbr_cycle_index;
+  }
+  if (s.is_bbr2()) {
+    stats.bbr2_inflight_hi_bytes = s.bbr2_inflight_hi_bytes;
+    stats.bbr2_max_inflight_bytes = s.bbr2_max_inflight_bytes;
+    stats.bbr2_loss_rate = s.bbr2_loss_rate;
+    stats.bbr2_ecn_rate = s.bbr2_ecn_rate;
+    stats.bbr2_pacing_gain = s.bbr_pacing_gain();
   }
   return stats;
 }
@@ -3604,7 +3782,7 @@ std::int64_t QuicConnection::next_pacing_time_ms(std::int64_t now_ms) const noex
   if (!impl_) return now_ms < 0 ? 0 : now_ms;
   const auto& s = *impl_;
   const std::int64_t ts = s.effective_now(now_ms);
-  if (!s.is_bbr() || !s.pacing_initialized) return ts;
+  if (!s.is_bbr_family() || !s.pacing_initialized) return ts;
   const double cap = s.pacing_bucket_capacity();
   double credit = s.pacing_credit_bytes;
   if (ts > s.pacing_last_ms) {

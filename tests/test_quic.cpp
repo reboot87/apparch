@@ -816,6 +816,31 @@ std::string make_cubic_ack_packet(const QuicKeys& s2c, std::uint64_t packet_pn,
   return make_protected_frame_packet(s2c, "client-scid", packet_pn, ack);
 }
 
+QuicConnectionOptions make_bbr2_test_options(const QuicKeys& c2s,
+                                             const QuicKeys& s2c,
+                                             std::uint64_t initial_packets) {
+  auto options = make_cubic_test_options(c2s, s2c, initial_packets);
+  options.congestion.algorithm = QuicCongestionAlgorithm::kBbrV2;
+  return options;
+}
+
+// ACK_ECN datagram reporting `ce` congestion-marked packets to the BBRv2 sender.
+std::string make_bbr2_ecn_ack_packet(const QuicKeys& s2c,
+                                     std::uint64_t packet_pn,
+                                     std::uint64_t largest_ack,
+                                     std::uint64_t marked_packets,
+                                     std::uint64_t ce_packets) {
+  QuicFrame ack;
+  ack.type = static_cast<std::uint64_t>(QuicFrameType::kAckEcn);
+  ack.largest_ack = largest_ack;
+  ack.ack_delay = 0U;
+  ack.ack_ranges = {{largest_ack, 0U, largest_ack}};
+  ack.ecn_ect0 = marked_packets - ce_packets;
+  ack.ecn_ect1 = 0U;
+  ack.ecn_ce = ce_packets;
+  return make_protected_frame_packet(s2c, "client-scid", packet_pn, ack);
+}
+
 }  // namespace
 
 APPARCH_TEST_CASE("QUIC RFC 9002 RTT estimation and PTO bound") {
@@ -3337,4 +3362,148 @@ APPARCH_TEST_CASE("QUIC ACK frames report measured ACK delay") {
       APPARCH_CHECK_EQ(frames.value().front().ack_delay, 312U);
     }
   }
+}
+
+APPARCH_TEST_CASE("QUIC BBRv2 startup, loss-bounded inflight_hi and ProbeBW") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto opts = make_bbr2_test_options(c2s, s2c, 10U);
+  auto client = QuicConnection::create(opts);
+  APPARCH_CHECK(client.ok());
+  if (!client.ok()) return;
+
+  // Startup mirrors BBRv1's bandwidth probing and token-bucket pacing.
+  const auto initial = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(initial.bbr_mode, 0U);
+  APPARCH_CHECK(initial.in_slow_start);
+  APPARCH_CHECK_EQ(initial.bbr2_inflight_hi_bytes, 0U);
+  APPARCH_CHECK(initial.bbr_pacing_rate_bytes_per_sec > 160000U);
+
+  auto burst = client.value().send_stream(0U, std::string(40000U, 'a'), false, 1000);
+  APPARCH_CHECK(burst.ok());
+  APPARCH_CHECK(client.value().next_pacing_time_ms(1000) > 1000);
+  const std::uint64_t first_largest = client.value().next_packet_number() - 1U;
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(s2c, 1U, first_largest, std::nullopt),
+                        1040)
+                    .ok());
+  const auto r1 = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(r1.min_rtt_ms, 40);
+  APPARCH_CHECK(r1.bbr_max_bw_bytes_per_sec > 240000U);
+  APPARCH_CHECK(r1.bbr_bdp_bytes > 9000U);
+  APPARCH_CHECK(r1.cwnd_bytes > 18000U);
+  APPARCH_CHECK(r1.bbr2_max_inflight_bytes > 0U);
+  APPARCH_CHECK_EQ(r1.bbr2_inflight_hi_bytes, 0U);
+
+  // Packet-threshold loss exits Startup and bounds inflight_hi via beta.
+  APPARCH_CHECK(client.value().send_stream(0U, std::string(12000U, 'b'), false, 1050).ok());
+  const std::uint64_t after_loss_largest = client.value().next_packet_number() - 1U;
+  const std::uint64_t drop_pn = first_largest + 1U;
+  APPARCH_CHECK(after_loss_largest >= drop_pn + 3U);
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(s2c, 2U, after_loss_largest, drop_pn),
+                        1090)
+                    .ok());
+  const auto st = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(st.bbr_mode, 1U);  // Drain
+  APPARCH_CHECK_EQ(st.congestion_events, 1U);
+  APPARCH_CHECK(st.bbr2_loss_rate > 0.0);
+  APPARCH_CHECK(st.bbr2_inflight_hi_bytes > 0U);
+  APPARCH_CHECK(st.cwnd_bytes <= st.bbr2_inflight_hi_bytes);
+  APPARCH_CHECK(st.bbr2_pacing_gain > 0.0);
+  APPARCH_CHECK(!st.in_slow_start);
+
+  // Drain exits to ProbeBW once bytes_in_flight drops to the estimated BDP.
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(
+                            s2c, 3U, client.value().next_packet_number() - 1U,
+                            std::nullopt),
+                        1130)
+                    .ok());
+  const auto pbw = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(pbw.bbr_mode, 2U);
+  APPARCH_CHECK_EQ(pbw.bbr2_inflight_hi_bytes, st.bbr2_inflight_hi_bytes);
+  APPARCH_CHECK(pbw.cwnd_bytes <= pbw.bbr2_inflight_hi_bytes);
+
+  // Up-probe (phase 0) grows inflight_hi when the path shows no further loss.
+  std::int64_t t = 1140;
+  std::uint64_t ack_pn = 4U;
+  for (int round = 0; round < 3; ++round) {
+    APPARCH_CHECK(client.value().send_stream(0U, std::string(6000U, 'c'), false, t).ok());
+    APPARCH_CHECK(client.value().receive_packet(
+                      make_cubic_ack_packet(
+                          s2c, ack_pn++, client.value().next_packet_number() - 1U,
+                          std::nullopt),
+                      t + 40)
+                      .ok());
+    t += 40;
+  }
+  const auto grown = client.value().congestion_stats();
+  APPARCH_CHECK_EQ(grown.bbr_mode, 2U);
+  APPARCH_CHECK(grown.bbr2_inflight_hi_bytes >= st.bbr2_inflight_hi_bytes);
+  APPARCH_CHECK(grown.cwnd_bytes >= 4U * opts.max_packet_payload);
+}
+
+APPARCH_TEST_CASE("QUIC BBRv2 ECN-CE bounds inflight_hi and pacing gain") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto opts = make_bbr2_test_options(c2s, s2c, 10U);
+  opts.ecn_enabled = true;
+  opts.congestion.bbr2_ecn_threshold = 0.01;
+  auto client = QuicConnection::create(opts);
+  APPARCH_CHECK(client.ok());
+  if (!client.ok()) return;
+
+  APPARCH_CHECK(client.value().send_stream(0U, std::string(40000U, 'e'), false, 1000).ok());
+  const std::uint64_t largest = client.value().next_packet_number() - 1U;
+  // 4 ECN-CE out of 32 ECT(0) packets = 12.5% > 1% threshold.
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_bbr2_ecn_ack_packet(s2c, 1U, largest, 32U, 4U),
+                        1040)
+                    .ok());
+  const auto st = client.value().congestion_stats();
+  APPARCH_CHECK(st.bbr2_ecn_rate >= 0.01);
+  APPARCH_CHECK(st.bbr2_inflight_hi_bytes > 0U);
+  APPARCH_CHECK(st.bbr2_inflight_hi_bytes > 0U);
+  APPARCH_CHECK(st.cwnd_bytes <= st.bbr2_inflight_hi_bytes);
+  APPARCH_CHECK(st.bbr2_pacing_gain > 0.0);
+  APPARCH_CHECK_EQ(client.value().ecn_stats().ecn_congestion_events, 1U);
+  APPARCH_CHECK(client.value().ecn_active());
+}
+
+APPARCH_TEST_CASE("QUIC BBRv2 tolerates isolated loss below configured threshold") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto opts = make_bbr2_test_options(c2s, s2c, 10U);
+  opts.congestion.bbr2_loss_threshold = 0.30;  // tolerate occasional loss
+  auto client = QuicConnection::create(opts);
+  APPARCH_CHECK(client.ok());
+  if (!client.ok()) return;
+
+  APPARCH_CHECK(client.value().send_stream(0U, std::string(40000U, 'a'), false, 1000).ok());
+  const std::uint64_t first_largest = client.value().next_packet_number() - 1U;
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(s2c, 1U, first_largest, std::nullopt),
+                        1040)
+                    .ok());
+  const auto before = client.value().congestion_stats();
+  APPARCH_CHECK(before.bbr2_inflight_hi_bytes == 0U);
+
+  APPARCH_CHECK(client.value().send_stream(0U, std::string(12000U, 'b'), false, 1050).ok());
+  const std::uint64_t after_loss_largest = client.value().next_packet_number() - 1U;
+  const std::uint64_t drop_pn = first_largest + 1U;
+  APPARCH_CHECK(client.value()
+                    .receive_packet(
+                        make_cubic_ack_packet(s2c, 2U, after_loss_largest, drop_pn),
+                        1090)
+                    .ok());
+  const auto st = client.value().congestion_stats();
+  APPARCH_CHECK(st.bbr2_loss_rate > 0.0 && st.bbr2_loss_rate < 0.30);
+  APPARCH_CHECK_EQ(st.bbr2_inflight_hi_bytes, 0U);
+  APPARCH_CHECK(st.cwnd_bytes >= before.cwnd_bytes);
 }

@@ -295,11 +295,13 @@ foundation::Result<std::string> quic_encode_stateless_reset(
 bool quic_is_stateless_reset(std::string_view packet,
                              std::string_view reset_token) noexcept;
 
-// Congestion controller selection (RFC 9002 NewReno, RFC 9438 CUBIC or BBR).
+// Congestion controller selection (RFC 9002 NewReno, RFC 9438 CUBIC, BBR or
+// BBRv2).
 enum class QuicCongestionAlgorithm : std::uint8_t {
   kNewReno = 0,
   kCubic = 1,
   kBbr = 2,
+  kBbrV2 = 3,  // loss/ECN-aware BBRv2 (draft-ietf-quic-bbr)
 };
 
 // RFC 9002 loss detection and congestion control tunables.
@@ -313,6 +315,11 @@ struct QuicCongestionOptions {
   double bbr_startup_pacing_gain = 2.77;  // BBR Startup / Drain inverse gain
   double bbr_cwnd_gain = 2.0;             // BBR cwnd target = gain * BDP
   std::int64_t bbr_probe_rtt_interval_ms = 10000;  // ProbeRTT period
+  // BBRv2 (loss/ECN-aware) tunables.
+  double bbr2_loss_threshold = 0.02;       // EWMA loss rate triggering reduction
+  double bbr2_ecn_threshold = 0.005;       // EWMA ECN-CE fraction triggering reduction
+  double bbr2_beta = 0.7;                  // inflight_hi multiplicative decrease
+  double bbr2_inflight_hi_headroom = 0.15; // slack reserved below inflight_hi
 };
 
 // Read-only snapshot of RFC 9002 loss-recovery and congestion state.
@@ -335,6 +342,12 @@ struct QuicCongestionStats {
   std::uint64_t bbr_bdp_bytes = 0;                 // BtlBw * MinRtt
   std::uint8_t bbr_mode = 0;       // 0=Startup, 1=Drain, 2=ProbeBW, 3=ProbeRTT
   std::uint8_t bbr_cycle_phase = 0;  // ProbeBW 8-phase index (0..7)
+  // BBRv2 observability (only populated when algorithm == kBbrV2).
+  std::uint64_t bbr2_inflight_hi_bytes = 0;     // loss/ECN-bounded inflight cap
+  std::uint64_t bbr2_max_inflight_bytes = 0;    // windowed max inflight filter
+  double bbr2_loss_rate = 0.0;                  // EWMA loss fraction
+  double bbr2_ecn_rate = 0.0;                   // EWMA ECN-CE fraction
+  double bbr2_pacing_gain = 0.0;                // current pacing gain
   // Peer-advertised ACK Delay parameters applied to RTT sampling (RFC 9002
   // section 5.3): ack_delay is scaled by 2^peer_ack_delay_exponent and ignored
   // when it exceeds peer_max_ack_delay_ms.
