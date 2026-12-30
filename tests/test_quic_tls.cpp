@@ -1346,6 +1346,9 @@ APPARCH_TEST_CASE("QuicTlsSession enforces RFC 9000 anti-amplification limit") {
   if (!quic_tls_available()) return;
 
   auto co = make_client_options();
+  // Force the ClientHello across multiple Initial packets on every OpenSSL
+  // build (Ubuntu OpenSSL emits a larger ClientHello than Windows).
+  co.max_packet_payload = 256U;
   auto so = make_server_options();
   so.initial_pto_ms = 1;
   auto cr = QuicTlsSession::create(co);
@@ -1358,16 +1361,20 @@ APPARCH_TEST_CASE("QuicTlsSession enforces RFC 9000 anti-amplification limit") {
   auto c0 = client.start(1000);
   APPARCH_CHECK(c0.ok());
   if (!c0.ok()) return;
-  const std::string initial = c0.value().front();
-  auto s0 = server.receive(initial, 1001);
-  APPARCH_CHECK(s0.ok());
-  if (!s0.ok()) return;
-
+  // Ubuntu OpenSSL can split a large ClientHello across multiple Initial
+  // packets; deliver the whole flight so the server has CRYPTO in flight.
+  std::uint64_t rx = 0U;
   std::uint64_t tx = 0U;
-  for (const auto& pkt : s0.value()) tx += pkt.size();
+  for (const auto& initial : c0.value()) {
+    rx += initial.size();
+    auto s0 = server.receive(initial, 1001);
+    APPARCH_CHECK(s0.ok());
+    if (!s0.ok()) return;
+    for (const auto& pkt : s0.value()) tx += pkt.size();
+  }
   auto stats = server.anti_amplification_stats();
-  APPARCH_CHECK_EQ(stats.received_bytes, std::uint64_t(initial.size()));
-  APPARCH_CHECK_EQ(stats.limit_bytes, std::uint64_t(3U * initial.size()));
+  APPARCH_CHECK_EQ(stats.received_bytes, rx);
+  APPARCH_CHECK_EQ(stats.limit_bytes, 3U * rx);
   APPARCH_CHECK_EQ(stats.sent_bytes, tx);
   APPARCH_CHECK(!stats.address_validated);
   APPARCH_CHECK(tx <= stats.limit_bytes);
@@ -1406,9 +1413,11 @@ APPARCH_TEST_CASE("QuicTlsSession enforces RFC 9000 anti-amplification limit") {
   auto c02 = client2.start(1000);
   APPARCH_CHECK(c02.ok());
   if (!c02.ok()) return;
-  auto s02 = server2.receive(c02.value().front(), 1001);
-  APPARCH_CHECK(s02.ok());
-  if (!s02.ok()) return;
+  for (const auto& pkt : c02.value()) {
+    auto s02 = server2.receive(pkt, 1001);
+    APPARCH_CHECK(s02.ok());
+    if (!s02.ok()) return;
+  }
   const auto validated = server2.anti_amplification_stats();
   APPARCH_CHECK(validated.address_validated);
   APPARCH_CHECK(validated.sent_bytes <= validated.limit_bytes);
