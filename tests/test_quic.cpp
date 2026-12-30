@@ -30,6 +30,7 @@ using apparch::platform::QuicHeader;
 using apparch::platform::QuicKeys;
 using apparch::platform::kQuicVersion1;
 using apparch::platform::QuicLongPacketType;
+using apparch::platform::QuicPathStatus;
 using apparch::platform::QuicStreamData;
 using apparch::platform::kQuicStreamBitFin;
 using apparch::platform::kQuicStreamBitLen;
@@ -3506,4 +3507,341 @@ APPARCH_TEST_CASE("QUIC BBRv2 tolerates isolated loss below configured threshold
   APPARCH_CHECK(st.bbr2_loss_rate > 0.0 && st.bbr2_loss_rate < 0.30);
   APPARCH_CHECK_EQ(st.bbr2_inflight_hi_bytes, 0U);
   APPARCH_CHECK(st.cwnd_bytes >= before.cwnd_bytes);
+}
+
+APPARCH_TEST_CASE("QUIC multipath frame codec round-trips draft frames") {
+  // PATH_ACK with path id and ranges.
+  QuicFrame path_ack;
+  path_ack.type = static_cast<std::uint64_t>(QuicFrameType::kPathAck);
+  path_ack.path_id = 3U;
+  path_ack.largest_ack = 10U;
+  path_ack.ack_delay = 7U;
+  path_ack.ack_ranges = {{10U, 0U, 4U}, {4U, 0U, 0U}};
+  auto enc = quic_encode_frame(path_ack);
+  APPARCH_CHECK(enc.ok());
+  if (enc.ok()) {
+    auto dec = quic_decode_frames(enc.value());
+    APPARCH_CHECK(dec.ok());
+    if (dec.ok() && dec.value().size() == 1U) {
+      const auto& f = dec.value().front();
+      APPARCH_CHECK_EQ(f.type, static_cast<std::uint64_t>(QuicFrameType::kPathAck));
+      APPARCH_CHECK_EQ(f.path_id, 3U);
+      APPARCH_CHECK_EQ(f.largest_ack, 10U);
+      APPARCH_CHECK_EQ(f.ack_delay, 7U);
+      APPARCH_CHECK_EQ(f.ack_ranges.size(), 2U);
+    }
+  }
+
+  // PATH_ACK_ECN carries ECN counts after the ranges.
+  QuicFrame path_ack_ecn;
+  path_ack_ecn.type = static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn);
+  path_ack_ecn.path_id = 1U;
+  path_ack_ecn.largest_ack = 4U;
+  path_ack_ecn.ack_ranges = {{4U, 0U, 4U}};
+  path_ack_ecn.ecn_ect0 = 5U;
+  path_ack_ecn.ecn_ect1 = 0U;
+  path_ack_ecn.ecn_ce = 2U;
+  auto enc_ecn = quic_encode_frame(path_ack_ecn);
+  APPARCH_CHECK(enc_ecn.ok());
+  if (enc_ecn.ok()) {
+    auto dec = quic_decode_frames(enc_ecn.value());
+    APPARCH_CHECK(dec.ok());
+    if (dec.ok() && dec.value().size() == 1U) {
+      const auto& f = dec.value().front();
+      APPARCH_CHECK_EQ(f.path_id, 1U);
+      APPARCH_CHECK_EQ(f.ecn_ect0, 5U);
+      APPARCH_CHECK_EQ(f.ecn_ce, 2U);
+    }
+  }
+
+  // PATH_ABANDON / PATH_STATUS / MAX_PATH_ID.
+  QuicFrame abandon;
+  abandon.type = static_cast<std::uint64_t>(QuicFrameType::kPathAbandon);
+  abandon.path_id = 2U;
+  abandon.error_code = 0x11U;
+  auto enc_abandon = quic_encode_frame(abandon);
+  APPARCH_CHECK(enc_abandon.ok());
+  if (enc_abandon.ok()) {
+    auto dec = quic_decode_frames(enc_abandon.value());
+    APPARCH_CHECK(dec.ok());
+    if (dec.ok() && dec.value().size() == 1U) {
+      APPARCH_CHECK_EQ(dec.value().front().path_id, 2U);
+      APPARCH_CHECK_EQ(dec.value().front().error_code, 0x11U);
+    }
+  }
+  QuicFrame status;
+  status.type = static_cast<std::uint64_t>(QuicFrameType::kPathStatus);
+  status.path_id = 1U;
+  status.path_status = 1U;
+  auto enc_status = quic_encode_frame(status);
+  APPARCH_CHECK(enc_status.ok());
+  if (enc_status.ok()) {
+    auto dec = quic_decode_frames(enc_status.value());
+    APPARCH_CHECK(dec.ok());
+    if (dec.ok() && dec.value().size() == 1U) {
+      APPARCH_CHECK_EQ(dec.value().front().path_id, 1U);
+      APPARCH_CHECK_EQ(dec.value().front().path_status, 1U);
+    }
+  }
+  status.path_status = 2U;  // invalid status rejected on encode
+  APPARCH_CHECK(!quic_encode_frame(status).ok());
+  QuicFrame max_path;
+  max_path.type = static_cast<std::uint64_t>(QuicFrameType::kMaxPathId);
+  max_path.value = 8U;
+  auto enc_max = quic_encode_frame(max_path);
+  APPARCH_CHECK(enc_max.ok());
+  if (enc_max.ok()) {
+    auto dec = quic_decode_frames(enc_max.value());
+    APPARCH_CHECK(dec.ok());
+    if (dec.ok() && dec.value().size() == 1U) {
+      APPARCH_CHECK_EQ(dec.value().front().value, 8U);
+    }
+  }
+
+  // PATH_NEW_CONNECTION_ID / PATH_RETIRE_CONNECTION_ID.
+  QuicFrame path_new_cid;
+  path_new_cid.type =
+      static_cast<std::uint64_t>(QuicFrameType::kPathNewConnectionId);
+  path_new_cid.path_id = 1U;
+  path_new_cid.sequence_number = 2U;
+  path_new_cid.retire_prior_to = 1U;
+  path_new_cid.data = "path-cid-1";
+  path_new_cid.reset_token = std::string(16U, 'r');
+  auto enc_cid = quic_encode_frame(path_new_cid);
+  APPARCH_CHECK(enc_cid.ok());
+  if (enc_cid.ok()) {
+    auto dec = quic_decode_frames(enc_cid.value());
+    APPARCH_CHECK(dec.ok());
+    if (dec.ok() && dec.value().size() == 1U) {
+      const auto& f = dec.value().front();
+      APPARCH_CHECK_EQ(f.path_id, 1U);
+      APPARCH_CHECK_EQ(f.sequence_number, 2U);
+      APPARCH_CHECK_EQ(f.retire_prior_to, 1U);
+      APPARCH_CHECK_EQ(f.data, std::string("path-cid-1"));
+      APPARCH_CHECK_EQ(f.reset_token, std::string(16U, 'r'));
+    }
+  }
+  path_new_cid.retire_prior_to = 3U;  // > sequence_number rejected
+  APPARCH_CHECK(!quic_encode_frame(path_new_cid).ok());
+  QuicFrame path_retire;
+  path_retire.type =
+      static_cast<std::uint64_t>(QuicFrameType::kPathRetireConnectionId);
+  path_retire.path_id = 2U;
+  path_retire.sequence_number = 5U;
+  auto enc_retire = quic_encode_frame(path_retire);
+  APPARCH_CHECK(enc_retire.ok());
+  if (enc_retire.ok()) {
+    auto dec = quic_decode_frames(enc_retire.value());
+    APPARCH_CHECK(dec.ok());
+    if (dec.ok() && dec.value().size() == 1U) {
+      APPARCH_CHECK_EQ(dec.value().front().path_id, 2U);
+      APPARCH_CHECK_EQ(dec.value().front().sequence_number, 5U);
+    }
+  }
+  // Truncated PATH_STATUS (missing status field) is a format error.
+  const std::string bad_status = unhex("15228c0701");
+  APPARCH_CHECK(!quic_decode_frames(bad_status).ok());
+}
+
+APPARCH_TEST_CASE("QUIC multipath path validation, scheduling and PATH_ACK") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto co = make_peer_options(true, c2s, s2c);
+  auto so = make_peer_options(false, c2s, s2c);
+  co.multipath_enabled = true;
+  co.initial_max_path_id = 4U;
+  so.multipath_enabled = true;
+  so.initial_max_path_id = 4U;
+  auto client = QuicConnection::create(co);
+  auto server = QuicConnection::create(so);
+  APPARCH_CHECK(client.ok() && server.ok());
+  if (!client.ok() || !server.ok()) return;
+
+  // Server issues a CID the client uses as the path-1 Destination CID.
+  auto issued = server.value().issue_connection_id(
+      "path1-cid1", std::string(16U, 't'));
+  APPARCH_CHECK(issued.ok());
+  APPARCH_CHECK(client.value().receive_packet(issued.value(), 1000).ok());
+
+  // Adding path 1 emits PATH_CHALLENGE; it is not usable until validated.
+  auto challenge = client.value().add_path(1U, "path1-cid1", 1000);
+  APPARCH_CHECK(challenge.ok());
+  APPARCH_CHECK_EQ(client.value().active_path_count(), 1U);
+  auto send_before = client.value().send_stream_on_path(
+      1U, 0U, std::string("blocked"), false, 1001);
+  APPARCH_CHECK(!send_before.ok());  // unvalidated path refuses STREAM data
+  auto stats = client.value().path_stats();
+  APPARCH_CHECK_EQ(stats.size(), 2U);
+  APPARCH_CHECK_EQ(stats[1].path_id, 1U);
+  APPARCH_CHECK_EQ(stats[1].dcid, std::string("path1-cid1"));
+  APPARCH_CHECK(!stats[1].validated);
+  APPARCH_CHECK(stats[1].cwnd_bytes > 0U);
+
+  // Server receives PATH_CHALLENGE on path 1 and replies on the same path.
+  APPARCH_CHECK(
+      server.value()
+          .receive_packet_on_path(challenge.value(), 1U, 1010)
+          .ok());
+  auto response = server.value().take_path_control(1U, 1015);
+  APPARCH_CHECK(response.ok());
+  APPARCH_CHECK(response.value().has_value());
+  APPARCH_CHECK(client.value()
+                    .receive_packet_on_path(response.value().value(), 1U, 1020)
+                    .ok());
+  APPARCH_CHECK_EQ(client.value().active_path_count(), 2U);
+  stats = client.value().path_stats();
+  APPARCH_CHECK(stats[1].validated);
+
+  // Forced path-1 send, PATH_ACK acknowledgement and path-level counters.
+  auto forced = client.value().send_stream_on_path(
+      1U, 0U, std::string("hello-path1"), false, 1030);
+  APPARCH_CHECK(forced.ok());
+  APPARCH_CHECK(!forced.value().empty());
+  for (const auto& pkt : forced.value()) {
+    APPARCH_CHECK(
+        server.value().receive_packet_on_path(pkt, 1U, 1035).ok());
+  }
+  auto got = server.value().read_stream(0U);
+  APPARCH_CHECK(got.ok());
+  if (got.ok()) APPARCH_CHECK_EQ(got.value().data, std::string("hello-path1"));
+  auto pstats = client.value().path_stats();
+  APPARCH_CHECK(pstats[1].packets_sent > 0U);
+  APPARCH_CHECK(pstats[1].bytes_in_flight > 0U);
+
+  auto path_ack = server.value().take_path_ack(1U, 1040);
+  APPARCH_CHECK(path_ack.ok());
+  APPARCH_CHECK(path_ack.value().has_value());
+  APPARCH_CHECK(client.value()
+                    .receive_packet_on_path(path_ack.value().value(), 1U, 1045)
+                    .ok());
+  pstats = client.value().path_stats();
+  APPARCH_CHECK_EQ(pstats[1].bytes_in_flight, 0U);
+  APPARCH_CHECK(pstats[1].packets_acked > 0U);
+
+  // Warm up connection cwnd above path 0's 12000-byte window by ACKing a
+  // 6000-byte path-1 transfer; then a large stream must spill onto path 1
+  // once path 0 fills up.
+  auto warm = client.value().send_stream_on_path(
+      1U, 0U, std::string(6000U, 'w'), false, 1050);
+  APPARCH_CHECK(warm.ok());
+  for (const auto& pkt : warm.value()) {
+    APPARCH_CHECK(server.value().receive_packet_on_path(pkt, 1U, 1055).ok());
+  }
+  auto warm_ack = server.value().take_path_ack(1U, 1060);
+  APPARCH_CHECK(warm_ack.ok() && warm_ack.value().has_value());
+  APPARCH_CHECK(client.value()
+                    .receive_packet_on_path(warm_ack.value().value(), 1U, 1065)
+                    .ok());
+  const auto p1_bytes_before = client.value().path_stats()[1].bytes_sent;
+  auto bulk = client.value().send_stream(4U, std::string(20000U, 'm'), false,
+                                         1070);
+  APPARCH_CHECK(bulk.ok());
+  pstats = client.value().path_stats();
+  APPARCH_CHECK(pstats[0].packets_sent > 0U);
+  APPARCH_CHECK(pstats[1].bytes_sent > p1_bytes_before);
+}
+
+APPARCH_TEST_CASE("QUIC multipath abandon failover, PATH_STATUS and MAX_PATH_ID") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto co = make_peer_options(true, c2s, s2c);
+  auto so = make_peer_options(false, c2s, s2c);
+  co.multipath_enabled = true;
+  co.initial_max_path_id = 2U;
+  so.multipath_enabled = true;
+  so.initial_max_path_id = 2U;
+  auto client = QuicConnection::create(co);
+  auto server = QuicConnection::create(so);
+  APPARCH_CHECK(client.ok() && server.ok());
+  if (!client.ok() || !server.ok()) return;
+
+  // Path-id bounds and validation.
+  APPARCH_CHECK(!client.value().add_path(0U, "x", 1000).ok());
+  APPARCH_CHECK(!client.value().add_path(5U, "x", 1000).ok());  // > max path id
+  APPARCH_CHECK(!client.value().abandon_path(0U, 0U, 1000).ok());
+  APPARCH_CHECK(!client.value().send_stream_on_path(
+                     1U, 0U, std::string("x"), false, 1000)
+                      .ok());
+
+  // Establish path 1.
+  APPARCH_CHECK(server.value().issue_connection_id(
+                    "path1-cid", std::string(16U, 't'))
+                    .ok());
+  APPARCH_CHECK(server.value().issue_connection_id(
+                    "unused-cid", std::string(16U, 'u'))
+                    .ok());
+  auto challenge = client.value().add_path(1U, "path1-cid", 1000);
+  APPARCH_CHECK(challenge.ok());
+  APPARCH_CHECK(
+      server.value().receive_packet_on_path(challenge.value(), 1U, 1005).ok());
+  auto response = server.value().take_path_control(1U, 1010);
+  APPARCH_CHECK(response.ok() && response.value().has_value());
+  APPARCH_CHECK(client.value()
+                    .receive_packet_on_path(response.value().value(), 1U, 1015)
+                    .ok());
+  APPARCH_CHECK_EQ(client.value().active_path_count(), 2U);
+
+  // Data sent on path 1 before it is abandoned is requeued and retransmitted
+  // on path 0 by retransmit().
+  auto in_flight = client.value().send_stream_on_path(
+      1U, 0U, std::string("failover-data"), false, 1020);
+  APPARCH_CHECK(in_flight.ok());
+  APPARCH_CHECK(!in_flight.value().empty());
+  auto abandon = client.value().abandon_path(1U, 0x22U, 1025);
+  APPARCH_CHECK(abandon.ok());
+  APPARCH_CHECK_EQ(client.value().active_path_count(), 1U);
+  APPARCH_CHECK(client.value().path_stats()[1].abandoned);
+  // Peer marks path 1 abandoned on PATH_ABANDON.
+  APPARCH_CHECK(
+      server.value().receive_packet_on_path(abandon.value(), 0U, 1030).ok());
+  APPARCH_CHECK(server.value().path_stats()[1].abandoned);
+  APPARCH_CHECK(!client.value()
+                     .send_stream_on_path(1U, 0U, std::string("x"), false, 1031)
+                     .ok());
+  // The requeued STREAM frame is retransmitted on the remaining path 0.
+  auto resent = client.value().retransmit(1035);
+  APPARCH_CHECK(resent.ok());
+  APPARCH_CHECK(!resent.value().empty());
+  for (const auto& pkt : resent.value()) {
+    APPARCH_CHECK(server.value().receive_packet_on_path(pkt, 0U, 1040).ok());
+  }
+  auto got = server.value().read_stream(0U);
+  APPARCH_CHECK(got.ok());
+  if (got.ok()) APPARCH_CHECK_EQ(got.value().data, std::string("failover-data"));
+
+  // PATH_STATUS: backup path is skipped while an available path can send.
+  auto issued2 = server.value().issue_connection_id(
+      "path2-cid", std::string(16U, 'v'));
+  APPARCH_CHECK(issued2.ok());
+  APPARCH_CHECK(client.value().receive_packet(issued2.value(), 1050).ok());
+  auto challenge2 = client.value().add_path(2U, "path2-cid", 1055);
+  APPARCH_CHECK(challenge2.ok());
+  APPARCH_CHECK(server.value()
+                    .receive_packet_on_path(challenge2.value(), 2U, 1060)
+                    .ok());
+  auto response2 = server.value().take_path_control(2U, 1065);
+  APPARCH_CHECK(response2.ok() && response2.value().has_value());
+  APPARCH_CHECK(client.value()
+                    .receive_packet_on_path(response2.value().value(), 2U, 1070)
+                    .ok());
+  APPARCH_CHECK_EQ(client.value().active_path_count(), 2U);
+  auto backup = client.value().set_path_status(2U, QuicPathStatus::kBackup, 1075);
+  APPARCH_CHECK(backup.ok());
+  APPARCH_CHECK_EQ(client.value().active_path_count(), 1U);
+  APPARCH_CHECK(server.value().receive_packet_on_path(backup.value(), 2U, 1080).ok());
+  APPARCH_CHECK(!server.value().path_stats()[2].available);
+  const auto before_p0 = server.value().path_stats()[0].packets_sent;
+  const auto before_p2 = server.value().path_stats()[2].packets_sent;
+  auto srv_send = server.value().send_stream(0U, std::string("from-server"), false, 1085);
+  APPARCH_CHECK(srv_send.ok());
+  const auto sstats = server.value().path_stats();
+  APPARCH_CHECK(sstats[0].packets_sent > before_p0);
+  APPARCH_CHECK_EQ(sstats[2].packets_sent, before_p2);  // backup skipped
+
+  // MAX_PATH_ID raises the peer's usable path-id limit.
+  auto raise = client.value().set_max_path_id(8U, 1090);
+  APPARCH_CHECK(raise.ok());
+  APPARCH_CHECK(server.value().receive_packet_on_path(raise.value(), 0U, 1095).ok());
+  APPARCH_CHECK(server.value().add_path(6U, "client-scid", 1100).ok());
+  APPARCH_CHECK(!client.value().set_max_path_id(7U, 1105).ok());  // no decrease
 }

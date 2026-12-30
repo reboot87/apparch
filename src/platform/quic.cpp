@@ -144,8 +144,16 @@ Result<std::string> quic_encode_frame(const QuicFrame& frame) {
     return out;
   }
   if (type == static_cast<std::uint64_t>(QuicFrameType::kAck) ||
-      type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
+      type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn) ||
+      type == static_cast<std::uint64_t>(QuicFrameType::kPathAck) ||
+      type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn)) {
+    const bool path_ack =
+        type == static_cast<std::uint64_t>(QuicFrameType::kPathAck) ||
+        type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn);
+    const bool ecn = type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn) ||
+                     type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn);
     append_varint(out, type);
+    if (path_ack) append_varint(out, frame.path_id);
     append_varint(out, frame.largest_ack);
     append_varint(out, frame.ack_delay);
     const auto& ranges = frame.ack_ranges.empty()
@@ -160,11 +168,54 @@ Result<std::string> quic_encode_frame(const QuicFrame& frame) {
         append_varint(out, ranges[i].ack_range_length);
       }
     }
-    if (type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
+    if (ecn) {
       append_varint(out, frame.ecn_ect0);
       append_varint(out, frame.ecn_ect1);
       append_varint(out, frame.ecn_ce);
     }
+    return out;
+  }
+  if (type == static_cast<std::uint64_t>(QuicFrameType::kPathAbandon)) {
+    append_varint(out, type);
+    append_varint(out, frame.path_id);
+    append_varint(out, frame.error_code);
+    return out;
+  }
+  if (type == static_cast<std::uint64_t>(QuicFrameType::kPathStatus)) {
+    if (frame.path_status > 1U) {
+      return Error(ErrorCode::kInvalidArgument,
+                   "QUIC: PATH_STATUS status must be 0 or 1");
+    }
+    append_varint(out, type);
+    append_varint(out, frame.path_id);
+    append_varint(out, frame.path_status);
+    return out;
+  }
+  if (type == static_cast<std::uint64_t>(QuicFrameType::kMaxPathId)) {
+    append_varint(out, type);
+    append_varint(out, frame.value);
+    return out;
+  }
+  if (type == static_cast<std::uint64_t>(QuicFrameType::kPathNewConnectionId)) {
+    if (frame.data.empty() || frame.data.size() > 20U ||
+        frame.reset_token.size() != 16U ||
+        frame.retire_prior_to > frame.sequence_number) {
+      return Error(ErrorCode::kInvalidArgument,
+                   "QUIC: invalid PATH_NEW_CONNECTION_ID fields");
+    }
+    append_varint(out, type);
+    append_varint(out, frame.path_id);
+    append_varint(out, frame.sequence_number);
+    append_varint(out, frame.retire_prior_to);
+    out.push_back(static_cast<char>(frame.data.size()));
+    out.append(frame.data);
+    out.append(frame.reset_token);
+    return out;
+  }
+  if (type == static_cast<std::uint64_t>(QuicFrameType::kPathRetireConnectionId)) {
+    append_varint(out, type);
+    append_varint(out, frame.path_id);
+    append_varint(out, frame.sequence_number);
     return out;
   }
   if (type == static_cast<std::uint64_t>(QuicFrameType::kCrypto)) {
@@ -318,7 +369,20 @@ Result<std::vector<QuicFrame>> quic_decode_frames(std::string_view payload) {
       frame.fin = (frame.type & kQuicStreamBitFin) != 0U;
       frame.data.assign(payload.substr(pos, len));
       pos += len;
-    } else if (frame.type == kAck || frame.type == kAckEcn) {
+    } else if (frame.type == kAck || frame.type == kAckEcn ||
+               frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAck) ||
+               frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn)) {
+      const bool path_ack =
+          frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAck) ||
+          frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn);
+      const bool ecn = frame.type == kAckEcn ||
+                       frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn);
+      if (path_ack) {
+        auto pid = read_varint(payload, pos);
+        if (!pid) return pid.error();
+        frame.path_id = pid.value().first;
+        pos += pid.value().second;
+      }
       auto largest = read_varint(payload, pos);
       if (!largest) return largest.error();
       frame.largest_ack = largest.value().first;
@@ -361,7 +425,7 @@ Result<std::vector<QuicFrame>> quic_decode_frames(std::string_view payload) {
         frame.ack_ranges.push_back(range);
         smallest = next_largest - length.value().first;
       }
-      if (frame.type == kAckEcn) {
+      if (ecn) {
         auto ect0 = read_varint(payload, pos);
         if (!ect0) return ect0.error();
         frame.ecn_ect0 = ect0.value().first;
@@ -468,6 +532,73 @@ Result<std::vector<QuicFrame>> quic_decode_frames(std::string_view payload) {
       pos += 16U;
     } else if (frame.type ==
                static_cast<std::uint64_t>(QuicFrameType::kRetireConnectionId)) {
+      auto seq = read_varint(payload, pos);
+      if (!seq) return seq.error();
+      frame.sequence_number = seq.value().first;
+      pos += seq.value().second;
+    } else if (frame.type ==
+               static_cast<std::uint64_t>(QuicFrameType::kPathAbandon)) {
+      auto pid = read_varint(payload, pos);
+      if (!pid) return pid.error();
+      frame.path_id = pid.value().first;
+      pos += pid.value().second;
+      auto code = read_varint(payload, pos);
+      if (!code) return code.error();
+      frame.error_code = code.value().first;
+      pos += code.value().second;
+    } else if (frame.type ==
+               static_cast<std::uint64_t>(QuicFrameType::kPathStatus)) {
+      auto pid = read_varint(payload, pos);
+      if (!pid) return pid.error();
+      frame.path_id = pid.value().first;
+      pos += pid.value().second;
+      auto status = read_varint(payload, pos);
+      if (!status) return status.error();
+      if (status.value().first > 1U) {
+        return Error(ErrorCode::kFormat, "QUIC: invalid PATH_STATUS value");
+      }
+      frame.path_status = status.value().first;
+      pos += status.value().second;
+    } else if (frame.type ==
+               static_cast<std::uint64_t>(QuicFrameType::kMaxPathId)) {
+      auto value = read_varint(payload, pos);
+      if (!value) return value.error();
+      frame.value = value.value().first;
+      pos += value.value().second;
+    } else if (frame.type ==
+               static_cast<std::uint64_t>(QuicFrameType::kPathNewConnectionId)) {
+      auto pid = read_varint(payload, pos);
+      if (!pid) return pid.error();
+      frame.path_id = pid.value().first;
+      pos += pid.value().second;
+      auto seq = read_varint(payload, pos);
+      if (!seq) return seq.error();
+      frame.sequence_number = seq.value().first;
+      pos += seq.value().second;
+      auto rpt = read_varint(payload, pos);
+      if (!rpt) return rpt.error();
+      frame.retire_prior_to = rpt.value().first;
+      pos += rpt.value().second;
+      if (pos >= payload.size()) {
+        return Error(ErrorCode::kFormat,
+                     "QUIC: PATH_NEW_CONNECTION_ID truncated");
+      }
+      const std::size_t len = static_cast<unsigned char>(payload[pos++]);
+      if (len < 1U || len > 20U || payload.size() - pos < len + 16U ||
+          frame.retire_prior_to > frame.sequence_number) {
+        return Error(ErrorCode::kFormat,
+                     "QUIC: invalid PATH_NEW_CONNECTION_ID encoding");
+      }
+      frame.data.assign(payload.substr(pos, len));
+      pos += len;
+      frame.reset_token.assign(payload.substr(pos, 16U));
+      pos += 16U;
+    } else if (frame.type ==
+               static_cast<std::uint64_t>(QuicFrameType::kPathRetireConnectionId)) {
+      auto pid = read_varint(payload, pos);
+      if (!pid) return pid.error();
+      frame.path_id = pid.value().first;
+      pos += pid.value().second;
       auto seq = read_varint(payload, pos);
       if (!seq) return seq.error();
       frame.sequence_number = seq.value().first;
@@ -805,6 +936,8 @@ struct QuicConnection::Impl {
     int retries = 0;
     std::size_t packet_size = 0;
     bool is_retransmission = false;
+    // draft-ietf-quic-multipath path this packet was sent on.
+    std::uint64_t path_id = 0U;
     // BBR delivery-rate sampling snapshots at send time.
     std::uint64_t delivered_at_send = 0;
     std::int64_t delivered_time_at_send_ms = 0;
@@ -1015,6 +1148,39 @@ struct QuicConnection::Impl {
   std::int64_t path_challenge_sent_at_ms = 0;
   int path_challenge_retries = 0;
 
+  // draft-ietf-quic-multipath path table. Path 0 is the primary path and is
+  // always present; additional paths are validated with PATH_CHALLENGE and
+  // carry STREAM data through the per-path scheduler.
+  struct PathState {
+    std::uint64_t path_id = 0U;
+    std::string dcid;
+    bool validated = false;
+    bool available = true;
+    bool abandoned = false;
+    std::uint64_t cwnd_bytes = 0U;
+    std::uint64_t bytes_in_flight = 0U;
+    bool in_slow_start = true;
+    std::uint64_t bytes_sent = 0U;
+    std::uint64_t packets_sent = 0U;
+    std::uint64_t packets_lost = 0U;
+    std::uint64_t packets_acked = 0U;
+    std::uint64_t congestion_events = 0U;
+    std::string challenge;
+    std::int64_t challenge_sent_at_ms = 0;
+    int challenge_retries = 0;
+    std::map<std::uint64_t, std::int64_t> pending_ack_pns;
+    std::vector<QuicFrame> pending_control;
+  };
+  std::map<std::uint64_t, PathState> paths;
+  std::uint64_t local_max_path_id = 0U;
+  std::uint64_t peer_max_path_id = 0U;
+  bool multipath_enabled = false;
+  std::uint64_t send_path_id = 0U;  // path context for emit_frame/record_sent
+  std::uint64_t last_emit_path_id = 0U;  // path used by the latest emit_frame
+  std::uint64_t rx_path_id = 0U;    // path context for receive_packet_on_path
+  std::uint64_t path_new_cid_received = 0U;
+  std::uint64_t path_retire_cid_received = 0U;
+
   // RFC 9221 unreliable DATAGRAM payloads received in arrival order.
   std::deque<std::string> received_datagrams;
 
@@ -1098,6 +1264,122 @@ struct QuicConnection::Impl {
       challenge.push_back(static_cast<char>(dist(gen)));
     }
     return challenge;
+  }
+
+  // ---------------- draft-ietf-quic-multipath helpers ----------------
+  std::uint64_t initial_path_cwnd() const noexcept {
+    const std::uint64_t mss =
+        std::max<std::uint64_t>(1U, options.max_packet_payload);
+    return std::max<std::uint64_t>(
+        2U * mss,
+        options.congestion.initial_cwnd_packets * mss);
+  }
+
+  PathState& ensure_path(std::uint64_t path_id) {
+    auto it = paths.find(path_id);
+    if (it != paths.end()) return it->second;
+    PathState path;
+    path.path_id = path_id;
+    path.dcid = path_id == 0U ? options.dcid : std::string();
+    path.validated = path_id == 0U;
+    path.available = true;
+    path.cwnd_bytes = initial_path_cwnd();
+    auto inserted = paths.emplace(path_id, std::move(path));
+    return inserted.first->second;
+  }
+
+  PathState* find_path(std::uint64_t path_id) {
+    auto it = paths.find(path_id);
+    return it == paths.end() ? nullptr : &it->second;
+  }
+
+  const PathState* find_path(std::uint64_t path_id) const {
+    auto it = paths.find(path_id);
+    return it == paths.end() ? nullptr : &it->second;
+  }
+
+  static bool path_can_send(const PathState& p, bool allow_backup) {
+    return p.validated && !p.abandoned && (allow_backup || p.available);
+  }
+
+  // Deterministic scheduler: among sendable paths with cwnd headroom pick the
+  // smallest bytes_in_flight / cwnd ratio (ties break on lower path id).
+  // Falls back to backup paths only when no available path can send.
+  std::uint64_t choose_path_for_send() const {
+    if (!multipath_enabled || paths.empty()) return 0U;
+    for (int pass = 0; pass < 2; ++pass) {
+      const bool allow_backup = pass == 1;
+      const PathState* best = nullptr;
+      for (const auto& entry : paths) {
+        const PathState& p = entry.second;
+        if (!path_can_send(p, allow_backup)) continue;
+        if (p.bytes_in_flight >= p.cwnd_bytes) continue;
+        if (best == nullptr ||
+            static_cast<unsigned long long>(p.bytes_in_flight) *
+                    static_cast<unsigned long long>(best->cwnd_bytes) <
+                static_cast<unsigned long long>(best->bytes_in_flight) *
+                    static_cast<unsigned long long>(p.cwnd_bytes)) {
+          best = &p;
+        }
+      }
+      if (best != nullptr) return best->path_id;
+    }
+    return 0U;
+  }
+
+  void path_on_send(std::uint64_t path_id, std::size_t packet_bytes,
+                    std::size_t payload_bytes) {
+    PathState* p = find_path(path_id);
+    if (p == nullptr) return;
+    p->bytes_in_flight += packet_bytes;
+    p->bytes_sent += payload_bytes;
+    ++p->packets_sent;
+  }
+
+  void path_on_ack(std::uint64_t path_id, std::size_t packet_bytes) {
+    PathState* p = find_path(path_id);
+    if (p == nullptr) return;
+    p->bytes_in_flight =
+        p->bytes_in_flight > packet_bytes ? p->bytes_in_flight - packet_bytes : 0U;
+    ++p->packets_acked;
+    if (p->in_slow_start) {
+      const std::uint64_t max_cwnd =
+          64U * std::max<std::uint64_t>(1U, options.max_packet_payload);
+      p->cwnd_bytes = std::min(p->cwnd_bytes + packet_bytes, max_cwnd);
+    }
+  }
+
+  void path_on_loss(std::uint64_t path_id, std::size_t packet_bytes) {
+    PathState* p = find_path(path_id);
+    if (p == nullptr) return;
+    p->bytes_in_flight =
+        p->bytes_in_flight > packet_bytes ? p->bytes_in_flight - packet_bytes : 0U;
+    ++p->packets_lost;
+    ++p->congestion_events;
+    p->in_slow_start = false;
+    const std::uint64_t min_cwnd =
+        2U * std::max<std::uint64_t>(1U, options.max_packet_payload);
+    p->cwnd_bytes = std::max(min_cwnd, p->cwnd_bytes / 2U);
+  }
+
+  bool path_cwnd_allows(std::size_t est_bytes) const {
+    if (!multipath_enabled) return true;
+    const PathState* p = find_path(send_path_id);
+    if (p == nullptr) return true;
+    return p->bytes_in_flight + est_bytes <= p->cwnd_bytes;
+  }
+
+  // Emits a single control frame on `path_id` (temporarily switching the
+  // send context so the short header uses that path's DCID).
+  Result<std::string> emit_on_path(std::uint64_t path_id,
+                                   const QuicFrame& frame, std::int64_t ts,
+                                   bool track = true) {
+    const std::uint64_t previous = send_path_id;
+    send_path_id = path_id;
+    auto emitted = emit_frame(frame, track, ts);
+    send_path_id = previous;
+    if (!emitted) return emitted.error();
+    return std::move(emitted.value().front());
   }
 
   bool is_bidi_local_initiated(std::uint64_t sid) const {
@@ -1221,6 +1503,10 @@ struct QuicConnection::Impl {
   explicit Impl(QuicConnectionOptions o)
       : options(std::move(o)), rx_max_data(options.max_data) {
     init_congestion();
+    multipath_enabled = options.multipath_enabled;
+    local_max_path_id = options.initial_max_path_id;
+    peer_max_path_id = options.initial_max_path_id;
+    ensure_path(0U).dcid = options.dcid;
     if (options.stateless_reset_token.empty()) {
       options.stateless_reset_token = random_cid_bytes(16U);
     }
@@ -1828,7 +2114,12 @@ struct QuicConnection::Impl {
     std::string payload = std::move(encoded.value());
     QuicHeader header;
     header.long_header = false;
-    header.dcid = options.dcid;
+    const PathState* send_path = find_path(send_path_id);
+    last_emit_path_id = send_path_id;
+    header.dcid = (send_path != nullptr && send_path_id != 0U &&
+                   !send_path->dcid.empty())
+                      ? send_path->dcid
+                      : options.dcid;
     header.key_phase = write_phase;
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
@@ -1874,6 +2165,7 @@ struct QuicConnection::Impl {
     record.sent_at_ms = now_ms;
     record.packet_size = packet.size();
     record.is_retransmission = is_retransmission;
+    record.path_id = send_path_id;
     if (is_bbr_family()) {
       if (unacked.empty()) {
         first_sent_time_ms = now_ms;
@@ -1889,6 +2181,9 @@ struct QuicConnection::Impl {
     unacked.push_back(std::move(record));
     bytes_in_flight += packet.size();
     if (is_bbr2()) bbr2_update_inflight_filter();
+    if (multipath_enabled) {
+      path_on_send(send_path_id, packet.size(), frame.data.size());
+    }
     tx[frame.stream_id].offset += static_cast<std::uint64_t>(frame.data.size());
     bytes_sent += static_cast<std::uint64_t>(frame.data.size());
   }
@@ -1920,7 +2215,16 @@ struct QuicConnection::Impl {
       if (!encoded) return encoded.error();
       const std::size_t est =
           estimate_packet_size(encoded.value().size());
-      if (bytes_in_flight + est > cwnd_bytes || !pacing_allows(est, now_ms)) {
+      if (multipath_enabled && !path_cwnd_allows(est)) {
+        const std::uint64_t next = choose_path_for_send();
+        const PathState* next_path = find_path(next);
+        if (next != send_path_id && next_path != nullptr &&
+            next_path->bytes_in_flight + est <= next_path->cwnd_bytes) {
+          send_path_id = next;
+        }
+      }
+      if (bytes_in_flight + est > cwnd_bytes ||
+          !path_cwnd_allows(est) || !pacing_allows(est, now_ms)) {
         return 0U;
       }
       auto emitted = emit_frame(frame);
@@ -1984,7 +2288,16 @@ struct QuicConnection::Impl {
       if (!encoded) return encoded.error();
       const std::size_t est =
           estimate_packet_size(encoded.value().size());
-      if (bytes_in_flight + est > cwnd_bytes || !pacing_allows(est, now_ms)) {
+      if (multipath_enabled && !path_cwnd_allows(est)) {
+        const std::uint64_t next = choose_path_for_send();
+        const PathState* next_path = find_path(next);
+        if (next != send_path_id && next_path != nullptr &&
+            next_path->bytes_in_flight + est <= next_path->cwnd_bytes) {
+          send_path_id = next;
+        }
+      }
+      if (bytes_in_flight + est > cwnd_bytes ||
+          !path_cwnd_allows(est) || !pacing_allows(est, now_ms)) {
         break;
       }
       auto emitted = emit_frame(frame);
@@ -2108,6 +2421,9 @@ struct QuicConnection::Impl {
   // RFC 9002 sections 5.3, 6.1 and 7.3.2: ACK processing, RTT sampling,
   // packet/time threshold loss detection and congestion window growth.
   void on_ack_received(const QuicFrame& frame, std::int64_t now_ms) {
+    const bool path_ack =
+        frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAck) ||
+        frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn);
     // RFC 9000 section 13.4.2.1: validate ECN counts for newly acknowledged
     // packets and react to an ECN-CE increase (RFC 9002 section 7.4.1).
     if (!has_acked_pn_for_ecn || frame.largest_ack > last_acked_pn_for_ecn) {
@@ -2135,7 +2451,8 @@ struct QuicConnection::Impl {
           }
         }
       }
-      if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
+      if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn) ||
+          frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn)) {
         const bool valid_no_regress =
             frame.ecn_ect0 >= ecn_ect0_acked &&
             frame.ecn_ect1 >= ecn_ect1_acked &&
@@ -2188,6 +2505,10 @@ struct QuicConnection::Impl {
         (9.0 / 8.0) *
         std::max(static_cast<double>(latest_rtt_ms), smoothed_rtt_ms));
     for (const auto& sent : unacked) {
+      if (path_ack && sent.path_id != frame.path_id) {
+        remaining.push_back(sent);
+        continue;
+      }
       bool acked = false;
       for (const auto& range : frame.ack_ranges) {
         const std::uint64_t low =
@@ -2201,6 +2522,7 @@ struct QuicConnection::Impl {
         }
       }
       if (acked) {
+        if (multipath_enabled) path_on_ack(sent.path_id, sent.packet_size);
         bytes_in_flight = bytes_in_flight >= sent.packet_size
                               ? bytes_in_flight - sent.packet_size
                               : 0U;
@@ -2233,6 +2555,7 @@ struct QuicConnection::Impl {
       const bool time_loss = sent.packet_number < frame.largest_ack &&
                              now_ms - sent.sent_at_ms >= loss_time;
       if (packet_loss || time_loss) {
+        if (multipath_enabled) path_on_loss(sent.path_id, sent.packet_size);
         bytes_in_flight = bytes_in_flight >= sent.packet_size
                               ? bytes_in_flight - sent.packet_size
                               : 0U;
@@ -2353,11 +2676,21 @@ struct QuicConnection::Impl {
     frame.offset = record.offset;
     frame.fin = record.fin;
     frame.data = record.data;
+    std::uint64_t chosen_path = record.path_id;
+    if (multipath_enabled) {
+      const PathState* original = find_path(record.path_id);
+      if (original == nullptr || !path_can_send(*original, false) ||
+          original->bytes_in_flight >= original->cwnd_bytes) {
+        chosen_path = choose_path_for_send();
+      }
+    }
+    PathContext ctx(this, chosen_path);
     auto emitted = emit_frame(frame);
     if (!emitted) return emitted.error();
     const std::string& packet = emitted.value().front();
     if (reenqueue) {
       SentFrame updated = record;
+      updated.path_id = chosen_path;
       updated.packet_number = next_pn - 1U;
       updated.sent_at_ms = now_ms;
       updated.packet_size = packet.size();
@@ -2366,6 +2699,9 @@ struct QuicConnection::Impl {
       largest_sent_pn = std::max(largest_sent_pn, updated.packet_number);
       unacked.push_back(std::move(updated));
       bytes_in_flight += packet.size();
+      if (multipath_enabled) {
+        path_on_send(chosen_path, packet.size(), record.data.size());
+      }
     }
     out.insert(out.end(), emitted.value().begin(), emitted.value().end());
     return {};
@@ -2446,7 +2782,20 @@ struct QuicConnection::Impl {
       ++streams_blocked_received;
       return {};
     }
-    if (frame.type == kAck || frame.type == kAckEcn) {
+    if (frame.type == kAck || frame.type == kAckEcn ||
+        frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAck) ||
+        frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn)) {
+      const bool path_ack =
+          frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAck) ||
+          frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn);
+      if (path_ack) {
+        const PathState* p = find_path(frame.path_id);
+        if (p == nullptr) {
+          return Error(ErrorCode::kInvalidState,
+                       "QUIC: PATH_ACK for unknown path");
+        }
+        if (p->abandoned) return {};
+      }
       on_ack_received(frame, now_ms);
       return {};
     }
@@ -2455,17 +2804,128 @@ struct QuicConnection::Impl {
         QuicFrame response;
         response.type = kPathResponse;
         response.data = frame.data;
-        pending_control.push_back(std::move(response));
+        if (multipath_enabled) {
+          PathState* p = find_path(rx_path_id);
+          if (p != nullptr && !p->abandoned) {
+            p->pending_control.push_back(std::move(response));
+          } else {
+            pending_control.push_back(std::move(response));
+          }
+        } else {
+          pending_control.push_back(std::move(response));
+        }
       }
       return {};
     }
     if (frame.type == kPathResponse) {
+      if (multipath_enabled) {
+        PathState* p = find_path(rx_path_id);
+        if (p != nullptr && !p->challenge.empty() &&
+            frame.data == p->challenge) {
+          p->validated = true;
+          p->challenge.clear();
+          p->challenge_sent_at_ms = 0;
+          p->challenge_retries = 0;
+          if (p->path_id == 0U) path_validated = true;
+        }
+        // Also accept a response matching path 0's challenge on any path.
+        if (!path_challenge.empty() && frame.data == path_challenge) {
+          path_validated = true;
+          path_challenge.clear();
+          path_challenge_sent_at_ms = 0;
+          path_challenge_retries = 0;
+          PathState* primary = find_path(0U);
+          if (primary != nullptr) {
+            primary->validated = true;
+            primary->challenge.clear();
+            primary->challenge_retries = 0;
+          }
+        }
+        return {};
+      }
       if (!path_challenge.empty() && frame.data == path_challenge) {
         path_validated = true;
         path_challenge.clear();
         path_challenge_sent_at_ms = 0;
         path_challenge_retries = 0;
       }
+      return {};
+    }
+    if (frame.type ==
+        static_cast<std::uint64_t>(QuicFrameType::kPathAbandon)) {
+      if (!multipath_enabled) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: PATH_ABANDON without multipath");
+      }
+      PathState* p = find_path(frame.path_id);
+      if (p == nullptr) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: PATH_ABANDON for unknown path");
+      }
+      p->abandoned = true;
+      p->available = false;
+      // Peer will not receive anything sent on the abandoned path: requeue
+      // unacknowledged STREAM frames for retransmission on remaining paths.
+      std::vector<SentFrame> kept;
+      kept.reserve(unacked.size());
+      for (auto& sent : unacked) {
+        if (sent.path_id == frame.path_id) {
+          if (multipath_enabled) {
+            path_on_loss(sent.path_id, sent.packet_size);
+          }
+          pending_loss_retransmit.push_back(sent);
+        } else {
+          kept.push_back(std::move(sent));
+        }
+      }
+      unacked = std::move(kept);
+      return {};
+    }
+    if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kPathStatus)) {
+      if (!multipath_enabled) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: PATH_STATUS without multipath");
+      }
+      PathState* p = find_path(frame.path_id);
+      if (p == nullptr) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: PATH_STATUS for unknown path");
+      }
+      p->available = frame.path_status == 0U;
+      return {};
+    }
+    if (frame.type == static_cast<std::uint64_t>(QuicFrameType::kMaxPathId)) {
+      if (!multipath_enabled) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: MAX_PATH_ID without multipath");
+      }
+      peer_max_path_id = std::max(peer_max_path_id, frame.value);
+      return {};
+    }
+    if (frame.type ==
+        static_cast<std::uint64_t>(QuicFrameType::kPathNewConnectionId)) {
+      if (!multipath_enabled) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: PATH_NEW_CONNECTION_ID without multipath");
+      }
+      if (frame.path_id > local_max_path_id) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: PATH_NEW_CONNECTION_ID exceeds max path id");
+      }
+      ++path_new_cid_received;
+      return {};
+    }
+    if (frame.type ==
+        static_cast<std::uint64_t>(QuicFrameType::kPathRetireConnectionId)) {
+      if (!multipath_enabled) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: PATH_RETIRE_CONNECTION_ID without multipath");
+      }
+      if (frame.path_id > local_max_path_id) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: PATH_RETIRE_CONNECTION_ID exceeds max path id");
+      }
+      ++path_retire_cid_received;
       return {};
     }
     if (frame.type ==
@@ -2642,7 +3102,11 @@ struct QuicConnection::Impl {
     }
     QuicHeader header;
     header.long_header = false;
-    header.dcid = options.dcid;
+    const PathState* send_path = find_path(send_path_id);
+    header.dcid = (send_path != nullptr && send_path_id != 0U &&
+                   !send_path->dcid.empty())
+                      ? send_path->dcid
+                      : options.dcid;
     header.key_phase = write_phase;
     const std::uint64_t pn = next_pn++;
     header.packet_number = pn;
@@ -2870,6 +3334,61 @@ struct QuicConnection::Impl {
     }
     return {};
   }
+
+  // Scoped multipath send context (restores the previous path on exit).
+  struct PathContext {
+    Impl* impl = nullptr;
+    std::uint64_t previous = 0U;
+    PathContext(Impl* owner, std::uint64_t path_id)
+        : impl(owner), previous(owner->send_path_id) {
+      impl->send_path_id = path_id;
+    }
+    ~PathContext() { impl->send_path_id = previous; }
+    PathContext(const PathContext&) = delete;
+    PathContext& operator=(const PathContext&) = delete;
+  };
+
+  Result<std::vector<std::string>> send_stream_impl(std::uint64_t stream_id,
+                                                    std::string_view data,
+                                                    bool fin,
+                                                    std::int64_t now_ms) {
+    auto lim = check_local_initiated_stream_limit(stream_id);
+    if (!lim) {
+      note_activity(now_ms);
+      return lim.error();
+    }
+    if (tx_reset.count(stream_id) != 0U ||
+        rx_stop_sending.count(stream_id) != 0U) {
+      return Error(ErrorCode::kInvalidState,
+                   "QUIC: stream send side is reset");
+    }
+    const std::int64_t ts = effective_now(now_ms);
+    note_activity(now_ms);
+    std::vector<std::string> out;
+    auto& queue = pending_stream[stream_id];
+    if (queue.empty()) {
+      auto consumed = emit_stream_data(stream_id, data, fin, ts, out);
+      if (!consumed) return consumed.error();
+      if (consumed.value() < data.size() ||
+          (data.empty() && fin && out.empty())) {
+        PendingStream pending;
+        pending.stream_id = stream_id;
+        pending.data.assign(data.substr(consumed.value()));
+        pending.fin = fin;
+        queue.push_back(std::move(pending));
+      }
+      if (queue.empty()) pending_stream.erase(stream_id);
+    } else {
+      PendingStream pending;
+      pending.stream_id = stream_id;
+      pending.data.assign(data);
+      pending.fin = fin;
+      queue.push_back(std::move(pending));
+      auto flushed = flush_pending_streams(ts, out);
+      if (!flushed) return flushed.error();
+    }
+    return out;
+  }
 };
 
 QuicConnection::QuicConnection() = default;
@@ -2904,42 +3423,259 @@ Result<std::vector<std::string>> QuicConnection::send_stream(
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
   auto& s = *impl_;
-  auto lim = s.check_local_initiated_stream_limit(stream_id);
-  if (!lim) {
-    s.note_activity(now_ms);
-    return lim.error();
+  const std::uint64_t chosen =
+      s.multipath_enabled ? s.choose_path_for_send() : 0U;
+  Impl::PathContext ctx(&s, chosen);
+  return s.send_stream_impl(stream_id, data, fin, now_ms);
+}
+
+Result<std::vector<std::string>> QuicConnection::send_stream_on_path(
+    std::uint64_t path_id, std::uint64_t stream_id, std::string_view data,
+    bool fin, std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
-  if (s.tx_reset.count(stream_id) != 0U ||
-      s.rx_stop_sending.count(stream_id) != 0U) {
+  auto& s = *impl_;
+  if (!s.multipath_enabled) {
     return Error(ErrorCode::kInvalidState,
-                 "QUIC: stream send side is reset");
+                 "QUIC: multipath is not enabled");
   }
-  const std::int64_t ts = s.effective_now(now_ms);
+  auto* path = s.find_path(path_id);
+  if (path == nullptr || path->abandoned) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: unknown or abandoned path");
+  }
+  if (!path->validated) {
+    return Error(ErrorCode::kInvalidState, "QUIC: path is not validated");
+  }
+  Impl::PathContext ctx(&s, path_id);
+  return s.send_stream_impl(stream_id, data, fin, now_ms);
+}
+
+Result<std::string> QuicConnection::add_path(std::uint64_t path_id,
+                                             std::string dcid,
+                                             std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (!s.multipath_enabled) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: multipath is not enabled");
+  }
+  if (path_id == 0U) {
+    return Error(ErrorCode::kInvalidArgument, "QUIC: path 0 already exists");
+  }
+  if (path_id > s.peer_max_path_id) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: path id exceeds peer MAX_PATH_ID");
+  }
+  if (dcid.empty() || dcid.size() > 20U) {
+    return Error(ErrorCode::kInvalidArgument, "QUIC: invalid path DCID");
+  }
+  if (s.find_path(path_id) != nullptr) {
+    return Error(ErrorCode::kInvalidState, "QUIC: path already exists");
+  }
   s.note_activity(now_ms);
-  std::vector<std::string> out;
-  auto& queue = s.pending_stream[stream_id];
-  if (queue.empty()) {
-    auto consumed = s.emit_stream_data(stream_id, data, fin, ts, out);
-    if (!consumed) return consumed.error();
-    if (consumed.value() < data.size() ||
-        (data.empty() && fin && out.empty())) {
-      Impl::PendingStream pending;
-      pending.stream_id = stream_id;
-      pending.data.assign(data.substr(consumed.value()));
-      pending.fin = fin;
-      queue.push_back(std::move(pending));
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  Impl::PathState path;
+  path.path_id = path_id;
+  path.dcid = std::move(dcid);
+  path.validated = false;
+  path.available = true;
+  path.abandoned = false;
+  path.cwnd_bytes = s.initial_path_cwnd();
+  path.challenge = Impl::make_path_challenge();
+  path.challenge_sent_at_ms = ts;
+  auto inserted = s.paths.emplace(path_id, std::move(path));
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
+  frame.data = inserted.first->second.challenge;
+  auto emitted = s.emit_on_path(path_id, frame, ts);
+  if (!emitted) {
+    s.paths.erase(inserted.first);
+    return emitted.error();
+  }
+  s.largest_sent_pn = std::max(s.largest_sent_pn, s.next_pn - 1U);
+  return emitted;
+}
+
+Result<std::string> QuicConnection::validate_path(std::uint64_t path_id,
+                                                  std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (!s.multipath_enabled) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: multipath is not enabled");
+  }
+  auto* path = s.find_path(path_id);
+  if (path == nullptr || path->abandoned) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: unknown or abandoned path");
+  }
+  if (path->validated) {
+    return Error(ErrorCode::kInvalidState, "QUIC: path already validated");
+  }
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  if (path->challenge.empty()) {
+    path->challenge = Impl::make_path_challenge();
+  }
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
+  frame.data = path->challenge;
+  auto emitted = s.emit_on_path(path_id, frame, ts);
+  if (!emitted) return emitted.error();
+  path->challenge_sent_at_ms = ts;
+  path->challenge_retries = 0;
+  s.largest_sent_pn = std::max(s.largest_sent_pn, s.next_pn - 1U);
+  return emitted;
+}
+
+Result<std::string> QuicConnection::abandon_path(std::uint64_t path_id,
+                                                 std::uint64_t error_code,
+                                                 std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (!s.multipath_enabled) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: multipath is not enabled");
+  }
+  if (path_id == 0U) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: cannot abandon primary path 0");
+  }
+  auto* path = s.find_path(path_id);
+  if (path == nullptr || path->abandoned) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: unknown or already abandoned path");
+  }
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  path->abandoned = true;
+  path->available = false;
+  // Requeue STREAM frames sent on the abandoned path for other paths.
+  std::vector<Impl::SentFrame> kept;
+  kept.reserve(s.unacked.size());
+  for (auto& sent : s.unacked) {
+    if (sent.path_id == path_id) {
+      s.path_on_loss(path_id, sent.packet_size);
+      s.pending_loss_retransmit.push_back(sent);
+    } else {
+      kept.push_back(std::move(sent));
     }
-    if (queue.empty()) s.pending_stream.erase(stream_id);
-  } else {
-    Impl::PendingStream pending;
-    pending.stream_id = stream_id;
-    pending.data.assign(data);
-    pending.fin = fin;
-    queue.push_back(std::move(pending));
-    auto flushed = s.flush_pending_streams(ts, out);
-    if (!flushed) return flushed.error();
+  }
+  s.unacked = std::move(kept);
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kPathAbandon);
+  frame.path_id = path_id;
+  frame.error_code = error_code;
+  const std::uint64_t target =
+      s.choose_path_for_send() == path_id ? 0U : s.choose_path_for_send();
+  auto emitted = s.emit_on_path(target, frame, ts);
+  if (!emitted) return emitted.error();
+  s.largest_sent_pn = std::max(s.largest_sent_pn, s.next_pn - 1U);
+  return emitted;
+}
+
+Result<std::string> QuicConnection::set_path_status(std::uint64_t path_id,
+                                                    QuicPathStatus status,
+                                                    std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (!s.multipath_enabled) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: multipath is not enabled");
+  }
+  if (status == QuicPathStatus::kAbandoned) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: use abandon_path() for kAbandoned");
+  }
+  auto* path = s.find_path(path_id);
+  if (path == nullptr || path->abandoned) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: unknown or abandoned path");
+  }
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  path->available = status == QuicPathStatus::kAvailable;
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kPathStatus);
+  frame.path_id = path_id;
+  frame.path_status = status == QuicPathStatus::kAvailable ? 0U : 1U;
+  const std::uint64_t target = path->validated ? path_id : 0U;
+  auto emitted = s.emit_on_path(target, frame, ts);
+  if (!emitted) return emitted.error();
+  s.largest_sent_pn = std::max(s.largest_sent_pn, s.next_pn - 1U);
+  return emitted;
+}
+
+Result<std::string> QuicConnection::set_max_path_id(std::uint64_t max_path_id,
+                                                    std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  if (!s.multipath_enabled) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: multipath is not enabled");
+  }
+  if (max_path_id < s.local_max_path_id) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: MAX_PATH_ID must not decrease");
+  }
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  s.local_max_path_id = max_path_id;
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kMaxPathId);
+  frame.value = max_path_id;
+  auto emitted = s.emit_on_path(0U, frame, ts);
+  if (!emitted) return emitted.error();
+  s.largest_sent_pn = std::max(s.largest_sent_pn, s.next_pn - 1U);
+  return emitted;
+}
+
+std::vector<QuicPathStats> QuicConnection::path_stats() const noexcept {
+  std::vector<QuicPathStats> out;
+  if (!impl_) return out;
+  const auto& s = *impl_;
+  out.reserve(s.paths.size());
+  for (const auto& entry : s.paths) {
+    const auto& p = entry.second;
+    QuicPathStats stats;
+    stats.path_id = p.path_id;
+    stats.dcid = p.path_id == 0U ? s.options.dcid : p.dcid;
+    stats.validated = p.validated;
+    stats.available = p.available;
+    stats.abandoned = p.abandoned;
+    stats.cwnd_bytes = p.cwnd_bytes;
+    stats.bytes_in_flight = p.bytes_in_flight;
+    stats.bytes_sent = p.bytes_sent;
+    stats.packets_sent = p.packets_sent;
+    stats.packets_lost = p.packets_lost;
+    stats.packets_acked = p.packets_acked;
+    stats.congestion_events = p.congestion_events;
+    stats.path_challenge_retries = p.challenge_retries;
+    out.push_back(std::move(stats));
   }
   return out;
+}
+
+std::size_t QuicConnection::active_path_count() const noexcept {
+  if (!impl_) return 0U;
+  std::size_t count = 0U;
+  for (const auto& entry : impl_->paths) {
+    const auto& p = entry.second;
+    if (p.validated && !p.abandoned && p.available) ++count;
+  }
+  return count;
 }
 
 Result<std::vector<std::string>> QuicConnection::reset_stream(
@@ -3022,10 +3758,39 @@ Result<std::vector<std::string>> QuicConnection::stop_sending(
 
 Result<std::size_t> QuicConnection::receive_packet(
     std::string_view packet, std::int64_t now_ms, QuicEcnCodepoint ecn) {
+  return receive_packet_on_path(packet, 0U, now_ms, ecn);
+}
+
+Result<std::size_t> QuicConnection::receive_packet_on_path(
+    std::string_view packet, std::uint64_t path_id, std::int64_t now_ms,
+    QuicEcnCodepoint ecn) {
   if (!impl_ || impl_->is_closed) {
     return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
   }
   auto& s = *impl_;
+  if (s.multipath_enabled) {
+    auto* path = s.find_path(path_id);
+    if (path == nullptr) {
+      if (path_id > s.local_max_path_id) {
+        return Error(ErrorCode::kInvalidState,
+                     "QUIC: receive on unknown path");
+      }
+      // Peer-initiated path: create state on first packet (PATH_CHALLENGE).
+      auto& created = s.ensure_path(path_id);
+      if (created.dcid.empty()) created.dcid = s.options.dcid;
+    } else if (path->abandoned) {
+      return Error(ErrorCode::kInvalidState,
+                   "QUIC: receive on abandoned path");
+    }
+  } else if (path_id != 0U) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: multipath is not enabled");
+  }
+  s.rx_path_id = path_id;
+  struct RxPathGuard {
+    Impl* impl;
+    ~RxPathGuard() { impl->rx_path_id = 0U; }
+  } rx_guard{&s};
   const bool short_header =
       !packet.empty() &&
       (static_cast<unsigned char>(packet[0]) & 0x80U) == 0U;
@@ -3117,19 +3882,32 @@ Result<std::size_t> QuicConnection::receive_packet(
     const auto kPadding = static_cast<std::uint64_t>(QuicFrameType::kPadding);
     const auto kAck = static_cast<std::uint64_t>(QuicFrameType::kAck);
     const auto kAckEcn = static_cast<std::uint64_t>(QuicFrameType::kAckEcn);
+    const auto kPathAck =
+        static_cast<std::uint64_t>(QuicFrameType::kPathAck);
+    const auto kPathAckEcn =
+        static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn);
     const auto kClose =
         static_cast<std::uint64_t>(QuicFrameType::kConnectionClose);
     bool ack_eliciting = false;
     for (const auto& frame : frames.value()) {
       if (frame.type != kPadding && frame.type != kAck &&
-          frame.type != kAckEcn && frame.type != kClose &&
+          frame.type != kAckEcn && frame.type != kPathAck &&
+          frame.type != kPathAckEcn && frame.type != kClose &&
           frame.type != kClose + 1U) {
         ack_eliciting = true;
         break;
       }
     }
     if (ack_eliciting) {
-      s.pending_ack_pns[decoded.value().packet_number] = ts;
+      if (path_id == 0U) {
+        s.pending_ack_pns[decoded.value().packet_number] = ts;
+      }
+      if (s.multipath_enabled) {
+        auto* p = s.find_path(path_id);
+        if (p != nullptr) {
+          p->pending_ack_pns[decoded.value().packet_number] = ts;
+        }
+      }
     }
   }
   s.note_activity(now_ms);
@@ -3229,6 +4007,62 @@ Result<std::optional<std::string>> QuicConnection::take_ack(
   return std::optional<std::string>(std::move(emitted.value().front()));
 }
 
+Result<std::optional<std::string>> QuicConnection::take_path_ack(
+    std::uint64_t path_id, std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return std::optional<std::string>{};
+  }
+  auto& s = *impl_;
+  if (!s.multipath_enabled) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: multipath is not enabled");
+  }
+  auto* path = s.find_path(path_id);
+  if (path == nullptr || path->abandoned) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: unknown or abandoned path");
+  }
+  if (path->pending_ack_pns.empty()) {
+    return std::optional<std::string>{};
+  }
+  std::uint64_t largest = 0U;
+  std::uint64_t smallest = std::numeric_limits<std::uint64_t>::max();
+  std::int64_t largest_rx_ms = 0;
+  bool have_largest = false;
+  for (const auto& entry : path->pending_ack_pns) {
+    if (!have_largest || entry.first > largest) {
+      largest = entry.first;
+      largest_rx_ms = entry.second;
+      have_largest = true;
+    }
+    smallest = std::min(smallest, entry.first);
+  }
+  path->pending_ack_pns.clear();
+  const std::int64_t send_ts = s.effective_now(now_ms);
+  const std::uint64_t delay_ms = static_cast<std::uint64_t>(
+      std::min<std::int64_t>(std::max<std::int64_t>(0, send_ts - largest_rx_ms),
+                             std::int64_t{1} << 40));
+  const unsigned shift = static_cast<unsigned>(
+      std::min<std::uint64_t>(s.options.ack_delay_exponent, 20U));
+  QuicFrame ack;
+  ack.type = s.options.ecn_enabled
+                 ? static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn)
+                 : static_cast<std::uint64_t>(QuicFrameType::kPathAck);
+  ack.path_id = path_id;
+  ack.largest_ack = largest;
+  ack.ack_delay = (delay_ms * 1000ULL) >> shift;
+  ack.ack_ranges = single_ack_range(largest, smallest);
+  if (ack.type == static_cast<std::uint64_t>(QuicFrameType::kPathAckEcn)) {
+    ack.ecn_ect0 = s.ecn_ect0_received;
+    ack.ecn_ect1 = s.ecn_ect1_received;
+    ack.ecn_ce = s.ecn_ce_received;
+  }
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  auto emitted = s.emit_on_path(path_id, ack, ts);
+  if (!emitted) return emitted.error();
+  return std::optional<std::string>(std::move(emitted.value()));
+}
+
 Result<std::optional<std::string>> QuicConnection::take_control(
     std::int64_t now_ms) {
   if (!impl_ || impl_->is_closed || impl_->pending_control.empty()) {
@@ -3272,6 +4106,44 @@ Result<std::optional<std::string>> QuicConnection::take_control(
   return std::optional<std::string>(std::move(emitted.value().first));
 }
 
+Result<std::optional<std::string>> QuicConnection::take_path_control(
+    std::uint64_t path_id, std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return std::optional<std::string>{};
+  }
+  auto& s = *impl_;
+  if (!s.multipath_enabled) {
+    return Error(ErrorCode::kInvalidState,
+                 "QUIC: multipath is not enabled");
+  }
+  auto* path = s.find_path(path_id);
+  if (path == nullptr || path->abandoned || path->pending_control.empty()) {
+    return std::optional<std::string>{};
+  }
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  std::vector<QuicFrame> batch;
+  std::string encoded_so_far;
+  for (const auto& frame : path->pending_control) {
+    auto encoded = quic_encode_frame(frame);
+    if (!encoded) return encoded.error();
+    if (!batch.empty() &&
+        encoded_so_far.size() + encoded.value().size() >
+            s.options.max_packet_payload - 64U) {
+      break;
+    }
+    encoded_so_far.append(encoded.value());
+    batch.push_back(frame);
+  }
+  path->pending_control.erase(
+      path->pending_control.begin(),
+      path->pending_control.begin() + static_cast<std::ptrdiff_t>(batch.size()));
+  Impl::PathContext ctx(&s, path_id);
+  auto emitted = s.emit_control_packet(batch, ts);
+  if (!emitted) return emitted.error();
+  s.largest_sent_pn = std::max(s.largest_sent_pn, s.next_pn - 1U);
+  return std::optional<std::string>(std::move(emitted.value().first));
+}
 
 Result<std::vector<std::string>> QuicConnection::retransmit(
     std::int64_t now_ms) {
@@ -3289,6 +4161,8 @@ Result<std::vector<std::string>> QuicConnection::retransmit(
     const std::int64_t backoff =
         s.pto_ms * (1LL << std::min(sent.retries, 4));
     if (ts - sent.sent_at_ms < backoff) continue;
+    const std::uint64_t old_path = sent.path_id;
+    const std::size_t old_size = sent.packet_size;
     auto emitted = s.retransmit_record(sent, ts, out, false);
     if (!emitted) return emitted.error();
     sent.packet_number = s.next_pn - 1U;
@@ -3297,6 +4171,24 @@ Result<std::vector<std::string>> QuicConnection::retransmit(
     sent.is_retransmission = true;
     ++sent.retries;
     s.largest_sent_pn = std::max(s.largest_sent_pn, sent.packet_number);
+    if (s.multipath_enabled) {
+      const std::uint64_t new_path = s.last_emit_path_id;
+      if (new_path != old_path) {
+        if (auto* old_p = s.find_path(old_path); old_p != nullptr) {
+          old_p->bytes_in_flight =
+              old_p->bytes_in_flight > old_size
+                  ? old_p->bytes_in_flight - old_size
+                  : 0U;
+        }
+        s.path_on_send(new_path, sent.packet_size, sent.data.size());
+      } else if (auto* p = s.find_path(old_path); p != nullptr) {
+        p->bytes_in_flight =
+            p->bytes_in_flight > old_size
+                ? p->bytes_in_flight - old_size + sent.packet_size
+                : sent.packet_size;
+      }
+      sent.path_id = new_path;
+    }
   }
   // Retransmit unacknowledged flow-control credit packets until ACKed; receiver
   // applies MAX_DATA / MAX_STREAM_DATA monotonically so duplicates are harmless.
@@ -3369,6 +4261,31 @@ Result<std::vector<std::string>> QuicConnection::retransmit(
       out.push_back(std::move(challenge).take());
     }
   }
+  // draft-ietf-quic-multipath: retransmit per-path PATH_CHALLENGE frames.
+  if (s.multipath_enabled) {
+    for (auto& entry : s.paths) {
+      auto& p = entry.second;
+      if (p.path_id == 0U || p.validated || p.abandoned ||
+          p.challenge.empty() || p.challenge_retries >= 8) {
+        continue;
+      }
+      const std::int64_t backoff =
+          s.pto_ms * (1LL << std::min(p.challenge_retries, 4));
+      if (ts - p.challenge_sent_at_ms < backoff) continue;
+      QuicFrame frame;
+      frame.type = static_cast<std::uint64_t>(QuicFrameType::kPathChallenge);
+      frame.data = p.challenge;
+      auto emitted = s.emit_on_path(p.path_id, frame, ts);
+      if (!emitted) return emitted.error();
+      p.challenge_sent_at_ms = ts;
+      ++p.challenge_retries;
+      s.largest_sent_pn = std::max(s.largest_sent_pn, s.next_pn - 1U);
+      out.push_back(std::move(emitted).take());
+    }
+  }
+  const std::uint64_t flush_path =
+      s.multipath_enabled ? s.choose_path_for_send() : 0U;
+  Impl::PathContext flush_ctx(&s, flush_path);
   auto flushed = s.flush_pending_streams(ts, out);
   if (!flushed) return flushed.error();
   return out;

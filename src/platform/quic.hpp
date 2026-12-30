@@ -111,6 +111,14 @@ enum class QuicFrameType : std::uint64_t {
   // RFC 9221 DATAGRAM: 0x30 (with Length), 0x31 (Length omitted).
   kDatagram = 0x30,
   kDatagramNoLength = 0x31,
+  // draft-ietf-quic-multipath frames.
+  kPathAck = 0x15228c00,
+  kPathAckEcn = 0x15228c01,
+  kPathAbandon = 0x15228c05,
+  kPathStatus = 0x15228c07,
+  kMaxPathId = 0x15228c09,
+  kPathNewConnectionId = 0x15228c0a,
+  kPathRetireConnectionId = 0x15228c0b,
 };
 
 constexpr std::uint8_t kQuicStreamBitOff = 0x04;
@@ -144,6 +152,11 @@ struct QuicFrame {
   std::uint64_t sequence_number = 0;
   std::uint64_t retire_prior_to = 0;
   std::string reset_token;  // 16-byte Stateless Reset Token
+  // draft-ietf-quic-multipath: Path ID carried by PATH_ACK / PATH_ABANDON /
+  // PATH_STATUS / MAX_PATH_ID / PATH_NEW_CONNECTION_ID / PATH_RETIRE_CONNECTION_ID.
+  std::uint64_t path_id = 0;
+  // PATH_STATUS payload: 0 = available, 1 = backup.
+  std::uint64_t path_status = 0;
 };
 
 foundation::Result<std::string> quic_encode_frame(const QuicFrame& frame);
@@ -355,6 +368,30 @@ struct QuicCongestionStats {
   std::uint64_t peer_max_ack_delay_ms = 25U;
 };
 
+// draft-ietf-quic-multipath path availability/abandonment state.
+enum class QuicPathStatus : std::uint8_t {
+  kAvailable = 0,  // usable for new transmissions
+  kBackup = 1,     // only used when no available path can send
+  kAbandoned = 2,  // closed locally or by the peer
+};
+
+// Read-only snapshot of one multipath path.
+struct QuicPathStats {
+  std::uint64_t path_id = 0;
+  std::string dcid;
+  bool validated = false;
+  bool available = true;
+  bool abandoned = false;
+  std::uint64_t cwnd_bytes = 0;
+  std::uint64_t bytes_in_flight = 0;
+  std::uint64_t bytes_sent = 0;
+  std::uint64_t packets_sent = 0;
+  std::uint64_t packets_lost = 0;
+  std::uint64_t packets_acked = 0;
+  std::uint64_t congestion_events = 0;
+  int path_challenge_retries = 0;
+};
+
 // Read-only snapshot of RFC 9000 section 13.4 / RFC 9002 section 7.4 ECN state.
 struct QuicEcnStats {
   std::uint64_t ect0_received = 0;  // incoming packets marked ECT(0)
@@ -437,6 +474,11 @@ struct QuicConnectionOptions {
   std::uint8_t ack_delay_exponent = 3U;
   std::uint8_t peer_ack_delay_exponent = 3U;
   std::uint64_t peer_max_ack_delay_ms = 25U;
+  // draft-ietf-quic-multipath: enables multiple validated paths on this
+  // connection. `initial_max_path_id` is the initial path-ID limit advertised
+  // and assumed for the peer (0 = only the primary path 0).
+  bool multipath_enabled = false;
+  std::uint64_t initial_max_path_id = 0U;
 };
 
 // Read-only snapshot of RFC 9000 section 4 flow-control state.
@@ -488,6 +530,53 @@ class QuicConnection final {
   foundation::Result<std::vector<std::string>> send_stream(
       std::uint64_t stream_id, std::string_view data, bool fin = false,
       std::int64_t now_ms = -1);
+
+  // draft-ietf-quic-multipath: sends STREAM data on a specific path. The path
+  // must exist, be validated and not abandoned; requires
+  // QuicConnectionOptions::multipath_enabled. When multipath is enabled the
+  // regular send_stream() schedules across available paths automatically.
+  foundation::Result<std::vector<std::string>> send_stream_on_path(
+      std::uint64_t path_id, std::uint64_t stream_id, std::string_view data,
+      bool fin = false, std::int64_t now_ms = -1);
+
+  // Registers path `path_id` (1..peer max path ID) with its Destination
+  // Connection ID and emits a PATH_CHALLENGE on it. The path only carries
+  // STREAM data after the peer's matching PATH_RESPONSE arrives.
+  foundation::Result<std::string> add_path(std::uint64_t path_id,
+                                           std::string dcid,
+                                           std::int64_t now_ms = -1);
+  // Re-emits a PATH_CHALLENGE for an unvalidated path.
+  foundation::Result<std::string> validate_path(std::uint64_t path_id,
+                                                std::int64_t now_ms = -1);
+  // Abandons a path, emits PATH_ABANDON and requeues its unacknowledged
+  // STREAM frames for retransmission on the remaining paths.
+  foundation::Result<std::string> abandon_path(std::uint64_t path_id,
+                                               std::uint64_t error_code,
+                                               std::int64_t now_ms = -1);
+  // Emits PATH_STATUS to mark a path available or backup.
+  foundation::Result<std::string> set_path_status(std::uint64_t path_id,
+                                                  QuicPathStatus status,
+                                                  std::int64_t now_ms = -1);
+  // Raises our advertised MAX_PATH_ID limit (monotonic) and emits the frame.
+  foundation::Result<std::string> set_max_path_id(std::uint64_t max_path_id,
+                                                  std::int64_t now_ms = -1);
+  std::vector<QuicPathStats> path_stats() const noexcept;
+  std::size_t active_path_count() const noexcept;
+
+  // Feeds one protected datagram received on `path_id` (0 = primary path).
+  // Acknowledges/attributes frames to that path and replies to PATH_CHALLENGE
+  // with PATH_RESPONSE on the same path.
+  foundation::Result<std::size_t> receive_packet_on_path(
+      std::string_view packet, std::uint64_t path_id,
+      std::int64_t now_ms = -1,
+      QuicEcnCodepoint ecn = QuicEcnCodepoint::kNotEct);
+
+  // Takes a pending control datagram for `path_id` (PATH_RESPONSE, PATH_STATUS,
+  // MAX_PATH_ID, ...) or a PATH_ACK acknowledging packets received on it.
+  foundation::Result<std::optional<std::string>> take_path_control(
+      std::uint64_t path_id, std::int64_t now_ms = -1);
+  foundation::Result<std::optional<std::string>> take_path_ack(
+      std::uint64_t path_id, std::int64_t now_ms = -1);
 
   // RFC 9000 section 19.4: aborts sending on `stream_id` with a RESET_STREAM
   // frame (error_code, final_size). `final_size < 0` uses the highest offset
