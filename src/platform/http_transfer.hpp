@@ -1,6 +1,7 @@
 #pragma once
 
-// HTTP caching, retry and parallel range download helpers built on HttpSession.
+// HTTP caching, retry, parallel range download and RFC 7838 Alt-Svc helpers
+// built on HttpSession.
 //
 // RemoteFileStore already resumes a single download from a .part file. This
 // module turns that into a complete downloader: validators (ETag / Last-
@@ -16,8 +17,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "foundation/core/result.hpp"
@@ -100,5 +104,92 @@ foundation::Result<HttpRangeDownloadResult> http_download_ranges(
 
 // Simple process-wide counter used by the per-host gate; exposed for tests.
 std::size_t http_concurrent_requests();
+
+// RFC 7838 Alt-Svc service discovery and upgrade helpers.
+//
+// A trusted, authoritative HTTP response may advertise alternative services
+// for its origin via `Alt-Svc: h3=":443"; ma=86400, h2="alt.example:8443";
+// persist=1`. The parsed advertisements are cached per origin (scheme, host,
+// port) and consumed by upgrade()/upgrade_url() to obtain a target URL for a
+// preferred protocol such as "h3". This module is pure parsing/state: the
+// caller is responsible for actually establishing the HTTP/3 (or HTTP/2)
+// connection and for RFC 7838 section 2.1/2.3 security: TLS certificates must
+// be validated for the ORIGIN host (not the alternative host), and the Origin
+// host must be used for SNI and the Host header.
+
+struct HttpAltService {
+  std::string protocol;        // ALPN protocol-id, e.g. "h3" or "h2"
+  std::string host;            // bare host; empty means the origin's host
+  std::uint16_t port = 0U;     // always explicit in a parsed advertisement
+  std::int64_t expires_ms = 0; // freshness deadline on the caller's clock
+  bool persist = false;        // persist=1 survives network changes
+};
+
+struct HttpAltSvcHeader {
+  std::vector<HttpAltService> services;
+  bool clear = false;  // case-sensitive "clear" (invalidates all services)
+};
+
+// Parses one or more Alt-Svc header values (each may hold a comma-separated
+// list). `ma` defaults to 86400 seconds (RFC 7838 section 3.1); `age_ms`
+// subtracts the response's age from freshness. Malformed syntax, invalid
+// ports and duplicate parameters return kFormat; "clear" mixed with services
+// yields clear=true with no services (RFC 7838 section 3).
+foundation::Result<HttpAltSvcHeader> http_parse_alt_svc(
+    const std::vector<std::string>& values, std::int64_t now_ms,
+    std::int64_t age_ms = 0);
+foundation::Result<HttpAltSvcHeader> http_parse_alt_svc(
+    std::string_view value, std::int64_t now_ms, std::int64_t age_ms = 0);
+
+// Collects all Alt-Svc header values from a response in order (case-insensitive
+// header names).
+std::vector<std::string> http_alt_svc_values(const HttpResponse& response);
+
+struct HttpAltUpgrade {
+  std::string url;          // rewritten URL for the alternative service
+  std::string origin_host;  // use for Host/SNI and TLS certificate checks
+  std::string origin;       // canonical scheme://host[:port] of the origin
+  HttpAltService service;
+};
+
+class HttpAltSvcCache final {
+ public:
+  // Applies Alt-Svc header values advertised for `origin_url`. RFC 7838
+  // section 3: a new header replaces all cached services for that origin;
+  // "clear" drops them. `trusted` must be true only for advertisements from
+  // an authoritative, TLS-authenticated connection (section 2.1); untrusted
+  // values are ignored. Returns the number of fresh services stored.
+  foundation::Result<std::size_t> apply(
+      std::string_view origin_url, const std::vector<std::string>& values,
+      std::int64_t now_ms, bool trusted = true, std::int64_t age_ms = 0);
+  foundation::Result<std::size_t> apply(
+      std::string_view origin_url, std::string_view value,
+      std::int64_t now_ms, bool trusted = true, std::int64_t age_ms = 0);
+
+  // Convenience wrapper over apply() for an HTTP response. RFC 7838 section 4:
+  // an Alt-Svc header in a 421 (Misdirected Request) response is ignored.
+  foundation::Result<std::size_t> apply_response(
+      std::string_view origin_url, const HttpResponse& response,
+      std::int64_t now_ms, bool trusted = true, std::int64_t age_ms = 0);
+
+  // Selects the first fresh service for `url`'s origin whose protocol matches
+  // `protocols` (priority order) and returns the rewritten URL plus the
+  // origin host that must still be used for TLS/Host validation. Known
+  // protocol IDs map to their scheme (h3/h2 -> https, h2c -> http); other
+  // protocols keep the origin's scheme. Returns nullopt when no fresh match.
+  std::optional<HttpAltUpgrade> upgrade(
+      std::string_view url, const std::vector<std::string>& protocols,
+      std::int64_t now_ms) const;
+
+  // RFC 7838 section 3.1: drop advertisements without persist=1 on a detected
+  // network change; clear_all() drops everything including persistent entries.
+  void on_network_change();
+  void clear(std::string_view origin_url);
+  void clear_all();
+  std::size_t size(std::int64_t now_ms) const;
+
+ private:
+  std::map<std::pair<std::string, std::string>, HttpAltService> services_;
+};
 
 }  // namespace apparch::platform

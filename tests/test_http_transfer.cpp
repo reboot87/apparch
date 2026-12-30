@@ -279,3 +279,189 @@ APPARCH_TEST_CASE("HTTP range download rejects mismatched Content-Range") {
       base_url(server.port()), 3U, options);
   APPARCH_CHECK(!result.ok());
 }
+
+APPARCH_TEST_CASE("HTTP Alt-Svc parses RFC 7838 header lists and rejects malformed values") {
+  auto parsed = apparch::platform::http_parse_alt_svc(
+      "h3=\":8443\"; ma=3600, h2=\"alt.example:443\"; persist=1; ma=86400",
+      10000);
+  APPARCH_CHECK(parsed.ok());
+  if (!parsed.ok()) return;
+  APPARCH_CHECK(!parsed.value().clear);
+  APPARCH_CHECK_EQ(parsed.value().services.size(), std::size_t(2U));
+  const auto& first = parsed.value().services[0];
+  APPARCH_CHECK_EQ(first.protocol, std::string("h3"));
+  APPARCH_CHECK(first.host.empty());
+  APPARCH_CHECK_EQ(first.port, std::uint16_t(8443));
+  APPARCH_CHECK_EQ(first.expires_ms, std::int64_t(10000 + 3600000));
+  APPARCH_CHECK(!first.persist);
+  const auto& second = parsed.value().services[1];
+  APPARCH_CHECK_EQ(second.protocol, std::string("h2"));
+  APPARCH_CHECK_EQ(second.host, std::string("alt.example"));
+  APPARCH_CHECK_EQ(second.port, std::uint16_t(443));
+  APPARCH_CHECK_EQ(second.expires_ms, std::int64_t(10000 + 86400000));
+  APPARCH_CHECK(second.persist);
+
+  // Default ma = 86400 s; freshness is reduced by the response Age.
+  auto aged = apparch::platform::http_parse_alt_svc(
+      "h3=\":443\"; ma=60", 10000, 30000);
+  APPARCH_CHECK(aged.ok());
+  if (aged.ok()) {
+    APPARCH_CHECK_EQ(aged.value().services.at(0).expires_ms,
+                     std::int64_t(40000));
+  }
+  auto defaulted = apparch::platform::http_parse_alt_svc("h3=\":443\"", 1000);
+  APPARCH_CHECK(defaulted.ok());
+  if (defaulted.ok()) {
+    APPARCH_CHECK_EQ(defaulted.value().services.at(0).expires_ms,
+                     std::int64_t(1000 + 86400000));
+  }
+  auto ipv6 = apparch::platform::http_parse_alt_svc("h3=\"[::1]:8443\"", 1000);
+  APPARCH_CHECK(ipv6.ok());
+  if (ipv6.ok()) {
+    APPARCH_CHECK_EQ(ipv6.value().services.at(0).host, std::string("::1"));
+    APPARCH_CHECK_EQ(ipv6.value().services.at(0).port, std::uint16_t(8443));
+  }
+
+  // "clear" is case-sensitive and overrides any services in the same reply.
+  auto cleared = apparch::platform::http_parse_alt_svc("clear", 1000);
+  APPARCH_CHECK(cleared.ok() && cleared.value().clear);
+  APPARCH_CHECK(cleared.ok() && cleared.value().services.empty());
+  auto mixed = apparch::platform::http_parse_alt_svc("clear, h3=\":443\"", 1000);
+  APPARCH_CHECK(mixed.ok() && mixed.value().clear);
+  APPARCH_CHECK(mixed.ok() && mixed.value().services.empty());
+  APPARCH_CHECK(!apparch::platform::http_parse_alt_svc("CLEAR", 1000).ok());
+
+  const std::vector<std::string> invalid = {
+      "h3=\"example.com\"",          // missing port
+      "h3=\":0\"",                   // port 0
+      "h3=\":65536\"",               // port overflow
+      "h3=:443",                     // alt-authority not quoted
+      "h3=\":443\"; ma=10; ma=20",   // duplicate parameter
+      "h3=\":443\"; ma=abc",         // non-numeric ma
+      "h3=\":443\"; ma=\"60\"",      // quoted ma is not delta-seconds
+      "h3 :443",                     // missing '='
+      "h3=\":443\" trailing",        // trailing garbage
+      "h3=\"[::1:443\"",             // malformed IPv6 literal
+  };
+  for (const std::string& item : invalid) {
+    APPARCH_CHECK(!apparch::platform::http_parse_alt_svc(item, 1000).ok());
+  }
+}
+
+APPARCH_TEST_CASE("HTTP Alt-Svc cache replaces per origin and honors clear, persist and expiry") {
+  apparch::platform::HttpAltSvcCache cache;
+  APPARCH_CHECK_EQ(cache.size(1000), std::size_t(0U));
+  auto applied = cache.apply(
+      "https://EXAMPLE.COM/a",
+      "h3=\":8443\"; ma=60, h2=\"edge.example:443\"; ma=60; persist=1", 1000);
+  APPARCH_CHECK(applied.ok());
+  APPARCH_CHECK_EQ(applied.value(), std::size_t(2U));
+  if (!applied.ok()) return;
+
+  const auto h3 = cache.upgrade("https://example.com:443/path?q=1",
+                                {"h3", "h2"}, 1000);
+  APPARCH_CHECK(h3.has_value());
+  if (h3) {
+    APPARCH_CHECK_EQ(h3->url, std::string("https://example.com:8443/path?q=1"));
+    APPARCH_CHECK_EQ(h3->origin_host, std::string("example.com"));
+    APPARCH_CHECK_EQ(h3->origin, std::string("https://example.com:443"));
+    APPARCH_CHECK_EQ(h3->service.protocol, std::string("h3"));
+  }
+  const auto h2 = cache.upgrade("https://example.com/path", {"h2"}, 1000);
+  APPARCH_CHECK(h2.has_value());
+  if (h2) {
+    APPARCH_CHECK_EQ(h2->url, std::string("https://edge.example:443/path"));
+    APPARCH_CHECK_EQ(h2->origin_host, std::string("example.com"));
+  }
+  const auto priority = cache.upgrade("https://example.com/p", {"h2", "h3"}, 1000);
+  APPARCH_CHECK(priority.has_value());
+  if (priority) {
+    APPARCH_CHECK_EQ(priority->service.protocol, std::string("h2"));
+  }
+
+  APPARCH_CHECK(
+      cache.apply("http://example.com/", "h2c=\":8080\"; ma=60", 1000).ok());
+  const auto h2c = cache.upgrade("http://example.com/x", {"h2c"}, 1000);
+  APPARCH_CHECK(h2c.has_value());
+  if (h2c) {
+    APPARCH_CHECK_EQ(h2c->url, std::string("http://example.com:8080/x"));
+  }
+
+  // RFC 7838 section 3: a new header replaces all prior ads for that origin.
+  auto replaced = cache.apply("https://example.com:443",
+                              "h3=\":9443\"; ma=60", 2000);
+  APPARCH_CHECK(replaced.ok());
+  APPARCH_CHECK_EQ(replaced.value(), std::size_t(1U));
+  APPARCH_CHECK_EQ(cache.size(2000), std::size_t(2U));  // https h3 + http h2c
+  const auto only_h3 = cache.upgrade("https://example.com/f", {"h2", "h3"}, 2000);
+  APPARCH_CHECK(only_h3.has_value());
+  if (only_h3) {
+    APPARCH_CHECK_EQ(only_h3->url, std::string("https://example.com:9443/f"));
+  }
+
+  // Untrusted ads are ignored; 421 responses must not alter the cache.
+  auto untrusted = cache.apply("https://example.com", "h3=\":1234\"", 2000,
+                               false);
+  APPARCH_CHECK(untrusted.ok());
+  APPARCH_CHECK_EQ(untrusted.value(), std::size_t(0U));
+  HttpResponse misdirected;
+  misdirected.status = 421;
+  misdirected.headers.push_back({"Alt-Svc", "clear"});
+  auto ignored = cache.apply_response("https://example.com", misdirected, 2000);
+  APPARCH_CHECK(ignored.ok());
+  APPARCH_CHECK_EQ(ignored.value(), std::size_t(0U));
+  APPARCH_CHECK_EQ(cache.size(2000), std::size_t(2U));
+
+  // Network change drops non-persistent ads, but clear removes all.
+  cache.on_network_change();
+  APPARCH_CHECK_EQ(cache.size(2000), std::size_t(0U));
+  APPARCH_CHECK(cache.apply("https://example.com",
+      "h3=\":8443\"; ma=60; persist=1, h2=\":9443\"; ma=60", 3000).ok());
+  HttpResponse with_clear;
+  with_clear.status = 200;
+  with_clear.headers.push_back({"Alt-Svc", "clear"});
+  auto cleared_cache = cache.apply_response("https://example.com", with_clear,
+                                            3000);
+  APPARCH_CHECK(cleared_cache.ok());
+  APPARCH_CHECK_EQ(cleared_cache.value(), std::size_t(0U));
+  APPARCH_CHECK_EQ(cache.size(3000), std::size_t(0U));
+
+  auto short_ma = cache.apply("https://example.com", "h3=\":8443\"; ma=10",
+                              5000);
+  APPARCH_CHECK(short_ma.ok());
+  APPARCH_CHECK_EQ(short_ma.value(), std::size_t(1U));
+  APPARCH_CHECK_EQ(cache.size(14999), std::size_t(1U));
+  APPARCH_CHECK_EQ(cache.size(15000), std::size_t(0U));
+  APPARCH_CHECK(!cache.upgrade("https://example.com/x", {"h3"}, 15000).has_value());
+}
+
+APPARCH_TEST_CASE("HTTP Alt-Svc discovers an h3 upgrade from response headers") {
+  ScriptedHttpServer server;
+  APPARCH_CHECK(server.start({
+      response(200, "OK", "hello",
+               {"Alt-Svc: h3=\":8443\"; ma=3600; persist=1"}),
+  }));
+  if (!server.port()) return;
+
+  HttpSession session;
+  HttpRequest request;
+  request.url = base_url(server.port());
+  auto fetched = session.request(request);
+  APPARCH_CHECK(fetched.ok());
+  if (!fetched.ok()) return;
+  APPARCH_CHECK_EQ(fetched.value().status, 200);
+  const auto values = apparch::platform::http_alt_svc_values(fetched.value());
+  APPARCH_CHECK_EQ(values.size(), std::size_t(1U));
+
+  apparch::platform::HttpAltSvcCache cache;
+  auto applied = cache.apply_response(base_url(server.port()), fetched.value(),
+                                      1000);
+  APPARCH_CHECK(applied.ok());
+  APPARCH_CHECK_EQ(applied.value(), std::size_t(1U));
+  const auto upgraded = cache.upgrade(base_url(server.port()), {"h3"}, 1000);
+  APPARCH_CHECK(upgraded.has_value());
+  if (upgraded) {
+    APPARCH_CHECK_EQ(upgraded->url, std::string("https://127.0.0.1:8443/x"));
+    APPARCH_CHECK_EQ(upgraded->origin_host, std::string("127.0.0.1"));
+  }
+}

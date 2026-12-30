@@ -7,7 +7,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -325,6 +327,420 @@ Result<HttpRangeDownloadResult> http_download_ranges(
 
 std::size_t http_concurrent_requests() {
   return concurrent_counter().load();
+}
+
+namespace {
+
+// RFC 7230 token characters (used by protocol-id, parameter names/values).
+bool alt_is_tchar(char c) {
+  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9')) {
+    return true;
+  }
+  switch (c) {
+    case '!':
+    case '#':
+    case '$':
+    case '%':
+    case '&':
+    case '\'':
+    case '*':
+    case '+':
+    case '-':
+    case '.':
+    case '^':
+    case '_':
+    case '`':
+    case '|':
+    case '~':
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::string_view alt_trim_ows(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+    s.remove_prefix(1U);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
+    s.remove_suffix(1U);
+  }
+  return s;
+}
+
+bool alt_parse_token(std::string_view s, std::size_t* consumed,
+                     std::string* out) {
+  std::size_t i = 0U;
+  while (i < s.size() && alt_is_tchar(s[i])) ++i;
+  if (i == 0U) return false;
+  out->assign(s.substr(0U, i));
+  *consumed = i;
+  return true;
+}
+
+bool alt_parse_quoted_string(std::string_view s, std::size_t* consumed,
+                             std::string* out) {
+  if (s.empty() || s.front() != '"') return false;
+  out->clear();
+  std::size_t i = 1U;
+  while (i < s.size()) {
+    const char c = s[i++];
+    if (c == '"') {
+      *consumed = i;
+      return true;
+    }
+    if (c == '\\') {
+      if (i >= s.size()) return false;
+      out->push_back(s[i++]);
+      continue;
+    }
+    const auto byte = static_cast<unsigned char>(c);
+    if (byte < 0x20U || byte == 0x7FU) return false;
+    out->push_back(c);
+  }
+  return false;
+}
+
+bool alt_parse_delta_seconds(std::string_view s, std::uint64_t* out) {
+  if (s.empty()) return false;
+  std::uint64_t value = 0U;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    const auto digit = static_cast<std::uint64_t>(c - '0');
+    if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10U) {
+      return false;
+    }
+    value = value * 10U + digit;
+  }
+  *out = value;
+  return true;
+}
+
+// alt-authority = [ uri-host ] ":" port ; IPv6 literals are bracketed.
+bool alt_parse_authority(std::string_view text, std::string* host,
+                         std::uint16_t* port) {
+  std::size_t colon = std::string_view::npos;
+  if (text.empty()) return false;
+  if (text.front() == '[') {
+    const std::size_t close = text.find(']');
+    if (close == std::string_view::npos || close <= 1U) return false;
+    *host = std::string(text.substr(1U, close - 1U));
+    if (close + 1U >= text.size() || text[close + 1U] != ':') return false;
+    colon = close + 1U;
+  } else {
+    colon = text.rfind(':');
+    if (colon == std::string_view::npos) return false;
+    if (text.substr(0U, colon).find(':') != std::string_view::npos) {
+      return false;
+    }
+    *host = std::string(text.substr(0U, colon));
+  }
+  std::uint64_t parsed_port = 0U;
+  if (!alt_parse_delta_seconds(text.substr(colon + 1U), &parsed_port) ||
+      parsed_port == 0U || parsed_port > 65535U) {
+    return false;
+  }
+  for (char c : *host) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (byte <= 0x20U || byte >= 0x7FU || c == '[' || c == ']' || c == '"' ||
+        c == '\\') {
+      return false;
+    }
+  }
+  *port = static_cast<std::uint16_t>(parsed_port);
+  return true;
+}
+
+std::vector<std::string_view> alt_split_list(std::string_view header) {
+  std::vector<std::string_view> parts;
+  std::size_t start = 0U;
+  bool in_quotes = false;
+  bool escaped = false;
+  for (std::size_t i = 0U; i < header.size(); ++i) {
+    const char c = header[i];
+    if (in_quotes) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_quotes = false;
+      }
+    } else if (c == '"') {
+      in_quotes = true;
+    } else if (c == ',') {
+      parts.push_back(alt_trim_ows(header.substr(start, i - start)));
+      start = i + 1U;
+    }
+  }
+  parts.push_back(alt_trim_ows(header.substr(start)));
+  return parts;
+}
+
+Result<HttpAltService> alt_parse_service(std::string_view item,
+                                         std::int64_t now_ms,
+                                         std::int64_t age_ms) {
+  std::size_t pos = 0U;
+  std::string protocol;
+  if (!alt_parse_token(item, &pos, &protocol)) {
+    return Error(ErrorCode::kFormat, "Alt-Svc: malformed protocol-id");
+  }
+  if (pos >= item.size() || item[pos] != '=') {
+    return Error(ErrorCode::kFormat, "Alt-Svc: missing '=' after protocol-id");
+  }
+  const std::string_view rest = alt_trim_ows(item.substr(pos + 1U));
+  std::string authority_text;
+  std::size_t consumed = 0U;
+  if (!alt_parse_quoted_string(rest, &consumed, &authority_text)) {
+    return Error(ErrorCode::kFormat, "Alt-Svc: malformed quoted alt-authority");
+  }
+  HttpAltService service;
+  service.protocol = std::move(protocol);
+  if (!alt_parse_authority(authority_text, &service.host, &service.port)) {
+    return Error(ErrorCode::kFormat, "Alt-Svc: malformed alt-authority");
+  }
+
+  // RFC 7838 section 3.1: freshness defaults to 24 hours (86400 s) and is
+  // reduced by the response's age.
+  std::uint64_t ma = 86400U;
+  std::set<std::string> seen_params;
+  std::size_t cursor = consumed;
+  while (cursor < rest.size()) {
+    const std::size_t semi = rest.find(';', cursor);
+    const std::string_view param = alt_trim_ows(
+        rest.substr(cursor, semi == std::string_view::npos
+                                ? std::string_view::npos
+                                : semi - cursor));
+    if (!param.empty()) {
+      std::size_t ppos = 0U;
+      std::string name;
+      if (!alt_parse_token(param, &ppos, &name)) {
+        return Error(ErrorCode::kFormat, "Alt-Svc: malformed parameter name");
+      }
+      if (ppos >= param.size() || param[ppos] != '=') {
+        return Error(ErrorCode::kFormat, "Alt-Svc: missing '=' in parameter");
+      }
+      const std::string_view raw_value = alt_trim_ows(param.substr(ppos + 1U));
+      const bool quoted = !raw_value.empty() && raw_value.front() == '"';
+      std::string value;
+      std::size_t vlen = 0U;
+      if (quoted) {
+        if (!alt_parse_quoted_string(raw_value, &vlen, &value)) {
+          return Error(ErrorCode::kFormat, "Alt-Svc: malformed quoted parameter");
+        }
+      } else if (!alt_parse_token(raw_value, &vlen, &value)) {
+        return Error(ErrorCode::kFormat, "Alt-Svc: malformed parameter value");
+      }
+      if (vlen != raw_value.size()) {
+        return Error(ErrorCode::kFormat, "Alt-Svc: trailing parameter data");
+      }
+      if (!seen_params.insert(name).second) {
+        return Error(ErrorCode::kFormat, "Alt-Svc: duplicate parameter");
+      }
+      if (iequals(name, "ma")) {
+        if (quoted || !alt_parse_delta_seconds(value, &ma)) {
+          return Error(ErrorCode::kFormat, "Alt-Svc: invalid ma parameter");
+        }
+      } else if (iequals(name, "persist")) {
+        // RFC 7838 section 3.1: only "1" is defined; other values MUST be
+        // ignored (persist stays false).
+        service.persist = value == "1";
+      }
+    }
+    if (semi == std::string_view::npos) break;
+    cursor = semi + 1U;
+  }
+
+  constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+  const std::uint64_t ma_ms = ma > static_cast<std::uint64_t>(kMax) / 1000U
+                                  ? static_cast<std::uint64_t>(kMax)
+                                  : ma * 1000U;
+  std::int64_t expires =
+      ma_ms >= static_cast<std::uint64_t>(kMax - now_ms)
+          ? kMax
+          : now_ms + static_cast<std::int64_t>(ma_ms);
+  const std::int64_t age = std::max<std::int64_t>(0, age_ms);
+  expires = (expires <= std::numeric_limits<std::int64_t>::min() + age)
+                ? std::numeric_limits<std::int64_t>::min()
+                : expires - age;
+  service.expires_ms = expires;
+  return service;
+}
+
+Result<std::string> alt_normalize_origin(std::string_view url) {
+  auto parsed = parse_http_url(url);
+  if (!parsed) return parsed.error();
+  return parsed.value().scheme + "://" +
+         foundation::to_lower(parsed.value().host) + ":" + parsed.value().port;
+}
+
+std::string alt_scheme_for_protocol(std::string_view protocol,
+                                    std::string_view origin_scheme) {
+  if (protocol == "h2" || protocol == "h3") return "https";
+  if (protocol == "h2c") return "http";
+  if (protocol.size() >= 3U && protocol.substr(0U, 3U) == "h3-") return "https";
+  return std::string(origin_scheme);
+}
+
+std::string alt_authority_text(const std::string& host, std::uint16_t port) {
+  std::string out;
+  if (host.find(':') != std::string::npos) {
+    out.push_back('[');
+    out.append(host);
+    out.push_back(']');
+  } else {
+    out.append(host);
+  }
+  out.push_back(':');
+  out.append(std::to_string(port));
+  return out;
+}
+
+}  // namespace
+
+Result<HttpAltSvcHeader> http_parse_alt_svc(
+    const std::vector<std::string>& values, std::int64_t now_ms,
+    std::int64_t age_ms) {
+  // RFC 7838 section 3: "clear" invalidates all cached alternatives, even
+  // when mixed with malformed or valid advertisements in the same response.
+  for (const std::string& value : values) {
+    for (std::string_view item : alt_split_list(value)) {
+      if (item == "clear") {
+        HttpAltSvcHeader cleared;
+        cleared.clear = true;
+        return cleared;
+      }
+    }
+  }
+  HttpAltSvcHeader header;
+  for (const std::string& value : values) {
+    for (std::string_view item : alt_split_list(value)) {
+      if (item.empty()) continue;
+      auto parsed = alt_parse_service(item, now_ms, age_ms);
+      if (!parsed) return parsed.error();
+      header.services.push_back(std::move(parsed).take());
+    }
+  }
+  return header;
+}
+
+Result<HttpAltSvcHeader> http_parse_alt_svc(std::string_view value,
+                                            std::int64_t now_ms,
+                                            std::int64_t age_ms) {
+  return http_parse_alt_svc(std::vector<std::string>{std::string(value)},
+                            now_ms, age_ms);
+}
+
+std::vector<std::string> http_alt_svc_values(const HttpResponse& response) {
+  std::vector<std::string> out;
+  for (const HttpHeader& header : response.headers) {
+    if (iequals(header.name, "Alt-Svc")) out.push_back(header.value);
+  }
+  return out;
+}
+
+Result<std::size_t> HttpAltSvcCache::apply(
+    std::string_view origin_url, const std::vector<std::string>& values,
+    std::int64_t now_ms, bool trusted, std::int64_t age_ms) {
+  auto origin = alt_normalize_origin(origin_url);
+  if (!origin) return origin.error();
+  if (!trusted) return std::size_t(0U);
+  auto parsed = http_parse_alt_svc(values, now_ms, age_ms);
+  if (!parsed) return parsed.error();
+
+  // RFC 7838 section 3: an Alt-Svc field value replaces every previously
+  // cached advertisement for that origin; "clear" invalidates them all.
+  for (auto it = services_.begin(); it != services_.end();) {
+    if (it->first.first == origin.value()) {
+      it = services_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (parsed.value().clear) return std::size_t(0U);
+
+  std::size_t stored = 0U;
+  for (const HttpAltService& service : parsed.value().services) {
+    if (service.expires_ms <= now_ms) continue;
+    services_[{origin.value(), service.protocol}] = service;
+    ++stored;
+  }
+  return stored;
+}
+
+Result<std::size_t> HttpAltSvcCache::apply(
+    std::string_view origin_url, std::string_view value, std::int64_t now_ms,
+    bool trusted, std::int64_t age_ms) {
+  return apply(origin_url, std::vector<std::string>{std::string(value)},
+               now_ms, trusted, age_ms);
+}
+
+Result<std::size_t> HttpAltSvcCache::apply_response(
+    std::string_view origin_url, const HttpResponse& response,
+    std::int64_t now_ms, bool trusted, std::int64_t age_ms) {
+  // RFC 7838 section 4: ignore Alt-Svc in a 421 (Misdirected Request).
+  if (response.status == 421) return std::size_t(0U);
+  return apply(origin_url, http_alt_svc_values(response), now_ms, trusted,
+               age_ms);
+}
+
+std::optional<HttpAltUpgrade> HttpAltSvcCache::upgrade(
+    std::string_view url, const std::vector<std::string>& protocols,
+    std::int64_t now_ms) const {
+  auto parsed = parse_http_url(url);
+  if (!parsed) return std::nullopt;
+  const HttpUrl& origin_url = parsed.value();
+  const std::string origin = origin_url.scheme + "://" +
+                             foundation::to_lower(origin_url.host) + ":" +
+                             origin_url.port;
+  for (const std::string& protocol : protocols) {
+    auto it = services_.find({origin, protocol});
+    if (it == services_.end() || it->second.expires_ms <= now_ms) continue;
+    const HttpAltService& service = it->second;
+    HttpAltUpgrade result;
+    result.service = service;
+    result.origin = origin;
+    result.origin_host = origin_url.host;
+    const std::string host =
+        service.host.empty() ? origin_url.host : service.host;
+    result.url = alt_scheme_for_protocol(protocol, origin_url.scheme) + "://" +
+                 alt_authority_text(host, service.port) + origin_url.target;
+    return result;
+  }
+  return std::nullopt;
+}
+
+void HttpAltSvcCache::on_network_change() {
+  for (auto it = services_.begin(); it != services_.end();) {
+    if (it->second.persist) {
+      ++it;
+    } else {
+      it = services_.erase(it);
+    }
+  }
+}
+
+void HttpAltSvcCache::clear(std::string_view origin_url) {
+  auto origin = alt_normalize_origin(origin_url);
+  if (!origin) return;
+  for (auto it = services_.begin(); it != services_.end();) {
+    if (it->first.first == origin.value()) {
+      it = services_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void HttpAltSvcCache::clear_all() { services_.clear(); }
+
+std::size_t HttpAltSvcCache::size(std::int64_t now_ms) const {
+  std::size_t count = 0U;
+  for (const auto& entry : services_) {
+    if (entry.second.expires_ms > now_ms) ++count;
+  }
+  return count;
 }
 
 }  // namespace apparch::platform
