@@ -328,6 +328,10 @@ struct QuicTlsEngine {
     std::int64_t pto_deadline_ms = 0;
     bool has_pto_deadline = false;
     std::int64_t last_ack_eliciting_sent_ms = 0;
+    // RFC 9002 section 6.2.2: PTO starts on the first ack-eliciting send of a
+    // flight and restarts on a new ACK; intervening sends must not postpone it.
+    bool pto_timer_armed = false;
+    std::int64_t pto_armed_ms = 0;
     bool has_sent_ack_eliciting = false;
     std::uint64_t largest_sent_pn = 0U;
     bool has_sent_pn = false;
@@ -1477,6 +1481,10 @@ struct QuicTlsEngine {
       ls.has_sent_pn = true;
     }
     ls.last_ack_eliciting_sent_ms = now_ms;
+    if (!ls.pto_timer_armed) {
+      ls.pto_timer_armed = true;
+      ls.pto_armed_ms = now_ms;
+    }
     ls.has_sent_ack_eliciting = true;
   }
 
@@ -1594,8 +1602,10 @@ struct QuicTlsEngine {
       // the exponential backoff deadline independent of intervening loss
       // retransmissions (until an ACK resets the timer).
       if (now_ms < ls.pto_deadline_ms) return {};
-    } else if (now_ms - ls.last_ack_eliciting_sent_ms < backoff) {
-      return {};
+    } else {
+      const std::int64_t armed_ms =
+          ls.pto_timer_armed ? ls.pto_armed_ms : ls.last_ack_eliciting_sent_ms;
+      if (now_ms - armed_ms < backoff) return {};
     }
     struct ProbeTarget {
       SentCrypto* rec = nullptr;
@@ -1698,6 +1708,8 @@ struct QuicTlsEngine {
     ls.has_sent_ack_eliciting = false;
     ls.has_pto_deadline = false;
     ls.pto_count = 0;
+    ls.pto_timer_armed = false;
+    ls.pto_armed_ms = 0;
     // RTT/min_rtt/loss/PTO counters are deliberately retained for diagnostics.
   }
 
@@ -2193,6 +2205,8 @@ struct QuicTlsEngine {
         }
         ls.pto_count = 0;
         ls.has_pto_deadline = false;
+        ls.pto_timer_armed = false;
+        ls.pto_armed_ms = 0;
       }
       return {};
     }
@@ -2475,6 +2489,10 @@ struct QuicTlsEngine {
     levels[0].recovery_end_ms = 0;
     levels[0].has_pacing_clock = false;
     levels[0].pacing_tokens = 0;
+    levels[0].pto_timer_armed = false;
+    levels[0].pto_armed_ms = 0;
+    levels[0].has_pto_deadline = false;
+    levels[0].pto_count = 0;
     levels[0].received_pns.clear();
     levels[0].largest_rx_pn = 0U;
     levels[0].has_rx_pn = false;
