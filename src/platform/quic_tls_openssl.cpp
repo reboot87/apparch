@@ -332,9 +332,22 @@ struct QuicTlsEngine {
     std::uint64_t largest_sent_pn = 0U;
     bool has_sent_pn = false;
     std::map<std::uint64_t, std::int64_t> sent_times;
+    std::map<std::uint64_t, std::uint64_t> sent_sizes;
     std::vector<SentCrypto> lost;
     std::uint64_t loss_packets = 0U;
     std::uint64_t pto_probes = 0U;
+    // RFC 9002 section 7: independent congestion window and pacing per packet
+    // number space (Initial / Handshake).
+    std::uint64_t cwnd_bytes = 0U;
+    std::uint64_t bytes_in_flight = 0U;
+    bool in_recovery = false;
+    std::int64_t recovery_end_ms = 0;
+    std::int64_t pacing_tokens = 0;
+    std::int64_t last_pacing_ms = 0;
+    bool has_pacing_clock = false;
+    std::uint64_t congestion_events = 0U;
+    std::uint64_t cwnd_limited_packets = 0U;
+    std::uint64_t pacing_limited_packets = 0U;
   };
 
   QuicTlsOptions options;
@@ -1309,6 +1322,11 @@ struct QuicTlsEngine {
         budget -= out[keep].size();
         unvalidated_tx_bytes += out[keep].size();
       }
+      // Packets discarded by the anti-amplification limit never reached the
+      // wire; release their handshake congestion accounting.
+      std::uint64_t dropped = 0U;
+      for (std::size_t i = keep; i < out.size(); ++i) dropped += out[i].size();
+      if (dropped > 0U) refund_handshake_bytes(dropped);
       out.resize(keep);
     }
     return out;
@@ -1316,9 +1334,144 @@ struct QuicTlsEngine {
 
   // ---- RFC 9002 per-space RTT, loss detection and PTO ----
 
-  void record_sent(LevelState& ls, std::uint64_t pn, std::int64_t now_ms) {
+  std::uint64_t handshake_mss() const {
+    // RFC 9002 section 7.1 bases the initial window on the maximum datagram
+    // size (1200 bytes minimum), independent of the injectable frame payload
+    // budget used to force multi-packet flights in tests.
+    return static_cast<std::uint64_t>(
+        std::max<std::size_t>(1200U, options.max_packet_payload));
+  }
+  std::uint64_t handshake_initial_cwnd() const { return 10U * handshake_mss(); }
+  std::uint64_t handshake_min_cwnd() const { return 2U * handshake_mss(); }
+  std::uint64_t handshake_max_cwnd() const { return 64U * handshake_mss(); }
+
+  void ensure_handshake_cc(LevelState& ls, std::int64_t now_ms) {
+    if (ls.cwnd_bytes == 0U) ls.cwnd_bytes = handshake_initial_cwnd();
+    if (!ls.has_pacing_clock) {
+      ls.pacing_tokens = static_cast<std::int64_t>(ls.cwnd_bytes);
+      ls.last_pacing_ms = now_ms;
+      ls.has_pacing_clock = true;
+    }
+  }
+
+  std::uint64_t handshake_pacing_rate(const LevelState& ls) const {
+    // RFC 9002 section 7.4: before an RTT sample is available, pace using a
+    // conservative initial RTT (33 ms) rather than the full PTO backoff.
+    const std::int64_t interval =
+        ls.has_rtt ? std::max<std::int64_t>(1, ls.smoothed_rtt_ms)
+                   : std::min<std::int64_t>(
+                         std::max<std::int64_t>(1, options.initial_pto_ms), 33);
+    const std::uint64_t cwnd =
+        ls.cwnd_bytes != 0U ? ls.cwnd_bytes : handshake_initial_cwnd();
+    return static_cast<std::uint64_t>(
+        (static_cast<unsigned long long>(cwnd) * 1000ULL) /
+        static_cast<unsigned long long>(interval));
+  }
+
+  void refill_handshake_pacing(LevelState& ls, std::int64_t now_ms) {
+    if (!options.enable_handshake_congestion_control ||
+        !options.enable_handshake_pacing) {
+      return;
+    }
+    ensure_handshake_cc(ls, now_ms);
+    const std::int64_t elapsed =
+        std::max<std::int64_t>(0, now_ms - ls.last_pacing_ms);
+    ls.last_pacing_ms = now_ms;
+    const std::uint64_t rate = handshake_pacing_rate(ls);
+    const std::uint64_t added = static_cast<std::uint64_t>(
+        (static_cast<unsigned long long>(rate) *
+         static_cast<unsigned long long>(elapsed)) / 1000ULL);
+    ls.pacing_tokens = std::min<std::int64_t>(
+        static_cast<std::int64_t>(ls.cwnd_bytes),
+        ls.pacing_tokens + static_cast<std::int64_t>(added));
+  }
+
+  bool allow_handshake_send(LevelState& ls, std::size_t packet_bytes,
+                            std::int64_t now_ms, bool pto_probe, bool paced) {
+    if (!options.enable_handshake_congestion_control) return true;
+    ensure_handshake_cc(ls, now_ms);
+    // RFC 9002 section 6.2.4: PTO probes are exempt from congestion control
+    // and pacing, but still count toward bytes_in_flight via record_sent().
+    if (pto_probe) return true;
+    const std::uint64_t inflight = ls.bytes_in_flight;
+    const std::uint64_t available =
+        ls.cwnd_bytes > inflight ? ls.cwnd_bytes - inflight : 0U;
+    if (packet_bytes > available) {
+      ++ls.cwnd_limited_packets;
+      return false;
+    }
+    if (paced && options.enable_handshake_pacing) {
+      refill_handshake_pacing(ls, now_ms);
+      const std::int64_t tokens = std::max<std::int64_t>(0, ls.pacing_tokens);
+      if (packet_bytes > static_cast<std::size_t>(tokens)) {
+        ++ls.pacing_limited_packets;
+        return false;
+      }
+      ls.pacing_tokens -= static_cast<std::int64_t>(packet_bytes);
+    }
+    return true;
+  }
+
+  std::uint64_t release_handshake_bytes(LevelState& ls, std::uint64_t pn) {
+    auto it = ls.sent_sizes.find(pn);
+    if (it == ls.sent_sizes.end()) return 0U;
+    const std::uint64_t released = it->second;
+    ls.bytes_in_flight =
+        ls.bytes_in_flight > released ? ls.bytes_in_flight - released : 0U;
+    ls.sent_sizes.erase(it);
+    return released;
+  }
+
+  // RFC 9002 section 7.3.2 / 7.4.2: at most one window reduction per RTT.
+  void on_handshake_congestion_event(LevelState& ls, std::int64_t now_ms) {
+    if (!options.enable_handshake_congestion_control) return;
+    ensure_handshake_cc(ls, now_ms);
+    const std::int64_t rtt =
+        ls.has_rtt ? std::max<std::int64_t>(1, ls.smoothed_rtt_ms)
+                   : std::max<std::int64_t>(1, options.initial_pto_ms);
+    if (ls.in_recovery && now_ms < ls.recovery_end_ms) return;
+    ls.cwnd_bytes =
+        std::max<std::uint64_t>(ls.cwnd_bytes / 2U, handshake_min_cwnd());
+    ++ls.congestion_events;
+    ls.in_recovery = true;
+    ls.recovery_end_ms = now_ms + rtt;
+  }
+
+  // Releases accounting for packets dropped by the server's anti-amplification
+  // limit before they ever reached the wire.
+  void refund_handshake_bytes(std::uint64_t dropped) {
+    if (!options.enable_handshake_congestion_control) return;
+    for (int lvl = 1; lvl >= 0 && dropped > 0U; --lvl) {
+      auto& ls = levels[static_cast<std::size_t>(lvl)];
+      if (ls.cwnd_bytes == 0U) continue;
+      std::uint64_t remaining = dropped;
+      while (remaining > 0U && !ls.sent_sizes.empty()) {
+        auto it = std::prev(ls.sent_sizes.end());
+        const std::uint64_t sz = it->second;
+        ls.sent_sizes.erase(it);
+        const std::uint64_t refund = std::min(remaining, sz);
+        ls.bytes_in_flight =
+            ls.bytes_in_flight > refund ? ls.bytes_in_flight - refund : 0U;
+        remaining -= refund;
+      }
+      dropped = remaining;
+    }
+  }
+
+  void record_sent(LevelState& ls, std::uint64_t pn, std::int64_t now_ms,
+                   std::size_t packet_bytes = 0U) {
     ls.sent_times[pn] = now_ms;
     if (ls.sent_times.size() > 512U) ls.sent_times.erase(ls.sent_times.begin());
+    if (packet_bytes > 0U) {
+      ls.sent_sizes[pn] = static_cast<std::uint64_t>(packet_bytes);
+      if (ls.sent_sizes.size() > 1024U) {
+        ls.sent_sizes.erase(ls.sent_sizes.begin());
+      }
+      if (options.enable_handshake_congestion_control) {
+        ensure_handshake_cc(ls, now_ms);
+        ls.bytes_in_flight += static_cast<std::uint64_t>(packet_bytes);
+      }
+    }
     if (!ls.has_sent_pn || pn > ls.largest_sent_pn) {
       ls.largest_sent_pn = pn;
       ls.has_sent_pn = true;
@@ -1369,16 +1522,20 @@ struct QuicTlsEngine {
     const std::int64_t delay = loss_delay_ms(ls);
     std::vector<SentCrypto> kept;
     kept.reserve(ls.unacked.size());
+    bool lost_any = false;
     for (auto& s : ls.unacked) {
       if (s.pn < ls.largest_sent_pn &&
           now_ms - s.last_sent_ms >= delay) {
+        release_handshake_bytes(ls, s.pn);
         ls.lost.push_back(std::move(s));
         ++ls.loss_packets;
+        lost_any = true;
       } else {
         kept.push_back(std::move(s));
       }
     }
     ls.unacked = std::move(kept);
+    if (lost_any) on_handshake_congestion_event(ls, now_ms);
   }
 
   Result<void> flush_lost_crypto(std::size_t level_idx,
@@ -1395,10 +1552,16 @@ struct QuicTlsEngine {
       cf.data = s.data;
       auto encoded = quic_encode_frame(cf);
       if (!encoded.ok()) return encoded.error();
-      const std::uint64_t pn = ls.next_pn++;
+      const std::uint64_t pn = ls.next_pn;
       auto pkt = protect_level_packet(level_idx, encoded.value(), pn);
       if (!pkt.ok()) return pkt.error();
-      record_sent(ls, pn, now_ms);
+      // Loss retransmissions respect cwnd (but are not pacing-limited); PTO
+      // probes bypass both.
+      if (!allow_handshake_send(ls, pkt.value().size(), now_ms, false, false)) {
+        break;
+      }
+      ++ls.next_pn;
+      record_sent(ls, pn, now_ms, pkt.value().size());
       s.pn = pn;
       s.last_sent_ms = now_ms;
       ++s.retries;
@@ -1418,8 +1581,10 @@ struct QuicTlsEngine {
                               std::vector<std::string>* out,
                               std::int64_t now_ms) {
     auto& ls = levels[level_idx];
+    // Lost CRYPTO deferred by cwnd is still ack-eliciting data that needs
+    // transmission; PTO probes are exempt from cwnd (RFC 9002 section 6.2.4).
     if (ls.write_keys.key.size() != 16U || !ls.has_sent_ack_eliciting ||
-        ls.unacked.empty()) {
+        (ls.unacked.empty() && ls.lost.empty())) {
       return {};
     }
     const std::int64_t backoff =
@@ -1432,20 +1597,33 @@ struct QuicTlsEngine {
     } else if (now_ms - ls.last_ack_eliciting_sent_ms < backoff) {
       return {};
     }
-    std::vector<SentCrypto*> oldest;
-    oldest.reserve(ls.unacked.size());
-    for (auto& s : ls.unacked) oldest.push_back(&s);
-    std::sort(oldest.begin(), oldest.end(), [](const SentCrypto* a, const SentCrypto* b) {
-      return a->offset < b->offset;
-    });
+    struct ProbeTarget {
+      SentCrypto* rec = nullptr;
+      bool from_lost = false;
+      std::size_t index = 0U;
+    };
+    std::vector<ProbeTarget> oldest;
+    oldest.reserve(ls.unacked.size() + ls.lost.size());
+    for (std::size_t i = 0U; i < ls.unacked.size(); ++i) {
+      oldest.push_back(ProbeTarget{&ls.unacked[i], false, i});
+    }
+    for (std::size_t i = 0U; i < ls.lost.size(); ++i) {
+      oldest.push_back(ProbeTarget{&ls.lost[i], true, i});
+    }
+    std::sort(oldest.begin(), oldest.end(),
+              [](const ProbeTarget& a, const ProbeTarget& b) {
+                return a.rec->offset < b.rec->offset;
+              });
+    std::set<std::size_t> consumed_lost;
     for (std::size_t i = 0U; i < 2U; ++i) {
       std::string frames;
-      SentCrypto* target = i < oldest.size() ? oldest[i] : nullptr;
-      if (target != nullptr) {
+      const ProbeTarget target =
+          i < oldest.size() ? oldest[i] : ProbeTarget{};
+      if (target.rec != nullptr) {
         QuicFrame cf;
         cf.type = static_cast<std::uint64_t>(QuicFrameType::kCrypto);
-        cf.offset = target->offset;
-        cf.data = target->data;
+        cf.offset = target.rec->offset;
+        cf.data = target.rec->data;
         auto encoded = quic_encode_frame(cf);
         if (!encoded.ok()) return encoded.error();
         frames = std::move(encoded.value());
@@ -1456,16 +1634,37 @@ struct QuicTlsEngine {
         if (!encoded.ok()) return encoded.error();
         frames = std::move(encoded.value());
       }
-      const std::uint64_t pn = ls.next_pn++;
+      const std::uint64_t pn = ls.next_pn;
       auto pkt = protect_level_packet(level_idx, frames, pn);
       if (!pkt.ok()) return pkt.error();
-      record_sent(ls, pn, now_ms);
-      if (target != nullptr) {
-        target->pn = pn;
-        target->last_sent_ms = now_ms;
-        ++target->retries;
+      // RFC 9002 section 6.2.4: PTO probes ignore cwnd and pacing. PING-only
+      // probes carry no CRYPTO frame and are never ACK-tracked, so they do not
+      // occupy bytes_in_flight.
+      allow_handshake_send(ls, pkt.value().size(), now_ms, true, false);
+      ++ls.next_pn;
+      record_sent(ls, pn, now_ms,
+                  target.rec != nullptr ? pkt.value().size() : 0U);
+      if (target.rec != nullptr) {
+        target.rec->pn = pn;
+        target.rec->last_sent_ms = now_ms;
+        ++target.rec->retries;
+        if (target.from_lost) consumed_lost.insert(target.index);
       }
       out->push_back(std::move(pkt).take());
+    }
+    // Move lost CRYPTO sent as PTO probes back to unacked so ordinary loss
+    // retransmission does not emit duplicates.
+    if (!consumed_lost.empty()) {
+      std::vector<SentCrypto> remaining;
+      remaining.reserve(ls.lost.size());
+      for (std::size_t i = 0U; i < ls.lost.size(); ++i) {
+        if (consumed_lost.count(i) != 0U) {
+          ls.unacked.push_back(std::move(ls.lost[i]));
+        } else {
+          remaining.push_back(std::move(ls.lost[i]));
+        }
+      }
+      ls.lost = std::move(remaining);
     }
     ++ls.pto_count;
     ++ls.pto_probes;
@@ -1488,6 +1687,12 @@ struct QuicTlsEngine {
     ls.unacked.clear();
     ls.lost.clear();
     ls.sent_times.clear();
+    ls.sent_sizes.clear();
+    ls.bytes_in_flight = 0U;
+    ls.in_recovery = false;
+    ls.recovery_end_ms = 0;
+    ls.has_pacing_clock = false;
+    ls.pacing_tokens = 0;
     ls.has_ack_largest = false;
     ls.has_sent_pn = false;
     ls.has_sent_ack_eliciting = false;
@@ -1519,8 +1724,8 @@ struct QuicTlsEngine {
           delay_ms = static_cast<std::uint64_t>(
               std::min<std::int64_t>(diff, std::int64_t{1} << 40));
         }
-        const unsigned shift =
-            std::min<unsigned>(local_tp.ack_delay_exponent, 20U);
+        const unsigned shift = static_cast<unsigned>(
+            std::min<std::uint64_t>(local_tp.ack_delay_exponent, 20U));
         ack.ack_delay = (delay_ms * 1000ULL) >> shift;
         ack.ack_ranges = build_ack_ranges(ls.received_pns, &ack.largest_ack);
         if (ack.type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn)) {
@@ -1532,6 +1737,7 @@ struct QuicTlsEngine {
         if (!encoded.ok()) return encoded.error();
         frames_plain.append(encoded.value());
       }
+      const std::size_t ack_frame_bytes = frames_plain.size();
 
       std::vector<std::pair<std::uint64_t, std::string>> chunks;
       std::size_t consumed = 0U;
@@ -1557,15 +1763,28 @@ struct QuicTlsEngine {
       if (frames_plain.empty()) {
         return format_error("CRYPTO frame exceeds packet payload budget");
       }
+      const bool has_crypto = !chunks.empty();
+      const std::uint64_t pn = ls.next_pn;
+      auto pkt = protect_level_packet(level_idx, frames_plain, pn);
+      if (!pkt.ok()) return pkt.error();
+      if (has_crypto &&
+          !allow_handshake_send(ls, pkt.value().size(), now_ms, false, true)) {
+        // Pure ACKs must never wait for congestion window or pacing credit.
+        if (ack_frame_bytes > 0U) {
+          auto ack_pkt = protect_level_packet(
+              level_idx, frames_plain.substr(0U, ack_frame_bytes), pn);
+          if (!ack_pkt.ok()) return ack_pkt.error();
+          ++ls.next_pn;
+          out->push_back(std::move(ack_pkt).take());
+        }
+        break;
+      }
+      ++ls.next_pn;
+      record_sent(ls, pn, now_ms, has_crypto ? pkt.value().size() : 0U);
       ls.received_pns.clear();
       ls.has_ack_largest = false;
       ls.crypto_tx.erase(0U, consumed);
       ls.crypto_tx_offset += consumed;
-
-      const std::uint64_t pn = ls.next_pn++;
-      auto pkt = protect_level_packet(level_idx, frames_plain, pn);
-      if (!pkt.ok()) return pkt.error();
-      record_sent(ls, pn, now_ms);
       for (auto& c : chunks) {
         SentCrypto rec;
         rec.pn = pn;
@@ -1934,9 +2153,12 @@ struct QuicTlsEngine {
       std::vector<SentCrypto> kept;
       kept.reserve(ls.unacked.size());
       bool newly_acked = false;
+      bool lost_any = false;
+      std::uint64_t acked_bytes = 0U;
       for (auto& s : ls.unacked) {
         if (ack_covers_pn(frame, s.pn)) {
           newly_acked = true;
+          acked_bytes += release_handshake_bytes(ls, s.pn);
           continue;
         }
         // RFC 9002 section 5.2: packet threshold (3) and time threshold
@@ -1947,14 +2169,28 @@ struct QuicTlsEngine {
             sampled_largest && s.pn < frame.largest_ack &&
             s.last_sent_ms + delay <= largest_acked_peer_rx;
         if (packet_loss || time_loss) {
+          release_handshake_bytes(ls, s.pn);
           ls.lost.push_back(std::move(s));
           ++ls.loss_packets;
+          lost_any = true;
         } else {
           kept.push_back(std::move(s));
         }
       }
       ls.unacked = std::move(kept);
+      const bool ecn_ce =
+          frame.type == static_cast<std::uint64_t>(QuicFrameType::kAckEcn) &&
+          frame.ecn_ce > 0U;
+      if (lost_any || ecn_ce) on_handshake_congestion_event(ls, now_ms);
       if (newly_acked) {
+        if (!ls.in_recovery || now_ms >= ls.recovery_end_ms) {
+          ls.in_recovery = false;
+          if (options.enable_handshake_congestion_control) {
+            ensure_handshake_cc(ls, now_ms);
+            ls.cwnd_bytes = std::min(ls.cwnd_bytes + acked_bytes,
+                                     handshake_max_cwnd());
+          }
+        }
         ls.pto_count = 0;
         ls.has_pto_deadline = false;
       }
@@ -2230,6 +2466,15 @@ struct QuicTlsEngine {
     levels[0].crypto_tx = std::move(restored);
     levels[0].crypto_tx_offset = first_offset;
     levels[0].unacked.clear();
+    // Previously sent Initial packets are discarded on Retry: release their
+    // congestion accounting and grant a full initial pacing credit so the
+    // token-bearing ClientHello can be emitted immediately.
+    levels[0].sent_sizes.clear();
+    levels[0].bytes_in_flight = 0U;
+    levels[0].in_recovery = false;
+    levels[0].recovery_end_ms = 0;
+    levels[0].has_pacing_clock = false;
+    levels[0].pacing_tokens = 0;
     levels[0].received_pns.clear();
     levels[0].largest_rx_pn = 0U;
     levels[0].has_rx_pn = false;
@@ -2834,6 +3079,7 @@ struct QuicTlsEngine {
 
     for (std::size_t lvl = 0U; lvl < 2U; ++lvl) {
       if (lvl == 1U && handshake_keys_discarded) continue;
+      refill_handshake_pacing(levels[lvl], now_ms);
       detect_time_loss(levels[lvl], now_ms);
       auto fl = flush_lost_crypto(lvl, &out, now_ms);
       if (!fl.ok()) return fl.error();
@@ -2841,8 +3087,8 @@ struct QuicTlsEngine {
     // RFC 9001 section 4.1.1: server handshake is confirmed once all its
     // Handshake CRYPTO has been acknowledged (including any lost flight).
     if (options.is_server && !handshake_confirmed &&
-        levels[1].unacked.empty() && levels[1].lost.empty() &&
-        levels[1].has_sent_pn) {
+        levels[1].crypto_tx.empty() && levels[1].unacked.empty() &&
+        levels[1].lost.empty() && levels[1].has_sent_pn) {
       handshake_confirmed = true;
     }
 
@@ -2901,9 +3147,13 @@ struct QuicTlsEngine {
       if (lvl == 1U && handshake_keys_discarded) continue;
       auto& ls = levels[lvl];
       if (ls.write_keys.key.size() != 16U) continue;
+      refill_handshake_pacing(ls, now_ms);
       detect_time_loss(ls, now_ms);
       auto loss = flush_lost_crypto(lvl, &out, now_ms);
       if (!loss.ok()) return loss.error();
+      // Advance CRYPTO deferred by cwnd/pacing on the previous drive.
+      auto deferred = emit_level(lvl, &out, now_ms);
+      if (!deferred.ok()) return deferred.error();
       auto pto = fire_pto_probe(lvl, &out, now_ms);
       if (!pto.ok()) return pto.error();
     }
@@ -3237,6 +3487,32 @@ QuicHandshakeLossStats QuicTlsSession::handshake_loss_stats() const noexcept {
   stats.handshake_pto_count = hs.pto_count;
   stats.handshake_lost_packets = hs.loss_packets;
   stats.handshake_pto_probes = hs.pto_probes;
+  return stats;
+}
+
+QuicHandshakeCongestionStats QuicTlsSession::handshake_congestion_stats()
+    const noexcept {
+  QuicHandshakeCongestionStats stats;
+  if (!impl_) return stats;
+  const auto& eng = impl_->engine;
+  const auto& init = eng.levels[0U];
+  const auto& hs = eng.levels[1U];
+  stats.initial_cwnd_bytes =
+      init.cwnd_bytes != 0U ? init.cwnd_bytes : eng.handshake_initial_cwnd();
+  stats.initial_bytes_in_flight = init.bytes_in_flight;
+  stats.initial_pacing_rate_bytes_per_sec = eng.handshake_pacing_rate(init);
+  stats.initial_congestion_events = init.congestion_events;
+  stats.initial_cwnd_limited_packets = init.cwnd_limited_packets;
+  stats.initial_pacing_limited_packets = init.pacing_limited_packets;
+  stats.initial_in_recovery = init.in_recovery;
+  stats.handshake_cwnd_bytes =
+      hs.cwnd_bytes != 0U ? hs.cwnd_bytes : eng.handshake_initial_cwnd();
+  stats.handshake_bytes_in_flight = hs.bytes_in_flight;
+  stats.handshake_pacing_rate_bytes_per_sec = eng.handshake_pacing_rate(hs);
+  stats.handshake_congestion_events = hs.congestion_events;
+  stats.handshake_cwnd_limited_packets = hs.cwnd_limited_packets;
+  stats.handshake_pacing_limited_packets = hs.pacing_limited_packets;
+  stats.handshake_in_recovery = hs.in_recovery;
   return stats;
 }
 

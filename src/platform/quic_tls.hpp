@@ -138,6 +138,26 @@ struct QuicHandshakeLossStats {
   std::uint64_t handshake_pto_probes = 0;
 };
 
+// RFC 9002 section 7 per-space congestion control and pacing metrics for the
+// Initial and Handshake packet number spaces (independent of the 1-RTT
+// QuicConnection congestion controller).
+struct QuicHandshakeCongestionStats {
+  std::uint64_t initial_cwnd_bytes = 0U;
+  std::uint64_t initial_bytes_in_flight = 0U;
+  std::uint64_t initial_pacing_rate_bytes_per_sec = 0U;
+  std::uint64_t initial_congestion_events = 0U;
+  std::uint64_t initial_cwnd_limited_packets = 0U;
+  std::uint64_t initial_pacing_limited_packets = 0U;
+  bool initial_in_recovery = false;
+  std::uint64_t handshake_cwnd_bytes = 0U;
+  std::uint64_t handshake_bytes_in_flight = 0U;
+  std::uint64_t handshake_pacing_rate_bytes_per_sec = 0U;
+  std::uint64_t handshake_congestion_events = 0U;
+  std::uint64_t handshake_cwnd_limited_packets = 0U;
+  std::uint64_t handshake_pacing_limited_packets = 0U;
+  bool handshake_in_recovery = false;
+};
+
 // RFC 9000 section 8.1 server anti-amplification limit before client address
 // validation (at most 3x the bytes received from an unvalidated address).
 struct QuicAmplificationStats {
@@ -235,6 +255,15 @@ struct QuicTlsOptions {
   // address ownership (valid Retry/NEW_TOKEN token or Handshake/1-RTT packet).
   // Enabled by default; disable only for controlled test environments.
   bool enforce_anti_amplification = true;
+  // RFC 9002 section 7: enforce an independent slow-start congestion window
+  // (10 * max_datagram_size, floor 2 * max_datagram_size) and loss-triggered
+  // multiplicative decrease on Initial and Handshake CRYPTO packets. PTO
+  // probes bypass the window (section 6.2.4). Enabled by default.
+  bool enable_handshake_congestion_control = true;
+  // Pace handshake CRYPTO transmissions with a token bucket refilled at
+  // cwnd / max(smoothed_rtt, initial_pto_ms). Requires
+  // enable_handshake_congestion_control; enabled by default.
+  bool enable_handshake_pacing = true;
 };
 
 // Caller-driven TLS 1.3 + QUIC handshake and 1-RTT stream session.
@@ -314,6 +343,7 @@ class QuicTlsSession final {
   QuicCongestionStats congestion_stats() const noexcept;
   // RFC 9002 loss/PTO state of the Initial and Handshake packet number spaces.
   QuicHandshakeLossStats handshake_loss_stats() const noexcept;
+  QuicHandshakeCongestionStats handshake_congestion_stats() const noexcept;
   // RFC 9000 section 8.1 server anti-amplification accounting.
   QuicAmplificationStats anti_amplification_stats() const noexcept;
   QuicFlowControlStats flow_stats() const noexcept;

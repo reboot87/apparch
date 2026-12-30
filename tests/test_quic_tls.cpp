@@ -2505,6 +2505,9 @@ APPARCH_TEST_CASE(
     APPARCH_CHECK_EQ(c2.handshake_loss_stats().initial_pto_probes, 1U);
     auto p3 = c2.retransmit(2020 + 3 * pto);
     APPARCH_CHECK(p3.ok());
+    // PTO probes must still fire even when cwnd restricts loss recovery.
+    const auto pcc = c2.handshake_congestion_stats();
+    APPARCH_CHECK(pcc.initial_cwnd_bytes >= 2400U);
     APPARCH_CHECK_EQ(c2.handshake_loss_stats().initial_pto_probes, 2U);
 
     // Finish the interrupted handshake through retransmissions.
@@ -2536,5 +2539,189 @@ APPARCH_TEST_CASE(
       }
     }
     APPARCH_CHECK(client.connected() && server.connected());
+  }
+}
+
+APPARCH_TEST_CASE(
+    "QuicTlsSession RFC 9002 handshake space cwnd, pacing and options") {
+  if (!quic_tls_available()) return;
+
+  // 1) Initial and Handshake each start at 10 * 1200 and report pacing rate.
+  {
+    auto cr = QuicTlsSession::create(make_client_options());
+    auto sr = QuicTlsSession::create(make_server_options());
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    APPARCH_CHECK(pump_handshake(cr.value(), sr.value(), 1000));
+    const auto cs = cr.value().handshake_congestion_stats();
+    const auto ss = sr.value().handshake_congestion_stats();
+    APPARCH_CHECK(cs.initial_cwnd_bytes >= 12000U);
+    APPARCH_CHECK(cs.handshake_cwnd_bytes >= 12000U);
+    APPARCH_CHECK(cs.initial_pacing_rate_bytes_per_sec > 0U);
+    APPARCH_CHECK(cs.handshake_pacing_rate_bytes_per_sec > 0U);
+    APPARCH_CHECK_EQ(cs.initial_congestion_events, 0U);
+    APPARCH_CHECK_EQ(cs.handshake_congestion_events, 0U);
+    APPARCH_CHECK(cs.initial_bytes_in_flight <= cs.initial_cwnd_bytes);
+    APPARCH_CHECK(cs.handshake_bytes_in_flight <= cs.handshake_cwnd_bytes);
+    APPARCH_CHECK(ss.initial_cwnd_bytes >= 12000U);
+    APPARCH_CHECK(ss.handshake_cwnd_bytes >= 12000U);
+  }
+
+  // 2) Both controls can be disabled without breaking the handshake.
+  {
+    auto co = make_client_options();
+    auto so = make_server_options();
+    co.enable_handshake_congestion_control = false;
+    co.enable_handshake_pacing = false;
+    so.enable_handshake_congestion_control = false;
+    so.enable_handshake_pacing = false;
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(so);
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    APPARCH_CHECK(pump_handshake(cr.value(), sr.value(), 1000));
+    const auto cs = cr.value().handshake_congestion_stats();
+    APPARCH_CHECK_EQ(cs.initial_bytes_in_flight, 0U);
+    APPARCH_CHECK_EQ(cs.initial_cwnd_limited_packets, 0U);
+    APPARCH_CHECK_EQ(cs.initial_pacing_limited_packets, 0U);
+  }
+}
+
+APPARCH_TEST_CASE(
+    "QuicTlsSession RFC 9002 handshake pacing rate tracks cwnd and slow start") {
+  if (!quic_tls_available()) return;
+
+  for (const bool pacing : {true, false}) {
+    auto co = make_client_options();
+    auto so = make_server_options();
+    co.ecn_enabled = true;
+    so.ecn_enabled = true;
+    co.enable_handshake_pacing = pacing;
+    so.enable_handshake_pacing = pacing;
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(so);
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto& client = cr.value();
+    auto& server = sr.value();
+    bool ok = true;
+    auto start = client.start(1000);
+    APPARCH_CHECK(start.ok());
+    if (!start.ok()) return;
+    std::vector<std::string> to_server = std::move(start).take();
+    std::vector<std::string> to_client;
+    deliver_all(server, to_server, 1005, &to_client, &ok,
+                QuicEcnCodepoint::kCe);
+    APPARCH_CHECK(ok);
+    deliver_all(client, to_client, 1010, &to_server, &ok);
+    APPARCH_CHECK(ok);
+    const auto after = client.handshake_congestion_stats();
+    const auto rtt = std::max<std::int64_t>(
+        1, client.handshake_loss_stats().initial_smoothed_rtt_ms);
+    APPARCH_CHECK(after.initial_congestion_events > 0U);
+    APPARCH_CHECK(after.initial_cwnd_bytes < 12000U);
+    APPARCH_CHECK(after.initial_cwnd_bytes >= 2400U);
+    APPARCH_CHECK_EQ(
+        after.initial_pacing_rate_bytes_per_sec,
+        after.initial_cwnd_bytes * 1000ULL /
+            static_cast<unsigned long long>(rtt));
+    APPARCH_CHECK_EQ(after.initial_pacing_limited_packets, 0U);
+
+    // Drive remaining flight to completion under the reduced window.
+    std::int64_t now = 1010;
+    for (int step = 0;
+         step < 80 && !(client.connected() && server.connected()); ++step) {
+      now += 5;
+      std::vector<std::string> next_c2s;
+      std::vector<std::string> next_s2c;
+      deliver_all(server, to_server, now, &next_s2c, &ok);
+      deliver_all(client, to_client, now, &next_c2s, &ok);
+      APPARCH_CHECK(ok);
+      if (!ok) return;
+      to_server = std::move(next_c2s);
+      to_client = std::move(next_s2c);
+      auto crx = client.retransmit(now);
+      auto srx = server.retransmit(now);
+      if (crx.ok()) for (auto& p : crx.value()) to_server.push_back(std::move(p));
+      if (srx.ok()) for (auto& p : srx.value()) to_client.push_back(std::move(p));
+    }
+    APPARCH_CHECK(client.connected() && server.connected());
+    const auto done = client.handshake_congestion_stats();
+    APPARCH_CHECK(done.initial_cwnd_bytes >= after.initial_cwnd_bytes);
+    APPARCH_CHECK(done.initial_cwnd_bytes >= 2400U);
+    APPARCH_CHECK(done.initial_pacing_rate_bytes_per_sec > 0U);
+    APPARCH_CHECK_EQ(done.initial_pacing_limited_packets, 0U);
+  }
+}
+
+APPARCH_TEST_CASE(
+    "QuicTlsSession RFC 9002 handshake loss and ECN CE reduce cwnd") {
+  if (!quic_tls_available()) return;
+
+  // 1) Packet/time-threshold loss halves the Initial congestion window.
+  {
+    auto co = make_client_options();
+    auto so = make_server_options();
+    co.max_packet_payload = 128U;
+    so.max_packet_payload = 128U;
+    co.initial_pto_ms = 10000;
+    so.initial_pto_ms = 10000;
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(so);
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto& client = cr.value();
+    auto& server = sr.value();
+    auto start = client.start(1000);
+    APPARCH_CHECK(start.ok());
+    if (!start.ok() || start.value().size() < 3U) return;
+    std::vector<std::string> to_server;
+    for (std::size_t i = 1U; i < start.value().size(); ++i) {
+      to_server.push_back(start.value()[i]);
+    }
+    bool ok = true;
+    std::vector<std::string> to_client;
+    deliver_all(server, to_server, 1005, &to_client, &ok);
+    APPARCH_CHECK(ok);
+    std::vector<std::string> to_server_2;
+    deliver_all(client, to_client, 1010, &to_server_2, &ok);
+    APPARCH_CHECK(ok);
+    // Drop the client's second Initial flight: RTT is known, so packet/time
+    // thresholds declare loss and halve the Initial congestion window.
+    auto detected = client.retransmit(1050);
+    APPARCH_CHECK(detected.ok());
+    const auto cs = client.handshake_congestion_stats();
+    APPARCH_CHECK(cs.initial_congestion_events > 0U);
+    APPARCH_CHECK(cs.initial_cwnd_bytes < 12000U);
+    APPARCH_CHECK(cs.initial_cwnd_bytes >= 2400U);
+    APPARCH_CHECK(cs.initial_in_recovery);
+  }
+
+  // 2) An ECN CE mark reported in ACK_ECN triggers a congestion event.
+  {
+    auto co = make_client_options();
+    auto so = make_server_options();
+    co.ecn_enabled = true;
+    so.ecn_enabled = true;
+    auto cr = QuicTlsSession::create(co);
+    auto sr = QuicTlsSession::create(so);
+    APPARCH_CHECK(cr.ok() && sr.ok());
+    if (!cr.ok() || !sr.ok()) return;
+    auto& client = cr.value();
+    auto& server = sr.value();
+    auto start = client.start(1000);
+    APPARCH_CHECK(start.ok());
+    if (!start.ok()) return;
+    std::vector<std::string> to_server = std::move(start).take();
+    std::vector<std::string> to_client;
+    bool ok = true;
+    deliver_all(server, to_server, 1005, &to_client, &ok,
+                QuicEcnCodepoint::kCe);
+    APPARCH_CHECK(ok);
+    deliver_all(client, to_client, 1010, &to_server, &ok);
+    APPARCH_CHECK(ok);
+    const auto cs = client.handshake_congestion_stats();
+    APPARCH_CHECK(cs.initial_congestion_events > 0U);
+    APPARCH_CHECK(cs.initial_cwnd_bytes < 12000U);
   }
 }
