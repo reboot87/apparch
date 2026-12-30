@@ -366,8 +366,22 @@ struct Http3Session::Impl {
   // HEADERS sections blocked on Required Insert Count, keyed by request stream.
   std::map<std::uint64_t, std::string> blocked_headers;
   std::optional<std::uint64_t> peer_goaway_id;
+  std::set<std::uint64_t> submitted_streams;
+  Http3ShutdownPhase shutdown_phase = Http3ShutdownPhase::kActive;
+  std::optional<std::int64_t> shutdown_deadline_ms;
+  bool shutdown_complete_flag = false;
+  bool shutdown_timed_out_flag = false;
+  std::uint64_t shutdown_close_error_code = kHttp3NoError;
   bool idle_timed_out_flag = false;
   std::int64_t current_now_ms = -1;
+
+  std::size_t in_flight_requests() const noexcept {
+    std::size_t count = 0U;
+    for (std::uint64_t id : submitted_streams) {
+      if (!peer_goaway_id.has_value() || id < peer_goaway_id.value()) ++count;
+    }
+    return count;
+  }
 
   Impl(QuicConnection c, Http3SessionOptions o)
       : connection(std::move(c)),
@@ -517,6 +531,7 @@ struct Http3Session::Impl {
     out.insert(out.end(), sent.value().begin(), sent.value().end());
     next_bidi += 4U;
     connect_streams.insert(stream_id);
+    submitted_streams.insert(stream_id);
     return std::make_pair(stream_id, std::move(out));
   }
 
@@ -842,6 +857,15 @@ struct Http3Session::Impl {
         return Error(ErrorCode::kFormat, "HTTP/3: GOAWAY ID must not increase");
       }
       peer_goaway_id = id.value();
+      // RFC 9114 section 5.2: stop opening new requests and let in-flight
+      // exchanges drain when configured for automatic graceful shutdown.
+      if (options.shutdown_grace_ms > 0 &&
+          shutdown_phase == Http3ShutdownPhase::kActive) {
+        shutdown_phase = Http3ShutdownPhase::kDraining;
+        if (current_now_ms >= 0) {
+          shutdown_deadline_ms = current_now_ms + options.shutdown_grace_ms;
+        }
+      }
       return {};
     }
     if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kCancelPush)) {
@@ -1086,6 +1110,9 @@ Result<std::vector<std::string>> Http3Session::submit(
       impl_->next_bidi >= impl_->peer_goaway_id.value()) {
     return Error(ErrorCode::kInvalidState, "HTTP/3: peer GOAWAY blocks new streams");
   }
+  if (impl_->shutdown_phase == Http3ShutdownPhase::kClosed) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: connection is closed");
+  }
   if (impl_->is_closed()) {
     return Error(ErrorCode::kInvalidState, "HTTP/3: connection is closed");
   }
@@ -1126,6 +1153,7 @@ Result<std::vector<std::string>> Http3Session::submit(
                   : impl_->connection.send_stream(stream_id, payload, true);
   if (!sent) return sent.error();
   impl_->next_bidi += 4U;
+  impl_->submitted_streams.insert(stream_id);
   out.insert(out.end(), sent.value().begin(), sent.value().end());
   return out;
 }
@@ -1338,6 +1366,7 @@ Result<std::optional<Http3Response>> Http3Session::take_response(
   Http3Response result = std::move(it->second);
   impl_->responses.erase(it);
   impl_->response_ready.erase(stream_id);
+  impl_->submitted_streams.erase(stream_id);
   return std::optional<Http3Response>(std::move(result));
 }
 
@@ -1346,6 +1375,7 @@ Result<std::vector<std::string>> Http3Session::cancel_stream(
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
   auto queued = impl_->queue_cancel_stream(stream_id);
   if (!queued) return queued.error();
+  impl_->submitted_streams.erase(stream_id);
   std::vector<std::string> out;
   out.swap(impl_->pending_out);
   return out;
@@ -1367,6 +1397,26 @@ Result<std::vector<std::string>> Http3Session::drain(std::int64_t now_ms) {
   std::vector<std::string> out;
   out.insert(out.end(), impl_->pending_out.begin(), impl_->pending_out.end());
   impl_->pending_out.clear();
+  if (impl_->shutdown_phase == Http3ShutdownPhase::kDraining) {
+    const bool expired = impl_->shutdown_deadline_ms.has_value() &&
+                         now_ms >= impl_->shutdown_deadline_ms.value();
+    if (expired || impl_->in_flight_requests() == 0U) {
+      impl_->shutdown_timed_out_flag = expired;
+      impl_->shutdown_close_error_code =
+          expired ? kHttp3RequestCancelled : kHttp3NoError;
+      impl_->shutdown_phase = Http3ShutdownPhase::kClosed;
+      if (impl_->external_transport) {
+        impl_->shutdown_complete_flag = true;
+        return out;
+      }
+      auto closed = impl_->connection.close(
+          impl_->shutdown_close_error_code,
+          expired ? "graceful shutdown timeout" : "graceful shutdown", true);
+      if (!closed) return closed.error();
+      out.insert(out.end(), closed.value().begin(), closed.value().end());
+      return out;
+    }
+  }
   if (impl_->external_transport) return out;
   if (!impl_->idle_timed_out_flag && impl_->connection.idle_timed_out(now_ms)) {
     impl_->idle_timed_out_flag = true;
@@ -1400,12 +1450,45 @@ std::uint64_t Http3Session::qpack_known_received_count() const noexcept {
 Result<std::vector<std::string>> Http3Session::close(std::uint64_t error_code,
                                                       std::string_view reason) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (impl_->shutdown_phase == Http3ShutdownPhase::kDraining) {
+    impl_->shutdown_phase = Http3ShutdownPhase::kClosed;
+  }
   if (impl_->external_transport) return std::vector<std::string>{};
   return impl_->connection.close(error_code, reason, true);
 }
 
 std::optional<std::uint64_t> Http3Session::peer_goaway() const noexcept {
   return impl_ ? impl_->peer_goaway_id : std::optional<std::uint64_t>{};
+}
+
+std::vector<std::uint64_t> Http3Session::retryable_streams() const noexcept {
+  std::vector<std::uint64_t> out;
+  if (!impl_ || !impl_->peer_goaway_id.has_value()) return out;
+  for (std::uint64_t id : impl_->submitted_streams) {
+    if (id >= impl_->peer_goaway_id.value()) out.push_back(id);
+  }
+  return out;
+}
+
+Http3ShutdownPhase Http3Session::shutdown_phase() const noexcept {
+  if (!impl_) return Http3ShutdownPhase::kClosed;
+  if (impl_->shutdown_phase == Http3ShutdownPhase::kClosed ||
+      impl_->is_closed()) {
+    return Http3ShutdownPhase::kClosed;
+  }
+  return impl_->shutdown_phase;
+}
+
+bool Http3Session::shutdown_complete() const noexcept {
+  return impl_ && impl_->shutdown_complete_flag;
+}
+
+bool Http3Session::shutdown_timed_out() const noexcept {
+  return impl_ && impl_->shutdown_timed_out_flag;
+}
+
+std::uint64_t Http3Session::shutdown_close_error_code() const noexcept {
+  return impl_ ? impl_->shutdown_close_error_code : kHttp3NoError;
 }
 
 bool Http3Session::connection_closed() const noexcept {
@@ -1561,9 +1644,37 @@ struct Http3ServerSession::Impl {
   std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> peer_settings;
   std::optional<std::uint64_t> client_goaway_id;
   std::optional<std::uint64_t> sent_goaway_id;
+  std::uint64_t client_next_bidi_stream_id = 0U;
+  Http3ShutdownPhase shutdown_phase = Http3ShutdownPhase::kActive;
+  std::optional<std::int64_t> shutdown_deadline_ms;
+  std::uint64_t shutdown_timeout_error_code = kHttp3NoError;
+  bool shutdown_complete_flag = false;
+  bool shutdown_timed_out_flag = false;
+  std::uint64_t shutdown_close_error_code = kHttp3NoError;
   std::vector<std::string> pending_out;
   bool idle_timed_out_flag = false;
   std::int64_t current_now_ms = -1;
+
+  std::size_t draining_request_count() const noexcept {
+    std::set<std::uint64_t> active;
+    for (const auto& entry : requests) active.insert(entry.first);
+    for (const auto& entry : blocked_headers) active.insert(entry.first);
+    for (std::uint64_t id : received_requests) active.insert(id);
+    std::size_t count = 0U;
+    for (std::uint64_t id : active) {
+      if (ignored_streams.count(id) != 0U ||
+          responded_streams.count(id) != 0U) {
+        continue;
+      }
+      // An accepted 2xx CONNECT tunnel stays in flight until our FIN is sent.
+      if (connect_accepted.count(id) != 0U &&
+          local_fin_streams.count(id) != 0U) {
+        continue;
+      }
+      ++count;
+    }
+    return count;
+  }
 
   QpackEncoder qpack_encoder;
   QpackDecoder qpack_decoder;
@@ -1922,6 +2033,12 @@ struct Http3ServerSession::Impl {
     auto& buf = stream_buffers[stream_id];
     buf.append(data.value().data);
     if (data.value().fin) stream_fin[stream_id] = true;
+    // Remember the next client-initiated bidirectional stream ID so graceful
+    // shutdown advertises a GOAWAY ID that covers every accepted request.
+    if (is_client_request_stream(stream_id) &&
+        client_next_bidi_stream_id < stream_id + 4U) {
+      client_next_bidi_stream_id = stream_id + 4U;
+    }
 
     if (is_control_stream(stream_id) && !stream_type_seen[stream_id]) {
       if (buf.empty()) return {};
@@ -2416,11 +2533,61 @@ Result<std::vector<std::string>> Http3ServerSession::goaway(
   return out;
 }
 
+Result<std::vector<std::string>> Http3ServerSession::initiate_shutdown(
+    std::int64_t now_ms, std::int64_t grace_ms,
+    std::uint64_t timeout_error_code) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (impl_->is_closed() ||
+      impl_->shutdown_phase == Http3ShutdownPhase::kClosed) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3: connection is closed");
+  }
+  std::vector<std::string> out;
+  if (impl_->shutdown_phase == Http3ShutdownPhase::kActive) {
+    // Do not re-send GOAWAY if the caller already sent one: its ID must not
+    // increase (RFC 9114 section 7.2.6).
+    if (!impl_->sent_goaway_id.has_value()) {
+      auto sent = goaway(impl_->client_next_bidi_stream_id, now_ms);
+      if (!sent) return sent.error();
+      out = std::move(sent).take();
+    }
+    impl_->shutdown_phase = Http3ShutdownPhase::kDraining;
+  }
+  impl_->shutdown_timeout_error_code = timeout_error_code;
+  if (grace_ms > 0 && now_ms >= 0) {
+    const std::int64_t deadline = now_ms + grace_ms;
+    if (!impl_->shutdown_deadline_ms.has_value() ||
+        deadline < impl_->shutdown_deadline_ms.value()) {
+      impl_->shutdown_deadline_ms = deadline;
+    }
+  }
+  return out;
+}
+
 Result<std::vector<std::string>> Http3ServerSession::drain(std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
   std::vector<std::string> out;
   out.insert(out.end(), impl_->pending_out.begin(), impl_->pending_out.end());
   impl_->pending_out.clear();
+  if (impl_->shutdown_phase == Http3ShutdownPhase::kDraining) {
+    const bool expired = impl_->shutdown_deadline_ms.has_value() &&
+                         now_ms >= impl_->shutdown_deadline_ms.value();
+    if (expired || impl_->draining_request_count() == 0U) {
+      impl_->shutdown_timed_out_flag = expired;
+      impl_->shutdown_close_error_code =
+          expired ? impl_->shutdown_timeout_error_code : kHttp3NoError;
+      impl_->shutdown_phase = Http3ShutdownPhase::kClosed;
+      if (impl_->external_transport) {
+        impl_->shutdown_complete_flag = true;
+        return out;
+      }
+      auto closed = impl_->connection.close(
+          impl_->shutdown_close_error_code,
+          expired ? "graceful shutdown timeout" : "graceful shutdown", true);
+      if (!closed) return closed.error();
+      out.insert(out.end(), closed.value().begin(), closed.value().end());
+      return out;
+    }
+  }
   if (impl_->external_transport) return out;
   if (!impl_->idle_timed_out_flag && impl_->connection.idle_timed_out(now_ms)) {
     impl_->idle_timed_out_flag = true;
@@ -2445,12 +2612,40 @@ Result<std::vector<std::string>> Http3ServerSession::drain(std::int64_t now_ms) 
 Result<std::vector<std::string>> Http3ServerSession::close(
     std::uint64_t error_code, std::string_view reason) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (impl_->shutdown_phase == Http3ShutdownPhase::kDraining) {
+    impl_->shutdown_phase = Http3ShutdownPhase::kClosed;
+  }
   if (impl_->external_transport) return std::vector<std::string>{};
   return impl_->connection.close(error_code, reason, true);
 }
 
 std::optional<std::uint64_t> Http3ServerSession::peer_goaway() const noexcept {
   return impl_ ? impl_->client_goaway_id : std::optional<std::uint64_t>{};
+}
+
+Http3ShutdownPhase Http3ServerSession::shutdown_phase() const noexcept {
+  if (!impl_) return Http3ShutdownPhase::kClosed;
+  if (impl_->shutdown_phase == Http3ShutdownPhase::kClosed ||
+      impl_->is_closed()) {
+    return Http3ShutdownPhase::kClosed;
+  }
+  return impl_->shutdown_phase;
+}
+
+std::size_t Http3ServerSession::draining_request_count() const noexcept {
+  return impl_ ? impl_->draining_request_count() : 0U;
+}
+
+bool Http3ServerSession::shutdown_complete() const noexcept {
+  return impl_ && impl_->shutdown_complete_flag;
+}
+
+bool Http3ServerSession::shutdown_timed_out() const noexcept {
+  return impl_ && impl_->shutdown_timed_out_flag;
+}
+
+std::uint64_t Http3ServerSession::shutdown_close_error_code() const noexcept {
+  return impl_ ? impl_->shutdown_close_error_code : kHttp3NoError;
 }
 
 std::uint64_t Http3ServerSession::qpack_known_received_count() const noexcept {

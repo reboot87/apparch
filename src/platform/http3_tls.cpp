@@ -19,6 +19,7 @@ struct Http3TlsStreamBridge {
   std::vector<std::string> out_packets;
   std::int64_t current_now_ms = -1;
   bool in_early_phase = false;
+  bool http3_shutdown_closed = false;
 
   explicit Http3TlsStreamBridge(QuicTlsSession t) : tls(std::move(t)) {}
 
@@ -125,6 +126,18 @@ struct Http3TlsClient::Impl : Http3TlsStreamBridge {
       auto drained = http3->drain(now_ms);
       if (!drained) return drained.error();
       absorb_drained(drained);
+      if (http3->shutdown_complete() && !http3_shutdown_closed) {
+        http3_shutdown_closed = true;
+        auto closed = tls.close(http3->shutdown_close_error_code(),
+                                http3->shutdown_timed_out()
+                                    ? "graceful shutdown timeout"
+                                    : "graceful shutdown",
+                                true);
+        if (!closed) return closed.error();
+        for (auto& packet : closed.value()) {
+          out_packets.push_back(std::move(packet));
+        }
+      }
     }
     // poll_streams() reads from TLS streams, which queues consumption-based
     // MAX_DATA / MAX_STREAM_DATA frames inside the TLS 1-RTT connection. Drain
@@ -158,6 +171,18 @@ struct Http3TlsServer::Impl : Http3TlsStreamBridge {
       auto drained = http3->drain(now_ms);
       if (!drained) return drained.error();
       absorb_drained(drained);
+      if (http3->shutdown_complete() && !http3_shutdown_closed) {
+        http3_shutdown_closed = true;
+        auto closed = tls.close(http3->shutdown_close_error_code(),
+                                http3->shutdown_timed_out()
+                                    ? "graceful shutdown timeout"
+                                    : "graceful shutdown",
+                                true);
+        if (!closed) return closed.error();
+        for (auto& packet : closed.value()) {
+          out_packets.push_back(std::move(packet));
+        }
+      }
     }
     // poll_streams() reads from TLS streams, which queues consumption-based
     // MAX_DATA / MAX_STREAM_DATA frames inside the TLS 1-RTT connection. Drain
@@ -384,6 +409,22 @@ Http3TlsClient::take_peer_settings() {
 std::optional<std::uint64_t> Http3TlsClient::peer_goaway() const noexcept {
   return (impl_ && impl_->http3) ? impl_->http3->peer_goaway()
                                  : std::optional<std::uint64_t>{};
+}
+
+std::vector<std::uint64_t> Http3TlsClient::retryable_streams() const noexcept {
+  return impl_ && impl_->http3 ? impl_->http3->retryable_streams()
+                               : std::vector<std::uint64_t>{};
+}
+
+Http3ShutdownPhase Http3TlsClient::shutdown_phase() const noexcept {
+  if (!impl_) return Http3ShutdownPhase::kClosed;
+  return impl_->http3 ? impl_->http3->shutdown_phase()
+                      : (impl_->tls.closed() ? Http3ShutdownPhase::kClosed
+                                             : Http3ShutdownPhase::kActive);
+}
+
+bool Http3TlsClient::shutdown_timed_out() const noexcept {
+  return impl_ && impl_->http3 && impl_->http3->shutdown_timed_out();
 }
 
 Result<std::vector<std::string>> Http3TlsClient::close(
@@ -660,6 +701,35 @@ Result<std::vector<std::string>> Http3TlsServer::goaway(
   if (!out) return out.error();
   impl_->append_out(&out.value());
   return std::move(out).take();
+}
+
+Result<std::vector<std::string>> Http3TlsServer::initiate_shutdown(
+    std::int64_t now_ms, std::int64_t grace_ms,
+    std::uint64_t timeout_error_code) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto out = impl_->http3->initiate_shutdown(now_ms, grace_ms, timeout_error_code);
+  if (!out) return out.error();
+  impl_->append_out(&out.value());
+  return std::move(out).take();
+}
+
+Http3ShutdownPhase Http3TlsServer::shutdown_phase() const noexcept {
+  if (!impl_) return Http3ShutdownPhase::kClosed;
+  return impl_->http3 ? impl_->http3->shutdown_phase()
+                      : (impl_->tls.closed() ? Http3ShutdownPhase::kClosed
+                                             : Http3ShutdownPhase::kActive);
+}
+
+std::size_t Http3TlsServer::draining_request_count() const noexcept {
+  return (impl_ && impl_->http3) ? impl_->http3->draining_request_count() : 0U;
+}
+
+bool Http3TlsServer::shutdown_timed_out() const noexcept {
+  return impl_ && impl_->http3 && impl_->http3->shutdown_timed_out();
 }
 
 Result<std::vector<std::string>> Http3TlsServer::close(

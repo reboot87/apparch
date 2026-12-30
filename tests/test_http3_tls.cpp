@@ -1499,3 +1499,111 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 exchanges server pushes") {
   APPARCH_CHECK(server.client_max_push_id().has_value() &&
                 server.client_max_push_id().value() == 7U);
 }
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 graceful shutdown drains in-flight request") {
+  if (!quic_tls_available()) return;
+
+  Http3SessionOptions h3_opts;
+  h3_opts.shutdown_grace_ms = 5000;
+  auto client_raw = QuicTlsSession::create(make_client_options(true));
+  auto server_raw = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(client_raw.ok() && server_raw.ok());
+  if (!client_raw.ok() || !server_raw.ok()) return;
+
+  auto client_r = Http3TlsClient::create(std::move(client_raw).take(), h3_opts);
+  auto server_r = Http3TlsServer::create(std::move(server_raw).take(), h3_opts);
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  std::int64_t now = 1000;
+  auto c0 = client.start(now);
+  auto s0 = server.start(now);
+  APPARCH_CHECK(c0.ok() && s0.ok());
+  if (!c0.ok() || !s0.ok()) return;
+  APPARCH_CHECK(pump_http3_handshake(now, client, server, std::move(c0).take(),
+                                     std::move(s0).take()));
+  APPARCH_CHECK(client.connected() && server.connected());
+
+  Http3Request r0;
+  r0.authority = "localhost";
+  r0.path = "/shutdown";
+  auto sent = client.submit(r0, now);
+  APPARCH_CHECK(sent.ok());
+  if (!sent.ok()) return;
+  std::vector<std::string> to_server = std::move(sent).take();
+  std::vector<std::string> to_client;
+  exchange_once(client, server, now + 5, to_server, to_client);
+  auto taken = server.take_request(0U);
+  APPARCH_CHECK(taken.ok() && taken.value().has_value());
+  APPARCH_CHECK_EQ(server.shutdown_phase(), Http3ShutdownPhase::kActive);
+
+  auto shutdown = server.initiate_shutdown(now + 10, 5000);
+  APPARCH_CHECK(shutdown.ok());
+  if (!shutdown.ok()) return;
+  APPARCH_CHECK_EQ(server.shutdown_phase(), Http3ShutdownPhase::kDraining);
+  APPARCH_CHECK_EQ(server.draining_request_count(), std::size_t(1U));
+  deliver_into(client, shutdown.value(), now + 12, &to_server);
+  const auto goaway_id = client.peer_goaway();
+  APPARCH_CHECK(goaway_id.has_value());
+  if (goaway_id.has_value()) {
+    APPARCH_CHECK_EQ(goaway_id.value(), std::uint64_t(4U));
+  }
+  APPARCH_CHECK_EQ(client.shutdown_phase(), Http3ShutdownPhase::kDraining);
+  APPARCH_CHECK(client.retryable_streams().empty());
+
+  exchange_once(client, server, now + 15, to_server, to_client);
+  APPARCH_CHECK_EQ(server.shutdown_phase(), Http3ShutdownPhase::kDraining);
+
+  auto resp = server.submit_response(0U, 200, "ok", {}, now + 20);
+  APPARCH_CHECK(resp.ok());
+  if (!resp.ok()) return;
+  to_client.insert(to_client.end(), resp.value().begin(), resp.value().end());
+  exchange_once(client, server, now + 25, to_server, to_client);
+  auto done = client.take_response(0U);
+  APPARCH_CHECK(done.ok() && done.value().has_value());
+  if (done.ok() && done.value().has_value()) {
+    APPARCH_CHECK_EQ(done.value().value().body, std::string("ok"));
+  }
+
+  for (int round = 0; round < 12; ++round) {
+    now += 5;
+    if (!to_server.empty() && !server.closed() && !server.peer_closed()) {
+      std::vector<std::string> batch;
+      batch.swap(to_server);
+      deliver_into(server, std::move(batch), now, &to_client);
+    }
+    if (!to_client.empty() && !client.closed() && !client.peer_closed()) {
+      std::vector<std::string> batch;
+      batch.swap(to_client);
+      deliver_into(client, std::move(batch), now, &to_server);
+    }
+    if (to_server.empty() && to_client.empty()) {
+      if (!client.closed() && !client.peer_closed()) {
+        auto ca = client.receive({}, now);
+        APPARCH_CHECK(ca.ok());
+        if (ca.ok()) {
+          for (auto& p : ca.value()) to_server.push_back(std::move(p));
+        }
+      }
+      if (!server.closed() && !server.peer_closed()) {
+        auto sa = server.receive({}, now);
+        APPARCH_CHECK(sa.ok());
+        if (sa.ok()) {
+          for (auto& p : sa.value()) to_client.push_back(std::move(p));
+        }
+      }
+    }
+    if (server.shutdown_phase() == Http3ShutdownPhase::kClosed &&
+        client.shutdown_phase() == Http3ShutdownPhase::kClosed) {
+      break;
+    }
+  }
+  APPARCH_CHECK_EQ(server.shutdown_phase(), Http3ShutdownPhase::kClosed);
+  APPARCH_CHECK_EQ(client.shutdown_phase(), Http3ShutdownPhase::kClosed);
+  APPARCH_CHECK(!server.shutdown_timed_out());
+  APPARCH_CHECK(!client.shutdown_timed_out());
+  APPARCH_CHECK(server.closed() || server.peer_closed());
+  APPARCH_CHECK(client.closed() || client.peer_closed());
+}

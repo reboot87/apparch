@@ -120,6 +120,10 @@ class Http3TlsClient final {
       std::vector<std::pair<std::uint64_t, std::uint64_t>>>>
   take_peer_settings();
   std::optional<std::uint64_t> peer_goaway() const noexcept;
+  // Submitted request streams rejected by the peer's GOAWAY (retry elsewhere).
+  std::vector<std::uint64_t> retryable_streams() const noexcept;
+  Http3ShutdownPhase shutdown_phase() const noexcept;
+  bool shutdown_timed_out() const noexcept;
 
   // Sends application CONNECTION_CLOSE carrying the HTTP/3 error code on 1-RTT
   // (or transport close on handshake levels when not yet connected).
@@ -229,6 +233,14 @@ class Http3TlsServer final {
   take_peer_settings();
   foundation::Result<std::vector<std::string>> goaway(
       std::uint64_t max_stream_id, std::int64_t now_ms = -1);
+  // RFC 9114 section 5.2 graceful shutdown; drain()/retransmit() emit
+  // CONNECTION_CLOSE once in-flight requests finish or grace_ms elapses.
+  foundation::Result<std::vector<std::string>> initiate_shutdown(
+      std::int64_t now_ms = -1, std::int64_t grace_ms = 5000,
+      std::uint64_t timeout_error_code = kHttp3NoError);
+  Http3ShutdownPhase shutdown_phase() const noexcept;
+  std::size_t draining_request_count() const noexcept;
+  bool shutdown_timed_out() const noexcept;
 
   foundation::Result<std::vector<std::string>> close(
       std::uint64_t error_code = kHttp3NoError, std::string_view reason = {});

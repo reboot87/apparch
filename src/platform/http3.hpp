@@ -23,8 +23,13 @@
 // including QPACK dynamic-table encoding of promised request and pushed
 // response field sections.
 //
-// Boundaries: no Alt-Svc, no automatic GOAWAY on shutdown, no congestion
-// control or loss recovery beyond QuicConnection.
+// Graceful shutdown (RFC 9114 sections 5.2 and 7.2.6) is driven by an
+// explicit GOAWAY state machine: initiate_shutdown() advertises the last
+// accepted request stream ID, lets in-flight requests finish, and drain()
+// emits CONNECTION_CLOSE once drained or after the grace period.
+//
+// Boundaries: no Alt-Svc, no congestion control or loss recovery beyond
+// QuicConnection.
 
 #include <cstddef>
 #include <cstdint>
@@ -187,6 +192,17 @@ struct Http3SessionOptions {
   // the server to promise push IDs <= value (RFC 9114 section 7.2.7).
   // nullopt leaves push disabled (no MAX_PUSH_ID frame is sent).
   std::optional<std::uint64_t> max_push_id;
+  // Client: when > 0, receiving a peer GOAWAY starts a graceful drain;
+  // drain(now_ms) emits CONNECTION_CLOSE once in-flight requests finish or
+  // after this many milliseconds. 0 leaves closing to the caller.
+  std::int64_t shutdown_grace_ms = 0;
+};
+
+// RFC 9114 section 5.2 graceful shutdown state machine phases.
+enum class Http3ShutdownPhase : int {
+  kActive = 0,
+  kDraining = 1,  // GOAWAY sent/received; in-flight exchanges may finish
+  kClosed = 2,    // CONNECTION_CLOSE emitted by the graceful drain
 };
 
 // External stream transport adapter (RFC 9114 section 3: HTTP/3 runs over
@@ -331,6 +347,13 @@ class Http3Session final {
   foundation::Result<std::vector<std::string>> close(
       std::uint64_t error_code = kHttp3NoError, std::string_view reason = {});
   std::optional<std::uint64_t> peer_goaway() const noexcept;
+  // Submitted streams whose ID is >= the peer's GOAWAY ID and therefore will
+  // not be processed; callers should retry them on a new connection.
+  std::vector<std::uint64_t> retryable_streams() const noexcept;
+  Http3ShutdownPhase shutdown_phase() const noexcept;
+  bool shutdown_complete() const noexcept;  // external transport close signal
+  bool shutdown_timed_out() const noexcept;
+  std::uint64_t shutdown_close_error_code() const noexcept;
   bool connection_closed() const noexcept;
   bool idle_timed_out() const noexcept;  // triggered during drain(now_ms)
   std::uint64_t close_error_code() const noexcept;
@@ -427,11 +450,25 @@ class Http3ServerSession final {
   foundation::Result<std::vector<std::string>> goaway(
       std::uint64_t max_stream_id, std::int64_t now_ms = -1);
 
+  // RFC 9114 section 5.2 / 7.2.6: starts graceful shutdown by sending GOAWAY
+  // with the next unused client request stream ID and entering kDraining.
+  // drain(now_ms) emits CONNECTION_CLOSE once all accepted requests have been
+  // answered, or after grace_ms (with timeout_error_code). grace_ms <= 0 waits
+  // indefinitely for in-flight requests.
+  foundation::Result<std::vector<std::string>> initiate_shutdown(
+      std::int64_t now_ms = -1, std::int64_t grace_ms = 5000,
+      std::uint64_t timeout_error_code = kHttp3NoError);
+
   foundation::Result<std::vector<std::string>> drain(std::int64_t now_ms);
   foundation::Result<std::vector<std::string>> close(
       std::uint64_t error_code = kHttp3NoError, std::string_view reason = {});
 
   std::optional<std::uint64_t> peer_goaway() const noexcept;
+  Http3ShutdownPhase shutdown_phase() const noexcept;
+  std::size_t draining_request_count() const noexcept;
+  bool shutdown_complete() const noexcept;  // external transport close signal
+  bool shutdown_timed_out() const noexcept;
+  std::uint64_t shutdown_close_error_code() const noexcept;
   std::uint64_t qpack_known_received_count() const noexcept;
   bool connection_closed() const noexcept;
   bool idle_timed_out() const noexcept;

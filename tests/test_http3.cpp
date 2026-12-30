@@ -22,6 +22,7 @@ using apparch::platform::Http3Request;
 using apparch::platform::Http3Response;
 using apparch::platform::Http3ServerSession;
 using apparch::platform::Http3Session;
+using apparch::platform::Http3ShutdownPhase;
 using apparch::platform::Http3SessionOptions;
 using apparch::platform::QuicConnection;
 using apparch::platform::QuicConnectionOptions;
@@ -2528,4 +2529,229 @@ APPARCH_TEST_CASE(
                      std::string("let x = 'dynamic qpack';"));
     APPARCH_CHECK_EQ(push.value().value().response.fields.size(), 2U);
   }
+}
+
+APPARCH_TEST_CASE("HTTP/3 graceful shutdown drains in-flight request before CONNECTION_CLOSE") {
+  const QuicKeys c2s = make_keys(7);
+  const QuicKeys s2c = make_keys(71);
+  auto server = Http3ServerSession::create(
+      create_quic_or_throw(make_peer_options(false, c2s, s2c)));
+  auto client = Http3Session::create(
+      create_quic_or_throw(make_peer_options(true, c2s, s2c)));
+  APPARCH_CHECK(server.ok() && client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto deliver = [](auto& dst,
+                    const apparch::foundation::Result<std::vector<std::string>>& out,
+                    std::int64_t now) {
+    if (!out.ok()) return false;
+    for (const auto& p : out.value()) {
+      if (!dst.receive_packet(p, now).ok()) return false;
+    }
+    return true;
+  };
+  APPARCH_CHECK(deliver(server.value(), client.value().drain(100), 100));
+  APPARCH_CHECK(deliver(client.value(), server.value().drain(105), 105));
+  APPARCH_CHECK(deliver(server.value(), client.value().drain(110), 110));
+
+  Http3Request req;
+  req.authority = "example.com";
+  req.path = "/slow";
+  auto sent = client.value().submit(req);
+  APPARCH_CHECK(sent.ok());
+  APPARCH_CHECK(deliver(server.value(), sent, 120));
+  auto taken = server.value().take_request(0U);
+  APPARCH_CHECK(taken.ok() && taken.value().has_value());
+
+  auto shutdown = server.value().initiate_shutdown(130, 5000);
+  APPARCH_CHECK(shutdown.ok());
+  if (!shutdown.ok()) return;
+  APPARCH_CHECK_EQ(server.value().shutdown_phase(),
+                   Http3ShutdownPhase::kDraining);
+  APPARCH_CHECK_EQ(server.value().draining_request_count(), std::size_t(1U));
+  APPARCH_CHECK(deliver(client.value(), shutdown, 135));
+  APPARCH_CHECK_EQ(client.value().peer_goaway().value_or(99U), 4U);
+  APPARCH_CHECK(client.value().retryable_streams().empty());
+  APPARCH_CHECK(!client.value().submit(req).ok());
+
+  APPARCH_CHECK(deliver(server.value(), client.value().drain(140), 140));
+  auto still = server.value().drain(150);
+  APPARCH_CHECK(still.ok());
+  APPARCH_CHECK_EQ(server.value().shutdown_phase(),
+                   Http3ShutdownPhase::kDraining);
+
+  auto resp = server.value().submit_response(0U, 200, "done", {}, 160);
+  APPARCH_CHECK(resp.ok());
+  APPARCH_CHECK(deliver(client.value(), resp, 165));
+  auto done = client.value().take_response(0U);
+  APPARCH_CHECK(done.ok() && done.value().has_value());
+  if (done.ok() && done.value().has_value()) {
+    APPARCH_CHECK_EQ(done.value().value().body, std::string("done"));
+  }
+
+  auto closing = server.value().drain(170);
+  APPARCH_CHECK(closing.ok() && !closing.value().empty());
+  APPARCH_CHECK_EQ(server.value().shutdown_phase(), Http3ShutdownPhase::kClosed);
+  APPARCH_CHECK(!server.value().shutdown_timed_out());
+  APPARCH_CHECK_EQ(server.value().shutdown_close_error_code(),
+                   std::uint64_t(kHttp3NoError));
+  APPARCH_CHECK(deliver(client.value(), closing, 175));
+  APPARCH_CHECK(client.value().connection_closed());
+}
+
+APPARCH_TEST_CASE("HTTP/3 graceful shutdown timeout force-closes stalled request") {
+  const QuicKeys c2s = make_keys(9);
+  const QuicKeys s2c = make_keys(91);
+  auto server = Http3ServerSession::create(
+      create_quic_or_throw(make_peer_options(false, c2s, s2c)));
+  auto client = Http3Session::create(
+      create_quic_or_throw(make_peer_options(true, c2s, s2c)));
+  APPARCH_CHECK(server.ok() && client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto deliver = [](auto& dst,
+                    const apparch::foundation::Result<std::vector<std::string>>& out,
+                    std::int64_t now) {
+    if (!out.ok()) return false;
+    for (const auto& p : out.value()) {
+      if (!dst.receive_packet(p, now).ok()) return false;
+    }
+    return true;
+  };
+  APPARCH_CHECK(deliver(server.value(), client.value().drain(200), 200));
+  APPARCH_CHECK(deliver(client.value(), server.value().drain(205), 205));
+  APPARCH_CHECK(deliver(server.value(), client.value().drain(210), 210));
+
+  Http3Request req;
+  req.authority = "example.com";
+  req.path = "/stalled";
+  auto sent = client.value().submit(req);
+  APPARCH_CHECK(sent.ok());
+  APPARCH_CHECK(deliver(server.value(), sent, 215));
+  APPARCH_CHECK(server.value().take_request(0U).ok());
+
+  auto shutdown = server.value().initiate_shutdown(220, 50, kHttp3RequestCancelled);
+  APPARCH_CHECK(shutdown.ok());
+  APPARCH_CHECK_EQ(server.value().shutdown_phase(),
+                   Http3ShutdownPhase::kDraining);
+  APPARCH_CHECK(server.value().drain(260).ok());
+  APPARCH_CHECK_EQ(server.value().shutdown_phase(),
+                   Http3ShutdownPhase::kDraining);
+  auto closing = server.value().drain(270);
+  APPARCH_CHECK(closing.ok() && !closing.value().empty());
+  APPARCH_CHECK_EQ(server.value().shutdown_phase(), Http3ShutdownPhase::kClosed);
+  APPARCH_CHECK(server.value().shutdown_timed_out());
+  APPARCH_CHECK_EQ(server.value().shutdown_close_error_code(),
+                   std::uint64_t(kHttp3RequestCancelled));
+  APPARCH_CHECK_EQ(server.value().close_error_code(),
+                   std::uint64_t(kHttp3RequestCancelled));
+}
+
+APPARCH_TEST_CASE("HTTP/3 client auto-close on GOAWAY exposes retryable streams") {
+  const QuicKeys c2s = make_keys(11);
+  const QuicKeys s2c = make_keys(111);
+  Http3SessionOptions copts;
+  copts.shutdown_grace_ms = 1000;
+  auto server = Http3ServerSession::create(
+      create_quic_or_throw(make_peer_options(false, c2s, s2c)));
+  auto client = Http3Session::create(
+      create_quic_or_throw(make_peer_options(true, c2s, s2c)), copts);
+  APPARCH_CHECK(server.ok() && client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto deliver = [](auto& dst,
+                    const apparch::foundation::Result<std::vector<std::string>>& out,
+                    std::int64_t now) {
+    if (!out.ok()) return false;
+    for (const auto& p : out.value()) {
+      if (!dst.receive_packet(p, now).ok()) return false;
+    }
+    return true;
+  };
+  APPARCH_CHECK(deliver(server.value(), client.value().drain(300), 300));
+  APPARCH_CHECK(deliver(client.value(), server.value().drain(305), 305));
+  APPARCH_CHECK(deliver(server.value(), client.value().drain(310), 310));
+
+  Http3Request req;
+  req.authority = "example.com";
+  req.path = "/inflight";
+  APPARCH_CHECK(deliver(server.value(), client.value().submit(req), 315));
+  APPARCH_CHECK(deliver(server.value(), client.value().submit(req), 316));
+  APPARCH_CHECK(server.value().take_request(0U).ok());
+  APPARCH_CHECK(server.value().take_request(4U).ok());
+
+  auto go = server.value().goaway(4U, 320);
+  APPARCH_CHECK(go.ok());
+  APPARCH_CHECK(deliver(client.value(), go, 325));
+  APPARCH_CHECK_EQ(client.value().shutdown_phase(),
+                   Http3ShutdownPhase::kDraining);
+  APPARCH_CHECK_EQ(client.value().peer_goaway().value_or(99U), 4U);
+  const auto retryable = client.value().retryable_streams();
+  APPARCH_CHECK_EQ(retryable.size(), std::size_t(1U));
+  APPARCH_CHECK_EQ(retryable.front(), 4U);
+  APPARCH_CHECK(client.value().drain(330).ok());
+  APPARCH_CHECK_EQ(client.value().shutdown_phase(),
+                   Http3ShutdownPhase::kDraining);
+
+  auto resp = server.value().submit_response(0U, 200, "ok", {}, 335);
+  APPARCH_CHECK(resp.ok());
+  APPARCH_CHECK(deliver(client.value(), resp, 340));
+  auto done = client.value().take_response(0U);
+  APPARCH_CHECK(done.ok() && done.value().has_value());
+
+  auto closing = client.value().drain(345);
+  APPARCH_CHECK(closing.ok() && !closing.value().empty());
+  APPARCH_CHECK_EQ(client.value().shutdown_phase(), Http3ShutdownPhase::kClosed);
+  APPARCH_CHECK(!client.value().shutdown_timed_out());
+  APPARCH_CHECK_EQ(client.value().shutdown_close_error_code(),
+                   std::uint64_t(kHttp3NoError));
+  APPARCH_CHECK_EQ(client.value().retryable_streams().size(), std::size_t(1U));
+  APPARCH_CHECK(deliver(server.value(), closing, 350));
+  APPARCH_CHECK(server.value().connection_closed());
+}
+
+APPARCH_TEST_CASE("HTTP/3 client graceful drain timeout closes stalled request") {
+  const QuicKeys c2s = make_keys(13);
+  const QuicKeys s2c = make_keys(131);
+  Http3SessionOptions copts;
+  copts.shutdown_grace_ms = 50;
+  auto server = Http3ServerSession::create(
+      create_quic_or_throw(make_peer_options(false, c2s, s2c)));
+  auto client = Http3Session::create(
+      create_quic_or_throw(make_peer_options(true, c2s, s2c)), copts);
+  APPARCH_CHECK(server.ok() && client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto deliver = [](auto& dst,
+                    const apparch::foundation::Result<std::vector<std::string>>& out,
+                    std::int64_t now) {
+    if (!out.ok()) return false;
+    for (const auto& p : out.value()) {
+      if (!dst.receive_packet(p, now).ok()) return false;
+    }
+    return true;
+  };
+  APPARCH_CHECK(deliver(server.value(), client.value().drain(400), 400));
+  APPARCH_CHECK(deliver(client.value(), server.value().drain(405), 405));
+  APPARCH_CHECK(deliver(server.value(), client.value().drain(410), 410));
+
+  Http3Request req;
+  req.authority = "example.com";
+  req.path = "/stalled";
+  APPARCH_CHECK(deliver(server.value(), client.value().submit(req), 415));
+  APPARCH_CHECK(server.value().take_request(0U).ok());
+  auto go = server.value().goaway(4U, 420);
+  APPARCH_CHECK(go.ok());
+  APPARCH_CHECK(deliver(client.value(), go, 425));
+  APPARCH_CHECK_EQ(client.value().shutdown_phase(),
+                   Http3ShutdownPhase::kDraining);
+  APPARCH_CHECK(client.value().drain(465).ok());
+  APPARCH_CHECK_EQ(client.value().shutdown_phase(),
+                   Http3ShutdownPhase::kDraining);
+  auto closing = client.value().drain(475);
+  APPARCH_CHECK(closing.ok() && !closing.value().empty());
+  APPARCH_CHECK_EQ(client.value().shutdown_phase(), Http3ShutdownPhase::kClosed);
+  APPARCH_CHECK(client.value().shutdown_timed_out());
+  APPARCH_CHECK_EQ(client.value().shutdown_close_error_code(),
+                   std::uint64_t(kHttp3RequestCancelled));
 }
