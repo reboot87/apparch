@@ -1346,9 +1346,8 @@ APPARCH_TEST_CASE("QuicTlsSession enforces RFC 9000 anti-amplification limit") {
   if (!quic_tls_available()) return;
 
   auto co = make_client_options();
-  co.initial_pto_ms = 20;
   auto so = make_server_options();
-  so.initial_pto_ms = 20;
+  so.initial_pto_ms = 1;
   auto cr = QuicTlsSession::create(co);
   auto sr = QuicTlsSession::create(so);
   APPARCH_CHECK(cr.ok() && sr.ok());
@@ -1373,10 +1372,11 @@ APPARCH_TEST_CASE("QuicTlsSession enforces RFC 9000 anti-amplification limit") {
   APPARCH_CHECK(!stats.address_validated);
   APPARCH_CHECK(tx <= stats.limit_bytes);
 
-  // Repeated PTO probes without fresh client datagrams must stay within 3x.
+  // Repeated PTO probes without fresh client datagrams must stay within 3x,
+  // dropping whole datagrams once the budget is exhausted.
   std::int64_t now = 1001;
-  for (int i = 0; i < 24; ++i) {
-    now += 25;
+  for (int i = 0; i < 32; ++i) {
+    now += (1LL << std::min(i, 8));
     auto r = server.retransmit(now);
     APPARCH_CHECK(r.ok());
     if (!r.ok()) return;
@@ -1384,31 +1384,39 @@ APPARCH_TEST_CASE("QuicTlsSession enforces RFC 9000 anti-amplification limit") {
     stats = server.anti_amplification_stats();
     APPARCH_CHECK_EQ(stats.sent_bytes, tx);
     APPARCH_CHECK(tx <= stats.limit_bytes);
+    if (stats.limited_packets > 0U) break;
   }
   APPARCH_CHECK(stats.limited_packets > 0U);
   APPARCH_CHECK(!stats.address_validated);
 
-  // An authenticated Handshake packet from the client proves address
-  // ownership and lifts the limit.
-  for (const auto& pkt : s0.value()) {
-    auto rr = client.receive(pkt, 1010);
-    APPARCH_CHECK(rr.ok());
-    if (!rr.ok()) return;
-    for (const auto& hs : rr.value()) {
-      auto sr2 = server.receive(hs, 1011);
-      APPARCH_CHECK(sr2.ok());
-      if (!sr2.ok()) return;
-      for (const auto& p : sr2.value()) tx += p.size();
-    }
-  }
-  stats = server.anti_amplification_stats();
-  APPARCH_CHECK(stats.address_validated);
-  const auto before = stats;
-  auto more = server.retransmit(now + 30);
+  // A valid NEW_TOKEN in the Initial validates the client address and lifts
+  // the 3x cap without depending on the server certificate size.
+  const std::string key = "anti-amplification-token-key";
+  auto co2 = make_client_options();
+  co2.initial_token = quic_generate_address_token(key, 1000);
+  auto so2 = make_server_options();
+  so2.address_token_key = key;
+  so2.require_address_validation = true;
+  auto cr2 = QuicTlsSession::create(co2);
+  auto sr2 = QuicTlsSession::create(so2);
+  APPARCH_CHECK(cr2.ok() && sr2.ok());
+  if (!cr2.ok() || !sr2.ok()) return;
+  auto client2 = std::move(cr2).take();
+  auto server2 = std::move(sr2).take();
+  auto c02 = client2.start(1000);
+  APPARCH_CHECK(c02.ok());
+  if (!c02.ok()) return;
+  auto s02 = server2.receive(c02.value().front(), 1001);
+  APPARCH_CHECK(s02.ok());
+  if (!s02.ok()) return;
+  const auto validated = server2.anti_amplification_stats();
+  APPARCH_CHECK(validated.address_validated);
+  APPARCH_CHECK(validated.sent_bytes <= validated.limit_bytes);
+  auto more = server2.retransmit(5000);
   APPARCH_CHECK(more.ok());
-  stats = server.anti_amplification_stats();
-  APPARCH_CHECK_EQ(stats.received_bytes, before.received_bytes);
-  APPARCH_CHECK_EQ(stats.sent_bytes, before.sent_bytes);
+  const auto after = server2.anti_amplification_stats();
+  APPARCH_CHECK_EQ(after.received_bytes, validated.received_bytes);
+  APPARCH_CHECK_EQ(after.sent_bytes, validated.sent_bytes);
 }
 
 APPARCH_TEST_CASE("QuicTlsSession resumes TLS 1.3 sessions via NewSessionTicket") {
