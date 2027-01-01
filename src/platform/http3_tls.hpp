@@ -82,6 +82,17 @@ class Http3TlsClient final {
       std::int64_t now_ms = -1);
   foundation::Result<std::vector<Http3Datagram>> take_datagrams();
 
+  // RFC 9218 Extensible Priorities: PRIORITY_UPDATE signals on the control
+  // stream and local priority view.
+  foundation::Result<std::vector<std::string>> set_priority(
+      std::uint64_t stream_id, std::string_view priority_field_value,
+      std::int64_t now_ms = -1);
+  foundation::Result<std::vector<std::string>> set_push_priority(
+      std::uint64_t push_id, std::string_view priority_field_value,
+      std::int64_t now_ms = -1);
+  Http3Priority priority_for_stream(std::uint64_t stream_id) const noexcept;
+  Http3Priority priority_for_push(std::uint64_t push_id) const noexcept;
+
   // Sends an HTTP/3 request in 0-RTT using a resumption ticket that advertised
   // early data (transport().resumption_session() must be populated before
   // start()). Starts the handshake if needed and returns the 0-RTT stream ID
@@ -215,6 +226,12 @@ class Http3TlsServer final {
       std::uint64_t stream_id, std::string_view payload,
       std::int64_t now_ms = -1);
   foundation::Result<std::vector<Http3Datagram>> take_datagrams();
+
+  // RFC 9218 Extensible Priorities: effective priority view and response
+  // scheduling for accepted requests.
+  Http3Priority priority_for_stream(std::uint64_t stream_id) const noexcept;
+  Http3Priority priority_for_push(std::uint64_t push_id) const noexcept;
+  std::optional<std::uint64_t> next_response_stream() const noexcept;
 
   foundation::Result<std::vector<std::string>> submit_response(
       std::uint64_t stream_id, int status, std::string_view body = {},

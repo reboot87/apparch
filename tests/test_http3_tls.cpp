@@ -1707,3 +1707,63 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 exchanges RFC 9297 Datagrams") {
     APPARCH_CHECK_EQ(c_rx.value()[0].payload, std::string("pong"));
   }
 }
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 exchanges RFC 9218 priorities") {
+  if (!quic_tls_available()) return;
+  Http3SessionOptions h3_opts;
+  auto client_tls = QuicTlsSession::create(make_client_options(true));
+  auto server_tls = QuicTlsSession::create(make_server_options());
+  APPARCH_CHECK(client_tls.ok() && server_tls.ok());
+  if (!client_tls.ok() || !server_tls.ok()) return;
+  auto client_r =
+      Http3TlsClient::create(std::move(client_tls).take(), h3_opts);
+  APPARCH_CHECK(client_r.ok());
+  if (!client_r.ok()) return;
+  auto server_r =
+      Http3TlsServer::create(std::move(server_tls).take(), h3_opts);
+  APPARCH_CHECK(server_r.ok());
+  if (!server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  std::int64_t now = 14000;
+  auto c0 = client.start(now);
+  auto s0 = server.start(now);
+  APPARCH_CHECK(c0.ok() && s0.ok());
+  if (!c0.ok() || !s0.ok()) return;
+  APPARCH_CHECK(pump_http3_handshake(now, client, server, std::move(c0).take(),
+                                     std::move(s0).take()));
+  APPARCH_CHECK(client.connected() && server.connected());
+
+  Http3Request req;
+  req.authority = "example.com";
+  req.path = "/priority";
+  req.fields = {{"priority", "u=1, i"}};
+  auto submitted = client.submit(req, now);
+  APPARCH_CHECK(submitted.ok());
+  if (!submitted.ok()) return;
+  std::vector<std::string> c2s = std::move(submitted).take();
+  std::vector<std::string> s2c;
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, c2s, s2c);
+    if (server.pending_request_streams().size() == 1U) break;
+  }
+  APPARCH_CHECK_EQ(server.pending_request_streams().size(), 1U);
+  auto initial = server.priority_for_stream(0U);
+  APPARCH_CHECK_EQ(initial.urgency, std::uint8_t(1U));
+  APPARCH_CHECK(initial.incremental);
+  auto next = server.next_response_stream();
+  APPARCH_CHECK(next.has_value() && next.value() == 0U);
+
+  auto update = client.set_priority(0U, "u=0, i=?0", now);
+  APPARCH_CHECK(update.ok());
+  if (!update.ok()) return;
+  deliver_into(server, std::move(update).take(), now, &s2c);
+  auto updated = server.priority_for_stream(0U);
+  APPARCH_CHECK_EQ(updated.urgency, std::uint8_t(0U));
+  APPARCH_CHECK(!updated.incremental);
+  auto local = client.priority_for_stream(0U);
+  APPARCH_CHECK_EQ(local.urgency, std::uint8_t(0U));
+  APPARCH_CHECK(!local.incremental);
+}

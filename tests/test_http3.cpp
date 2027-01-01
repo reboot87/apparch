@@ -18,6 +18,11 @@ using apparch::platform::HpackHeader;
 using apparch::platform::Http3Datagram;
 using apparch::platform::Http3Frame;
 using apparch::platform::Http3FrameType;
+using apparch::platform::Http3Priority;
+using apparch::platform::http3_decode_priority_field;
+using apparch::platform::http3_decode_priority_update;
+using apparch::platform::http3_encode_priority_field;
+using apparch::platform::http3_encode_priority_update;
 using apparch::platform::Http3PushResponse;
 using apparch::platform::Http3Request;
 using apparch::platform::Http3Response;
@@ -2921,4 +2926,245 @@ APPARCH_TEST_CASE("HTTP/3 DATAGRAM negotiation and bidirectional exchange") {
         http3_encode_datagram(Http3Datagram{0U, "x"}).value());
     APPARCH_CHECK(!bad.ok());
   }
+}
+
+APPARCH_TEST_CASE("HTTP/3 Extensible Priorities Priority field and frame codec") {
+  auto def = http3_decode_priority_field("");
+  APPARCH_CHECK(def.ok());
+  if (def.ok()) {
+    APPARCH_CHECK_EQ(def.value().urgency, std::uint8_t(3U));
+    APPARCH_CHECK(!def.value().incremental);
+  }
+  auto p1 = http3_decode_priority_field("u=0, i");
+  APPARCH_CHECK(p1.ok());
+  if (p1.ok()) {
+    APPARCH_CHECK_EQ(p1.value().urgency, std::uint8_t(0U));
+    APPARCH_CHECK(p1.value().incremental);
+  }
+  // Unknown parameters, out-of-range urgency and wrongly typed values ignored.
+  auto p2 = http3_decode_priority_field("u=9, u2=42, i=?0, x=foo");
+  APPARCH_CHECK(p2.ok());
+  if (p2.ok()) {
+    APPARCH_CHECK_EQ(p2.value().urgency, std::uint8_t(3U));
+    APPARCH_CHECK(!p2.value().incremental);
+  }
+  auto p3 = http3_decode_priority_field("u=\"high\", i=1");
+  APPARCH_CHECK(p3.ok());
+  if (p3.ok()) {
+    APPARCH_CHECK_EQ(p3.value().urgency, std::uint8_t(3U));
+    APPARCH_CHECK(!p3.value().incremental);
+  }
+  APPARCH_CHECK(!http3_decode_priority_field("u=3, u=4").ok());
+  APPARCH_CHECK(!http3_decode_priority_field(", i").ok());
+  auto wrong_type = http3_decode_priority_field("u=?1");
+  APPARCH_CHECK(wrong_type.ok());
+  if (wrong_type.ok()) APPARCH_CHECK_EQ(wrong_type.value().urgency, std::uint8_t(3U));
+
+  auto encoded = http3_encode_priority_field(Http3Priority{5U, true});
+  APPARCH_CHECK(encoded.ok());
+  if (encoded.ok()) {
+    auto decoded = http3_decode_priority_field(encoded.value());
+    APPARCH_CHECK(decoded.ok());
+    if (decoded.ok()) {
+      APPARCH_CHECK_EQ(decoded.value().urgency, std::uint8_t(5U));
+      APPARCH_CHECK(decoded.value().incremental);
+    }
+    auto frame = http3_encode_priority_update(
+        static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdateRequest),
+        8U, encoded.value());
+    APPARCH_CHECK(frame.ok());
+    if (frame.ok()) {
+      auto wire = http3_encode_frame(frame.value());
+      APPARCH_CHECK(wire.ok());
+      if (wire.ok()) {
+        auto decoded_frame = http3_decode_frame(wire.value());
+        APPARCH_CHECK(decoded_frame.ok());
+        if (decoded_frame.ok()) {
+          auto body = http3_decode_priority_update(
+              decoded_frame.value().type, decoded_frame.value().payload);
+          APPARCH_CHECK(body.ok());
+          if (body.ok()) {
+            APPARCH_CHECK_EQ(body.value().first, 8U);
+            auto p = http3_decode_priority_field(body.value().second);
+            APPARCH_CHECK(p.ok());
+            if (p.ok()) {
+              APPARCH_CHECK_EQ(p.value().urgency, std::uint8_t(5U));
+              APPARCH_CHECK(p.value().incremental);
+            }
+          }
+        }
+      }
+    }
+    auto ignored_frame = http3_encode_priority_update(
+        static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdatePush), 8U,
+        "u=99, i");
+    APPARCH_CHECK(ignored_frame.ok());
+  }
+}
+
+APPARCH_TEST_CASE(
+    "HTTP/3 PRIORITY_UPDATE drives urgency and incremental scheduling") {
+  const QuicKeys c2s = make_keys(1);
+  const QuicKeys s2c = make_keys(40);
+  auto client_qopts = make_peer_options(true, c2s, s2c);
+  auto server_qopts = make_peer_options(false, c2s, s2c);
+
+  Http3SessionOptions sopts;
+  Http3SessionOptions copts;
+  copts.max_push_id = 16U;
+  auto server =
+      Http3ServerSession::create(create_quic_or_throw(server_qopts), sopts);
+  auto client =
+      Http3Session::create(create_quic_or_throw(client_qopts), copts);
+  APPARCH_CHECK(server.ok() && client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto deliver = [](auto& dst,
+                    const apparch::foundation::Result<std::vector<std::string>>& out,
+                    std::int64_t now) {
+    if (!out.ok()) return false;
+    for (const auto& p : out.value()) {
+      if (!dst.receive_packet(p, now).ok()) return false;
+    }
+    return true;
+  };
+  auto pump = [&](int rounds, std::int64_t start_ms) {
+    std::int64_t now = start_ms;
+    for (int i = 0; i < rounds; ++i) {
+      if (!deliver(server.value(), client.value().drain(now), now)) return false;
+      if (!deliver(client.value(), server.value().drain(now), now)) return false;
+      now += 5;
+    }
+    return true;
+  };
+  auto submit = [&](std::uint64_t expected_id, std::string_view path,
+                    const std::vector<HpackHeader>& fields, std::int64_t now) {
+    Http3Request req;
+    req.authority = "example.com";
+    req.path = path;
+    req.fields = fields;
+    auto out = client.value().submit(req);
+    APPARCH_CHECK(out.ok());
+    if (!out.ok()) return false;
+    const bool delivered = deliver(server.value(), out, now);
+    APPARCH_CHECK(delivered);
+    APPARCH_CHECK_EQ(client.value().next_stream_id(), expected_id + 4U);
+    return delivered;
+  };
+
+  APPARCH_CHECK(pump(3, 1000));
+  // Submit three requests with Priority headers:
+  // stream 0 u=6, stream 4 u=0 incremental, stream 8 u=0 non-incremental.
+  APPARCH_CHECK(submit(0U, "/low", {{"priority", "u=6"}}, 1020));
+  APPARCH_CHECK(submit(4U, "/inc", {{"priority", "u=0, i"}}, 1021));
+  APPARCH_CHECK(submit(8U, "/high", {{"priority", "u=0"}}, 1022));
+  auto prio = server.value().priority_for_stream(0U);
+  APPARCH_CHECK_EQ(prio.urgency, std::uint8_t(6U));
+  APPARCH_CHECK(!prio.incremental);
+  prio = server.value().priority_for_stream(4U);
+  APPARCH_CHECK_EQ(prio.urgency, std::uint8_t(0U));
+  APPARCH_CHECK(prio.incremental);
+  prio = server.value().priority_for_stream(8U);
+  APPARCH_CHECK_EQ(prio.urgency, std::uint8_t(0U));
+  APPARCH_CHECK(!prio.incremental);
+
+  // RFC 9218 section 4.3: non-incremental u=0 first, then incremental u=0,
+  // and only then u=6.
+  auto next = server.value().next_response_stream();
+  APPARCH_CHECK(next.has_value() && next.value() == 8U);
+  auto accepted = server.value().submit_response(next.value(), 200, "high");
+  APPARCH_CHECK(accepted.ok());
+  APPARCH_CHECK(deliver(client.value(), accepted, 1030));
+  next = server.value().next_response_stream();
+  APPARCH_CHECK(next.has_value() && next.value() == 4U);
+  accepted = server.value().submit_response(next.value(), 200, "inc");
+  APPARCH_CHECK(accepted.ok());
+  APPARCH_CHECK(deliver(client.value(), accepted, 1031));
+  next = server.value().next_response_stream();
+  APPARCH_CHECK(next.has_value() && next.value() == 0U);
+
+  // Client PRIORITY_UPDATE overrides the initial header priority.
+  auto upd = client.value().set_priority(4U, "u=7, i=?0");
+  APPARCH_CHECK(upd.ok());
+  APPARCH_CHECK(deliver(server.value(), upd, 1040));
+  prio = server.value().priority_for_stream(4U);
+  APPARCH_CHECK_EQ(prio.urgency, std::uint8_t(7U));
+  APPARCH_CHECK(!prio.incremental);
+  prio = client.value().priority_for_stream(4U);
+  APPARCH_CHECK_EQ(prio.urgency, std::uint8_t(7U));
+  APPARCH_CHECK(!prio.incremental);
+
+  // RFC 9218 section 4.2: PRIORITY_UPDATE may arrive before the request
+  // stream is created; the server buffers the latest signal for that stream.
+  auto early = client.value().set_priority(12U, "u=1, i");
+  APPARCH_CHECK(early.ok());
+  APPARCH_CHECK(deliver(server.value(), early, 1050));
+  prio = server.value().priority_for_stream(12U);
+  APPARCH_CHECK_EQ(prio.urgency, std::uint8_t(1U));
+  APPARCH_CHECK(prio.incremental);
+  APPARCH_CHECK(submit(12U, "/early", {{"priority", "u=5"}}, 1051));
+  prio = server.value().priority_for_stream(12U);
+  APPARCH_CHECK_EQ(prio.urgency, std::uint8_t(1U));
+  APPARCH_CHECK(prio.incremental);
+
+  // Push PRIORITY_UPDATE on an already promised push ID.
+  auto pushed_req = Http3Request{};
+  pushed_req.authority = "example.com";
+  pushed_req.path = "/pushed";
+  auto push_id = server.value().promise_push(0U, pushed_req);
+  APPARCH_CHECK(push_id.ok());
+  if (push_id.ok()) {
+    APPARCH_CHECK(deliver(client.value(), server.value().drain(1060), 1060));
+    auto push_upd = client.value().set_push_priority(
+        push_id.value(), "u=2, i=?0");
+    APPARCH_CHECK(push_upd.ok());
+    APPARCH_CHECK(deliver(server.value(), push_upd, 1061));
+    auto pp = server.value().priority_for_push(push_id.value());
+    APPARCH_CHECK_EQ(pp.urgency, std::uint8_t(2U));
+    APPARCH_CHECK(!pp.incremental);
+    pp = client.value().priority_for_push(push_id.value());
+    APPARCH_CHECK_EQ(pp.urgency, std::uint8_t(2U));
+  }
+
+  // Out-of-range urgency is ignored (RFC 9218 section 4.1), leaving defaults.
+  auto ignored = client.value().set_priority(4U, "u=9");
+  APPARCH_CHECK(ignored.ok());
+  if (ignored.ok()) {
+    APPARCH_CHECK(deliver(server.value(), ignored, 1070));
+    prio = server.value().priority_for_stream(4U);
+    APPARCH_CHECK_EQ(prio.urgency, std::uint8_t(3U));
+  }
+}
+
+APPARCH_TEST_CASE("HTTP/3 client rejects inbound PRIORITY_UPDATE frames") {
+  auto frame = http3_encode_priority_update(
+      static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdateRequest), 0U,
+      "u=0");
+  APPARCH_CHECK(frame.ok());
+  if (!frame.ok()) return;
+  auto encoded = http3_encode_frame(frame.value());
+  APPARCH_CHECK(encoded.ok());
+  if (!encoded.ok()) return;
+  // Server control stream (id 3) delivers a forged PRIORITY_UPDATE: RFC 9218
+  // requires clients to treat either variant as H3_FRAME_UNEXPECTED.
+  std::string stream = std::string(1U, '\x00') + encoded.value();
+  apparch::platform::Http3StreamTransport transport;
+  transport.write_stream = [](std::uint64_t, std::string_view, bool) {
+    return apparch::foundation::Result<void>{};
+  };
+  transport.read_stream = [&](std::uint64_t id)
+      -> apparch::foundation::Result<apparch::platform::QuicStreamData> {
+    if (id != 3U) {
+      return apparch::foundation::Error(apparch::foundation::ErrorCode::kNotFound,
+                                        "no stream");
+    }
+    apparch::platform::QuicStreamData data;
+    data.stream_id = id;
+    data.data = stream;
+    return data;
+  };
+  transport.inbound_streams = []() { return std::vector<std::uint64_t>{3U}; };
+  auto client = Http3Session::create_with_transport(transport);
+  APPARCH_CHECK(client.ok());
+  if (client.ok()) APPARCH_CHECK(!client.value().poll_streams().ok());
 }

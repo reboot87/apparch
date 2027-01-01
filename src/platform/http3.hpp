@@ -65,6 +65,9 @@ enum class Http3FrameType : std::uint64_t {
   kPushPromise = 0x05,
   kGoaway = 0x07,
   kMaxPushId = 0x0D,
+  // RFC 9218 section 4.1: PRIORITY_UPDATE (request / push variants).
+  kPriorityUpdateRequest = 0xF0700,
+  kPriorityUpdatePush = 0xF0701,
 };
 
 // RFC 9114 section 6.2 unidirectional stream types.
@@ -168,6 +171,30 @@ foundation::Result<std::vector<HpackHeader>> http3_encode_connect_headers(
     const std::vector<HpackHeader>& fields = {});
 foundation::Result<std::vector<HpackHeader>> http3_encode_response_headers(
     int status, const std::vector<HpackHeader>& fields = {});
+
+// RFC 9218 section 4: Extensible Prioritization Scheme for HTTP.
+// `urgency` is 0..7 (lower is higher, default 3); `incremental` indicates the
+// response can be processed incrementally as chunks arrive (default false).
+struct Http3Priority {
+  std::uint8_t urgency = 3U;
+  bool incremental = false;
+};
+// Parses a Structured Fields Dictionary Priority field value / PRIORITY_UPDATE
+// Priority Field Value. Unknown parameters and out-of-range or wrongly typed
+// values are ignored (RFC 9218 section 4.1); malformed dictionary syntax
+// returns kFormat.
+foundation::Result<Http3Priority> http3_decode_priority_field(
+    std::string_view field_value);
+foundation::Result<std::string> http3_encode_priority_field(
+    const Http3Priority& priority);
+// RFC 9218 section 4.1: PRIORITY_UPDATE frame payload is
+// Prioritized Element ID (i) + Priority Field Value (..).
+foundation::Result<Http3Frame> http3_encode_priority_update(
+    std::uint64_t frame_type, std::uint64_t element_id,
+    std::string_view priority_field_value);
+foundation::Result<std::pair<std::uint64_t, std::string_view>>
+http3_decode_priority_update(std::uint64_t frame_type,
+                             std::string_view payload);
 
 struct Http3Request {
   std::string method = "GET";
@@ -350,6 +377,16 @@ class Http3Session final {
   foundation::Result<std::size_t> receive_datagram(std::string_view data);
   foundation::Result<std::vector<Http3Datagram>> take_datagrams();
 
+  // RFC 9218: sends PRIORITY_UPDATE (0xF0700 for request streams, 0xF0701 for
+  // promised push streams) on the client control stream. Leading `?` is not
+  // part of the priority field value; e.g. "u=0, i" or "u=5, i=?0".
+  foundation::Result<std::vector<std::string>> set_priority(
+      std::uint64_t stream_id, std::string_view priority_field_value);
+  foundation::Result<std::vector<std::string>> set_push_priority(
+      std::uint64_t push_id, std::string_view priority_field_value);
+  Http3Priority priority_for_stream(std::uint64_t stream_id) const noexcept;
+  Http3Priority priority_for_push(std::uint64_t push_id) const noexcept;
+
   // Feeds one protected QUIC datagram; parses any HTTP/3 frames on inbound
   // unidirectional and bidirectional streams. Returns frames processed.
   foundation::Result<std::size_t> receive_packet(std::string_view packet,
@@ -486,6 +523,17 @@ class Http3ServerSession final {
   foundation::Result<std::optional<Http3Request>> take_request(
       std::uint64_t stream_id);
   std::vector<std::uint64_t> pending_request_streams() const noexcept;
+
+  // RFC 9218: effective priority for a request stream (from its `Priority`
+  // request header, overridden by the latest client PRIORITY_UPDATE) or a
+  // promised push stream (from PUSH_PROMISE `Priority`, overridden by the
+  // client's push PRIORITY_UPDATE). Unspecified streams return u=3, i=false.
+  Http3Priority priority_for_stream(std::uint64_t stream_id) const noexcept;
+  Http3Priority priority_for_push(std::uint64_t push_id) const noexcept;
+  // Chooses the next ready response stream per RFC 9218 section 4.3: lowest
+  // urgency first; among non-incremental responses of equal urgency, lowest
+  // stream ID first; incremental responses share bandwidth via round robin.
+  std::optional<std::uint64_t> next_response_stream() const noexcept;
 
   // Cancels `stream_id`: drops its request state and emits a QPACK Stream
   // Cancellation instruction on the decoder stream when dynamic QPACK is

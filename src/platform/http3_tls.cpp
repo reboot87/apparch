@@ -299,6 +299,48 @@ Result<std::vector<Http3Datagram>> Http3TlsClient::take_datagrams() {
   return impl_->http3->take_datagrams();
 }
 
+Result<std::vector<std::string>> Http3TlsClient::set_priority(
+    std::uint64_t stream_id, std::string_view priority_field_value,
+    std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto sent = impl_->http3->set_priority(stream_id, priority_field_value);
+  if (!sent) return sent.error();
+  std::vector<std::string> out = std::move(sent).take();
+  impl_->append_out(&out);
+  return out;
+}
+
+Result<std::vector<std::string>> Http3TlsClient::set_push_priority(
+    std::uint64_t push_id, std::string_view priority_field_value,
+    std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto sent = impl_->http3->set_push_priority(push_id, priority_field_value);
+  if (!sent) return sent.error();
+  std::vector<std::string> out = std::move(sent).take();
+  impl_->append_out(&out);
+  return out;
+}
+
+Http3Priority Http3TlsClient::priority_for_stream(
+    std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->http3 ? impl_->http3->priority_for_stream(stream_id)
+                               : Http3Priority{};
+}
+
+Http3Priority Http3TlsClient::priority_for_push(
+    std::uint64_t push_id) const noexcept {
+  return impl_ && impl_->http3 ? impl_->http3->priority_for_push(push_id)
+                               : Http3Priority{};
+}
+
 Result<std::uint64_t> Http3TlsClient::submit_connect(
     std::string_view authority, std::string_view protocol,
     const std::vector<HpackHeader>& fields, std::int64_t now_ms) {
@@ -649,6 +691,24 @@ Result<std::vector<Http3Datagram>> Http3TlsServer::take_datagrams() {
     return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
   }
   return impl_->http3->take_datagrams();
+}
+
+Http3Priority Http3TlsServer::priority_for_stream(
+    std::uint64_t stream_id) const noexcept {
+  return impl_ && impl_->http3 ? impl_->http3->priority_for_stream(stream_id)
+                               : Http3Priority{};
+}
+
+Http3Priority Http3TlsServer::priority_for_push(
+    std::uint64_t push_id) const noexcept {
+  return impl_ && impl_->http3 ? impl_->http3->priority_for_push(push_id)
+                               : Http3Priority{};
+}
+
+std::optional<std::uint64_t> Http3TlsServer::next_response_stream()
+    const noexcept {
+  return impl_ && impl_->http3 ? impl_->http3->next_response_stream()
+                               : std::optional<std::uint64_t>{};
 }
 
 Result<std::vector<std::string>> Http3TlsServer::submit_response(

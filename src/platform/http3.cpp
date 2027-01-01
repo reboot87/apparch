@@ -188,6 +188,168 @@ Result<Http3Datagram> http3_decode_datagram(std::string_view data,
   return datagram;
 }
 
+namespace {
+
+std::string_view sf_trim(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1U);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1U);
+  return s;
+}
+
+bool sf_valid_key(std::string_view key) {
+  if (key.empty()) return false;
+  const char first = key.front();
+  if (!((first >= 'a' && first <= 'z') || first == '*')) return false;
+  for (char c : key.substr(1U)) {
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+          c == '-' || c == '*')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool sf_valid_bare_value(std::string_view value) {
+  if (value.empty()) return false;
+  if (value == "?0" || value == "?1") return true;
+  if (value.size() >= 2U && value.front() == '"' && value.back() == '"') {
+    return true;
+  }
+  if (value.size() >= 2U && value.front() == ':' && value.back() == ':') {
+    return true;
+  }
+  for (char c : value) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '*' ||
+                    c == '/' || c == '_';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+bool sf_parse_integer(std::string_view value, std::int64_t* out) {
+  if (value.empty()) return false;
+  std::size_t pos = 0U;
+  bool negative = false;
+  if (value.front() == '-') {
+    negative = true;
+    pos = 1U;
+  }
+  if (pos >= value.size()) return false;
+  std::uint64_t magnitude = 0U;
+  for (; pos < value.size(); ++pos) {
+    if (value[pos] < '0' || value[pos] > '9') return false;
+    if (magnitude > (static_cast<std::uint64_t>(1) << 53)) return false;
+    magnitude = magnitude * 10U +
+                static_cast<std::uint64_t>(value[pos] - '0');
+  }
+  *out = negative ? -static_cast<std::int64_t>(magnitude)
+                  : static_cast<std::int64_t>(magnitude);
+  return true;
+}
+
+}  // namespace
+
+Result<Http3Priority> http3_decode_priority_field(
+    std::string_view field_value) {
+  Http3Priority priority;
+  bool seen_urgency = false;
+  bool seen_incremental = false;
+  std::string_view rest = sf_trim(field_value);
+  if (rest.empty()) return priority;
+  while (!rest.empty()) {
+    std::size_t comma = rest.find(',');
+    std::string_view member = sf_trim(rest.substr(0U, comma));
+    rest = comma == std::string_view::npos
+               ? std::string_view{}
+               : sf_trim(rest.substr(comma + 1U));
+    if (member.empty()) {
+      return Error(ErrorCode::kFormat, "HTTP/3: empty Priority dictionary member");
+    }
+    const std::size_t eq = member.find('=');
+    const std::string_view key = sf_trim(member.substr(0U, eq));
+    const std::string_view value =
+        eq == std::string_view::npos
+            ? std::string_view{}
+            : sf_trim(member.substr(eq + 1U));
+    if (!sf_valid_key(key)) {
+      return Error(ErrorCode::kFormat, "HTTP/3: invalid Priority dictionary key");
+    }
+    if (eq != std::string_view::npos && !sf_valid_bare_value(value)) {
+      return Error(ErrorCode::kFormat, "HTTP/3: invalid Priority dictionary value");
+    }
+    if (key == "u") {
+      if (seen_urgency) {
+        return Error(ErrorCode::kFormat, "HTTP/3: duplicate Priority urgency");
+      }
+      seen_urgency = true;
+      std::int64_t parsed = 0;
+      if (eq != std::string_view::npos && sf_parse_integer(value, &parsed) &&
+          parsed >= 0 && parsed <= 7) {
+        priority.urgency = static_cast<std::uint8_t>(parsed);
+      }
+    } else if (key == "i") {
+      if (seen_incremental) {
+        return Error(ErrorCode::kFormat, "HTTP/3: duplicate Priority incremental");
+      }
+      seen_incremental = true;
+      if (eq == std::string_view::npos) {
+        priority.incremental = true;
+      } else if (value == "?1") {
+        priority.incremental = true;
+      } else if (value == "?0") {
+        priority.incremental = false;
+      }
+    }
+  }
+  return priority;
+}
+
+Result<std::string> http3_encode_priority_field(const Http3Priority& priority) {
+  if (priority.urgency > 7U) {
+    return Error(ErrorCode::kInvalidArgument, "HTTP/3: urgency out of range");
+  }
+  std::string out = "u=" + std::to_string(priority.urgency);
+  out += priority.incremental ? ", i" : ", i=?0";
+  return out;
+}
+
+Result<Http3Frame> http3_encode_priority_update(
+    std::uint64_t frame_type, std::uint64_t element_id,
+    std::string_view priority_field_value) {
+  if (frame_type !=
+          static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdateRequest) &&
+      frame_type != static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdatePush)) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "HTTP/3: invalid PRIORITY_UPDATE frame type");
+  }
+  auto parsed = http3_decode_priority_field(priority_field_value);
+  if (!parsed) return parsed.error();
+  auto encoded_id = quic_encode_varint(element_id);
+  if (!encoded_id) return encoded_id.error();
+  Http3Frame frame;
+  frame.type = frame_type;
+  frame.payload = std::move(encoded_id).value();
+  frame.payload.append(priority_field_value);
+  return frame;
+}
+
+Result<std::pair<std::uint64_t, std::string_view>>
+http3_decode_priority_update(std::uint64_t frame_type,
+                             std::string_view payload) {
+  if (frame_type !=
+          static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdateRequest) &&
+      frame_type != static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdatePush)) {
+    return Error(ErrorCode::kFormat, "HTTP/3: invalid PRIORITY_UPDATE frame type");
+  }
+  auto id = quic_decode_varint(payload);
+  if (!id) return id.error();
+  auto field = std::string_view(payload).substr(id.value().second);
+  auto parsed = http3_decode_priority_field(field);
+  if (!parsed) return parsed.error();
+  return std::make_pair(id.value().first, field);
+}
+
 Result<std::string> http3_encode_settings(
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& settings) {
   std::string out;
@@ -427,6 +589,18 @@ struct Http3Session::Impl {
         },
         &rx_datagrams);
   }
+  Result<std::vector<std::string>> send_control_frame(
+      const Http3Frame& frame) {
+    auto encoded = http3_encode_frame(frame);
+    if (!encoded) return encoded.error();
+    auto sent = send_on_stream(kClientControlStreamId, encoded.value(), false);
+    if (!sent) return sent.error();
+    std::vector<std::string> out;
+    out.insert(out.end(), pending_out.begin(), pending_out.end());
+    pending_out.clear();
+    out.insert(out.end(), sent.value().begin(), sent.value().end());
+    return out;
+  }
   // RFC 9114 server push state (client side).
   std::optional<std::uint64_t> client_max_push_id;
   std::set<std::uint64_t> abandoned_push_streams;
@@ -457,6 +631,9 @@ struct Http3Session::Impl {
   std::map<std::uint64_t, std::string> blocked_headers;
   std::optional<std::uint64_t> peer_goaway_id;
   std::set<std::uint64_t> submitted_streams;
+  // RFC 9218 priority state for PRIORITY_UPDATE signals sent by this client.
+  std::map<std::uint64_t, Http3Priority> stream_priorities;
+  std::map<std::uint64_t, Http3Priority> push_priorities;
   Http3ShutdownPhase shutdown_phase = Http3ShutdownPhase::kActive;
   std::optional<std::int64_t> shutdown_deadline_ms;
   bool shutdown_complete_flag = false;
@@ -828,6 +1005,14 @@ struct Http3Session::Impl {
         associated.end()) {
       associated.push_back(request_stream_id);
     }
+    for (const auto& field : fields) {
+      if (field.name == "priority") {
+        auto priority = http3_decode_priority_field(field.value);
+        if (!priority) return priority.error();
+        push_priorities[push_id] = std::move(priority).take();
+        break;
+      }
+    }
     Http3PushResponse& push = pushes[push_id];
     push.push_id = push_id;
     push.request = std::move(parsed);
@@ -1076,6 +1261,15 @@ struct Http3Session::Impl {
     auto push_it = push_stream_to_id.find(stream_id);
     if (push_it != push_stream_to_id.end()) {
       return handle_push_frame(push_it->second, stream_id, frame);
+    }
+    // RFC 9218 section 4.1: servers MUST NOT send PRIORITY_UPDATE; clients
+    // treat either variant as H3_FRAME_UNEXPECTED on any stream.
+    if (frame.type ==
+            static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdateRequest) ||
+        frame.type ==
+            static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdatePush)) {
+      return Error(ErrorCode::kFormat,
+                   "HTTP/3: PRIORITY_UPDATE received by client (H3_FRAME_UNEXPECTED)");
     }
     if (is_control_stream(stream_id)) return handle_control_frame(frame);
     if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kPushPromise)) {
@@ -1472,6 +1666,54 @@ Result<std::vector<Http3Datagram>> Http3Session::take_datagrams() {
   return out;
 }
 
+Result<std::vector<std::string>> Http3Session::set_priority(
+    std::uint64_t stream_id, std::string_view priority_field_value) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (stream_id % 4U != 0U) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "HTTP/3: PRIORITY_UPDATE requires a request stream ID");
+  }
+  auto parsed = http3_decode_priority_field(priority_field_value);
+  if (!parsed) return parsed.error();
+  auto frame = http3_encode_priority_update(
+      static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdateRequest),
+      stream_id, priority_field_value);
+  if (!frame) return frame.error();
+  auto out = impl_->send_control_frame(frame.value());
+  if (!out) return out.error();
+  impl_->stream_priorities[stream_id] = std::move(parsed).take();
+  return out;
+}
+
+Result<std::vector<std::string>> Http3Session::set_push_priority(
+    std::uint64_t push_id, std::string_view priority_field_value) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  auto parsed = http3_decode_priority_field(priority_field_value);
+  if (!parsed) return parsed.error();
+  auto frame = http3_encode_priority_update(
+      static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdatePush), push_id,
+      priority_field_value);
+  if (!frame) return frame.error();
+  auto out = impl_->send_control_frame(frame.value());
+  if (!out) return out.error();
+  impl_->push_priorities[push_id] = std::move(parsed).take();
+  return out;
+}
+
+Http3Priority Http3Session::priority_for_stream(
+    std::uint64_t stream_id) const noexcept {
+  if (!impl_) return Http3Priority{};
+  auto it = impl_->stream_priorities.find(stream_id);
+  return it != impl_->stream_priorities.end() ? it->second : Http3Priority{};
+}
+
+Http3Priority Http3Session::priority_for_push(
+    std::uint64_t push_id) const noexcept {
+  if (!impl_) return Http3Priority{};
+  auto it = impl_->push_priorities.find(push_id);
+  return it != impl_->push_priorities.end() ? it->second : Http3Priority{};
+}
+
 Result<std::size_t> Http3Session::receive_packet(std::string_view packet,
                                                   std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
@@ -1830,6 +2072,13 @@ struct Http3ServerSession::Impl {
   bool shutdown_timed_out_flag = false;
   std::uint64_t shutdown_close_error_code = kHttp3NoError;
   std::vector<std::string> pending_out;
+  // RFC 9218 priority state: request header / PUSH_PROMISE values plus buffered
+  // latest client PRIORITY_UPDATEs for streams/pushes not yet opened.
+  std::map<std::uint64_t, Http3Priority> stream_priorities;
+  std::map<std::uint64_t, Http3Priority> push_priorities;
+  std::map<std::uint64_t, Http3Priority> pending_stream_priorities;
+  std::map<std::uint64_t, Http3Priority> pending_push_priorities;
+  mutable std::uint64_t incremental_round_robin_cursor = 0U;
   bool idle_timed_out_flag = false;
   std::int64_t current_now_ms = -1;
 
@@ -1984,6 +2233,16 @@ struct Http3ServerSession::Impl {
       parsed.body = std::move(requests[stream_id].body);
     }
     if (parsed.method == "CONNECT") connect_streams.insert(stream_id);
+    // RFC 9218 section 4.1: the end-to-end Priority header supplies the
+    // initial priority; a client PRIORITY_UPDATE (buffered above) overrides it.
+    for (const auto& field : fields) {
+      if (field.name == "priority") {
+        auto priority = http3_decode_priority_field(field.value);
+        if (!priority) return priority.error();
+        stream_priorities[stream_id] = std::move(priority).take();
+        break;
+      }
+    }
     requests[stream_id] = std::move(parsed);
     request_headers_ready[stream_id] = true;
     received_requests.insert(stream_id);
@@ -2142,6 +2401,37 @@ struct Http3ServerSession::Impl {
         return Error(ErrorCode::kFormat, "HTTP/3: CANCEL_PUSH for unknown push ID");
       }
       it->second.cancelled = true;
+      return {};
+    }
+    if (frame.type ==
+            static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdateRequest) ||
+        frame.type ==
+            static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdatePush)) {
+      // RFC 9218 section 4.1: PRIORITY_UPDATE arrives on the client control
+      // stream; malformed Priority Field Value MAY be treated as
+      // H3_GENERAL_PROTOCOL_ERROR, invalid target IDs as H3_ID_ERROR.
+      auto decoded = http3_decode_priority_update(frame.type, frame.payload);
+      if (!decoded) return decoded.error();
+      const std::uint64_t element_id = decoded.value().first;
+      auto parsed = http3_decode_priority_field(decoded.value().second);
+      if (!parsed) return parsed.error();
+      if (frame.type ==
+          static_cast<std::uint64_t>(Http3FrameType::kPriorityUpdateRequest)) {
+        if (element_id % 4U != 0U) {
+          return Error(ErrorCode::kFormat,
+                       "HTTP/3: PRIORITY_UPDATE target is not a request stream");
+        }
+        // Buffer the latest signal; apply when the request stream is opened.
+        pending_stream_priorities[element_id] = std::move(parsed).take();
+      } else {
+        if (!client_max_push_id.has_value() ||
+            element_id > client_max_push_id.value() ||
+            pushes.count(element_id) == 0U) {
+          return Error(ErrorCode::kFormat,
+                       "HTTP/3: PRIORITY_UPDATE for unknown push ID");
+        }
+        pending_push_priorities[element_id] = std::move(parsed).take();
+      }
       return {};
     }
     if (frame.type == static_cast<std::uint64_t>(Http3FrameType::kPushPromise) ||
@@ -2716,6 +3006,56 @@ std::vector<std::uint64_t> Http3ServerSession::pending_request_streams()
     }
   }
   return out;
+}
+
+Http3Priority Http3ServerSession::priority_for_stream(
+    std::uint64_t stream_id) const noexcept {
+  if (!impl_) return Http3Priority{};
+  auto it = impl_->pending_stream_priorities.find(stream_id);
+  if (it != impl_->pending_stream_priorities.end()) return it->second;
+  it = impl_->stream_priorities.find(stream_id);
+  return it != impl_->stream_priorities.end() ? it->second : Http3Priority{};
+}
+
+Http3Priority Http3ServerSession::priority_for_push(
+    std::uint64_t push_id) const noexcept {
+  if (!impl_) return Http3Priority{};
+  auto it = impl_->pending_push_priorities.find(push_id);
+  if (it != impl_->pending_push_priorities.end()) return it->second;
+  it = impl_->push_priorities.find(push_id);
+  return it != impl_->push_priorities.end() ? it->second : Http3Priority{};
+}
+
+std::optional<std::uint64_t> Http3ServerSession::next_response_stream()
+    const noexcept {
+  if (!impl_) return {};
+  std::vector<std::uint64_t> ready;
+  for (std::uint64_t id : pending_request_streams()) {
+    if (impl_->responded_streams.count(id) == 0U) ready.push_back(id);
+  }
+  if (ready.empty()) return {};
+  std::uint8_t best_urgency = 8U;
+  for (std::uint64_t id : ready) {
+    best_urgency = std::min(best_urgency, priority_for_stream(id).urgency);
+  }
+  std::vector<std::uint64_t> non_incremental;
+  std::vector<std::uint64_t> incremental;
+  for (std::uint64_t id : ready) {
+    const Http3Priority p = priority_for_stream(id);
+    if (p.urgency != best_urgency) continue;
+    if (p.incremental) {
+      incremental.push_back(id);
+    } else {
+      non_incremental.push_back(id);
+    }
+  }
+  std::sort(non_incremental.begin(), non_incremental.end());
+  if (!non_incremental.empty()) return non_incremental.front();
+  std::sort(incremental.begin(), incremental.end());
+  const std::uint64_t pick =
+      impl_->incremental_round_robin_cursor % incremental.size();
+  ++impl_->incremental_round_robin_cursor;
+  return incremental[static_cast<std::size_t>(pick)];
 }
 
 Result<std::vector<std::string>> Http3ServerSession::cancel_stream(
