@@ -968,6 +968,23 @@ struct QuicConnection::Impl {
     std::int64_t sent_at_ms = 0;
     int retries = 0;
   };
+  // RFC 9000 section 14.3 / RFC 8899 DPLPMTUD probe state.
+  struct PmtudProbe {
+    std::uint64_t packet_number = 0;
+    std::size_t probe_size = 0;
+    std::int64_t sent_at_ms = 0;
+  };
+  struct PmtudState {
+    bool active = false;
+    bool complete = false;
+    std::size_t low = 0;
+    std::size_t high = 0;
+    std::size_t last_probe_size = 0;
+    std::uint64_t probes_sent = 0;
+    std::uint64_t probes_acked = 0;
+    std::uint64_t probes_lost = 0;
+    std::optional<PmtudProbe> in_flight;
+  };
   // RFC 9000 section 5.1: NEW_/RETIRE_CONNECTION_ID frames are ack-eliciting
   // and must be retransmitted after a PTO if their packet is lost.
   struct PendingCidFrame {
@@ -1015,6 +1032,8 @@ struct QuicConnection::Impl {
   // RFC 9000 section 19.20 HANDSHAKE_DONE state.
   bool handshake_done_sent = false;
   bool handshake_done_received = false;
+  // RFC 9000 section 14.3 / RFC 8899 DPLPMTUD state.
+  PmtudState pmtud;
 
   // RFC 9001 section 6 key update state.
   bool ku_enabled = false;
@@ -1517,6 +1536,15 @@ struct QuicConnection::Impl {
     last_rx_dcid_len = options.scid.size();
     next_pn = options.initial_packet_number;
     ecn_active = options.ecn_enabled;
+    if (options.enable_pmtud) {
+      pmtud.active = true;
+      pmtud.low = std::max<std::size_t>(options.max_packet_payload, 1200U);
+      const std::size_t configured =
+          options.pmtud_max_payload > 0U ? options.pmtud_max_payload : 1472U;
+      const std::size_t upper = std::min<std::size_t>(configured, 65527U);
+      pmtud.high = std::max(pmtud.low, upper);
+      pmtud.complete = pmtud.low >= pmtud.high;
+    }
   }
 
   std::int64_t effective_now(std::int64_t now_ms) const {
@@ -2495,6 +2523,30 @@ struct QuicConnection::Impl {
       for (std::uint64_t pn : acked_pns) sent_pn_ecn.erase(pn);
       last_acked_pn_for_ecn = frame.largest_ack;
     }
+    // RFC 9000 section 14.3 / RFC 8899: confirm or fail the in-flight DPLPMTUD
+    // probe before the regular loss loop (probes are tracked separately from
+    // stream frames so they never advance stream offsets or cwnd accounting).
+    if (pmtud.in_flight.has_value() && (!path_ack || frame.path_id == 0U)) {
+      const PmtudProbe probe = *pmtud.in_flight;
+      bool probe_acked = false;
+      for (const auto& range : frame.ack_ranges) {
+        const std::uint64_t low =
+            range.largest >= range.ack_range_length
+                ? range.largest - range.ack_range_length
+                : 0U;
+        if (probe.packet_number >= low &&
+            probe.packet_number <= range.largest) {
+          probe_acked = true;
+          break;
+        }
+      }
+      if (probe_acked) {
+        pmtud_on_acked();
+      } else if (frame.largest_ack >=
+                 probe.packet_number + options.congestion.packet_threshold) {
+        pmtud_on_lost();
+      }
+    }
     std::vector<SentFrame> remaining;
     std::vector<SentFrame> lost;
     bool rtt_sampled = false;
@@ -3135,6 +3187,93 @@ struct QuicConnection::Impl {
         encoded_header.value().pn_offset, pn_len, pn, payload);
     if (!packet) return packet.error();
     return std::make_pair(std::move(packet.value()), pn);
+  }
+
+  std::size_t next_pmtud_probe_size() const {
+    if (!pmtud.active || pmtud.complete || pmtud.low >= pmtud.high) return 0U;
+    return pmtud.low + (pmtud.high - pmtud.low + 1U) / 2U;
+  }
+
+  Result<std::pair<std::string, std::uint64_t>> emit_pmtud_probe_packet(
+      std::size_t target_size) {
+    QuicHeader header;
+    header.long_header = false;
+    const PathState* send_path = find_path(send_path_id);
+    header.dcid = (send_path != nullptr && send_path_id != 0U &&
+                   !send_path->dcid.empty())
+                      ? send_path->dcid
+                      : options.dcid;
+    header.key_phase = write_phase;
+    const std::uint64_t pn = next_pn++;
+    header.packet_number = pn;
+    const std::size_t pn_len = quic_packet_number_length(pn, 0U);
+    const std::size_t header_len = 1U + header.dcid.size() + pn_len;
+    const std::size_t min_payload = pn_len < 4U ? 4U - pn_len : 0U;
+    const std::size_t min_payload_required = std::max<std::size_t>(1U, min_payload);
+    if (target_size <
+        header_len + kQuicAeadTagSize + min_payload_required) {
+      return Error(ErrorCode::kInvalidArgument,
+                   "QUIC: PMTUD probe size is too small");
+    }
+    const std::size_t payload_len = target_size - header_len - kQuicAeadTagSize;
+    std::string payload(payload_len, '\0');
+    payload[0] = 0x01;  // PING (ack-eliciting); remaining bytes are PADDING.
+    auto encoded_header = quic_encode_header(header, pn_len, payload.size());
+    if (!encoded_header) return encoded_header.error();
+    auto packet = quic_protect_packet(
+        options.write_keys, false, encoded_header.value().bytes,
+        encoded_header.value().pn_offset, pn_len, pn, payload);
+    if (!packet) return packet.error();
+    return std::make_pair(std::move(packet.value()), pn);
+  }
+
+  void pmtud_on_acked() {
+    if (!pmtud.in_flight.has_value()) return;
+    const std::size_t size = pmtud.in_flight->probe_size;
+    pmtud.in_flight.reset();
+    ++pmtud.probes_acked;
+    if (size > pmtud.low) pmtud.low = size;
+    if (pmtud.low > options.max_packet_payload) {
+      options.max_packet_payload = pmtud.low;
+    }
+    if (pmtud.low >= pmtud.high) pmtud.complete = true;
+  }
+
+  void pmtud_on_lost() {
+    if (!pmtud.in_flight.has_value()) return;
+    const std::size_t size = pmtud.in_flight->probe_size;
+    pmtud.in_flight.reset();
+    ++pmtud.probes_lost;
+    if (size > 0U) {
+      const std::size_t upper = size - 1U;
+      if (upper < pmtud.high) pmtud.high = upper;
+    }
+    if (pmtud.low >= pmtud.high) pmtud.complete = true;
+  }
+
+  Result<void> maybe_emit_pmtud_probe(std::int64_t ts,
+                                      std::vector<std::string>& out) {
+    if (!pmtud.active || is_closed) return {};
+    if (pmtud.in_flight.has_value()) {
+      const std::int64_t timeout = std::max<std::int64_t>(pto_ms, 1);
+      if (ts - pmtud.in_flight->sent_at_ms < timeout) return {};
+      pmtud_on_lost();
+    }
+    if (pmtud.complete) return {};
+    const std::size_t target = next_pmtud_probe_size();
+    if (target == 0U) {
+      pmtud.complete = true;
+      return {};
+    }
+    auto emitted = emit_pmtud_probe_packet(target);
+    if (!emitted) return emitted.error();
+    pmtud.in_flight =
+        PmtudProbe{emitted.value().second, target, ts};
+    pmtud.last_probe_size = target;
+    ++pmtud.probes_sent;
+    largest_sent_pn = std::max(largest_sent_pn, emitted.value().second);
+    out.push_back(std::move(emitted.value().first));
+    return {};
   }
 
   void queue_retire_frame(std::uint64_t seq) {
@@ -4288,6 +4427,8 @@ Result<std::vector<std::string>> QuicConnection::retransmit(
   Impl::PathContext flush_ctx(&s, flush_path);
   auto flushed = s.flush_pending_streams(ts, out);
   if (!flushed) return flushed.error();
+  auto probe = s.maybe_emit_pmtud_probe(ts, out);
+  if (!probe) return probe.error();
   return out;
 }
 
@@ -4683,6 +4824,22 @@ QuicEcnStats QuicConnection::ecn_stats() const noexcept {
   stats.ce_acked = s.ecn_ce_acked;
   stats.ecn_congestion_events = s.ecn_congestion_events;
   stats.ecn_active = s.ecn_active;
+  return stats;
+}
+
+QuicPmtudStats QuicConnection::pmtud_stats() const noexcept {
+  QuicPmtudStats stats;
+  if (!impl_) return stats;
+  const auto& s = *impl_;
+  stats.enabled = s.pmtud.active;
+  stats.search_complete = s.pmtud.complete;
+  stats.current_max_payload = s.options.max_packet_payload;
+  stats.search_low = s.pmtud.low;
+  stats.search_high = s.pmtud.high;
+  stats.last_probe_size = s.pmtud.last_probe_size;
+  stats.probes_sent = s.pmtud.probes_sent;
+  stats.probes_acked = s.pmtud.probes_acked;
+  stats.probes_lost = s.pmtud.probes_lost;
   return stats;
 }
 

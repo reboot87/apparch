@@ -3845,3 +3845,140 @@ APPARCH_TEST_CASE("QUIC multipath abandon failover, PATH_STATUS and MAX_PATH_ID"
   APPARCH_CHECK(server.value().add_path(6U, "client-scid", 1100).ok());
   APPARCH_CHECK(!client.value().set_max_path_id(7U, 1105).ok());  // no decrease
 }
+
+APPARCH_TEST_CASE("QUIC DPLPMTUD probes raise payload and converge on loss") {
+  const QuicKeys c2s = make_keys(7);
+  const QuicKeys s2c = make_keys(50);
+  auto co = make_peer_options(true, c2s, s2c);
+  auto so = make_peer_options(false, c2s, s2c);
+  co.enable_pmtud = true;
+  co.pmtud_max_payload = 1472U;
+  auto client = QuicConnection::create(co);
+  auto server = QuicConnection::create(so);
+  APPARCH_CHECK(client.ok() && server.ok());
+  if (!client.ok() || !server.ok()) return;
+
+  auto stats = client.value().pmtud_stats();
+  APPARCH_CHECK(stats.enabled);
+  APPARCH_CHECK(!stats.search_complete);
+  APPARCH_CHECK_EQ(stats.current_max_payload, static_cast<std::size_t>(1200U));
+  APPARCH_CHECK_EQ(stats.search_low, static_cast<std::size_t>(1200U));
+  APPARCH_CHECK_EQ(stats.search_high, static_cast<std::size_t>(1472U));
+
+  // First probe: (1200 + 1472 + 1) / 2 = 1336 bytes.
+  std::int64_t now = 1000;
+  auto first = client.value().retransmit(now);
+  APPARCH_CHECK(first.ok());
+  APPARCH_CHECK_EQ(first.value().size(), static_cast<std::size_t>(1U));
+  APPARCH_CHECK_EQ(first.value().front().size(),
+                   static_cast<std::size_t>(1336U));
+  stats = client.value().pmtud_stats();
+  APPARCH_CHECK_EQ(stats.probes_sent, static_cast<std::uint64_t>(1U));
+  APPARCH_CHECK_EQ(stats.last_probe_size, static_cast<std::size_t>(1336U));
+
+  // Server accepts the PING+PADDING probe and acknowledges it.
+  APPARCH_CHECK(
+      server.value().receive_packet(first.value().front(), now + 5).ok());
+  auto ack = server.value().take_ack(now + 5);
+  APPARCH_CHECK(ack.ok() && ack.value().has_value());
+  APPARCH_CHECK(
+      client.value().receive_packet(ack.value().value(), now + 10).ok());
+  stats = client.value().pmtud_stats();
+  APPARCH_CHECK_EQ(stats.probes_acked, static_cast<std::uint64_t>(1U));
+  APPARCH_CHECK_EQ(stats.current_max_payload, static_cast<std::size_t>(1336U));
+  APPARCH_CHECK_EQ(stats.search_low, static_cast<std::size_t>(1336U));
+
+  // Next probe: (1336 + 1472 + 1) / 2 = 1404; drop it and let one PTO expire.
+  now += 100;
+  auto second = client.value().retransmit(now);
+  APPARCH_CHECK(second.ok());
+  APPARCH_CHECK_EQ(second.value().size(), static_cast<std::size_t>(1U));
+  APPARCH_CHECK_EQ(second.value().front().size(),
+                   static_cast<std::size_t>(1404U));
+  auto lost = client.value().retransmit(now + 10000);
+  APPARCH_CHECK(lost.ok());
+  stats = client.value().pmtud_stats();
+  APPARCH_CHECK_EQ(stats.probes_lost, static_cast<std::uint64_t>(1U));
+  APPARCH_CHECK_EQ(stats.search_high, static_cast<std::size_t>(1403U));
+  // The same retransmit() call emits the next probe: (1336+1403+1)/2 = 1370.
+  APPARCH_CHECK_EQ(lost.value().size(), static_cast<std::size_t>(1U));
+  APPARCH_CHECK_EQ(lost.value().front().size(),
+                   static_cast<std::size_t>(1370U));
+
+  // Acknowledge remaining probes until the binary search converges at 1403.
+  std::string pending_probe = lost.value().front();
+  for (int round = 0; round < 12; ++round) {
+    now += 50;
+    APPARCH_CHECK(server.value().receive_packet(pending_probe, now).ok());
+    auto probe_ack = server.value().take_ack(now);
+    APPARCH_CHECK(probe_ack.ok() && probe_ack.value().has_value());
+    APPARCH_CHECK(
+        client.value().receive_packet(probe_ack.value().value(), now + 5).ok());
+    if (client.value().pmtud_stats().search_complete) break;
+    auto next = client.value().retransmit(now + 10);
+    APPARCH_CHECK(next.ok());
+    APPARCH_CHECK(!next.value().empty());
+    if (!next.ok() || next.value().empty()) break;
+    pending_probe = next.value().front();
+  }
+  stats = client.value().pmtud_stats();
+  APPARCH_CHECK(stats.search_complete);
+  APPARCH_CHECK_EQ(stats.search_low, static_cast<std::size_t>(1403U));
+  APPARCH_CHECK_EQ(stats.search_high, static_cast<std::size_t>(1403U));
+  APPARCH_CHECK_EQ(stats.current_max_payload, static_cast<std::size_t>(1403U));
+  APPARCH_CHECK_EQ(stats.probes_lost, static_cast<std::uint64_t>(1U));
+  APPARCH_CHECK_EQ(stats.probes_sent, stats.probes_acked + stats.probes_lost);
+  // No further probes once the search is complete.
+  auto done = client.value().retransmit(now + 20);
+  APPARCH_CHECK(done.ok());
+  APPARCH_CHECK(done.value().empty());
+
+  // The validated size is now used for regular STREAM packets.
+  auto payload =
+      client.value().send_stream(0U, std::string(2000U, 'p'), false, now + 30);
+  APPARCH_CHECK(payload.ok());
+  if (payload.ok()) {
+    APPARCH_CHECK(!payload.value().empty());
+    APPARCH_CHECK(payload.value().front().size() > 1200U);
+  }
+}
+
+APPARCH_TEST_CASE("QUIC DPLPMTUD is off by default and completes when capped") {
+  const QuicKeys c2s = make_keys(9);
+  const QuicKeys s2c = make_keys(52);
+  auto co = make_peer_options(true, c2s, s2c);
+  auto client = QuicConnection::create(co);
+  APPARCH_CHECK(client.ok());
+  if (!client.ok()) return;
+  auto stats = client.value().pmtud_stats();
+  APPARCH_CHECK(!stats.enabled);
+  APPARCH_CHECK_EQ(stats.current_max_payload, static_cast<std::size_t>(1200U));
+  auto out = client.value().retransmit(1000);
+  APPARCH_CHECK(out.ok());
+  APPARCH_CHECK(out.value().empty());
+  APPARCH_CHECK_EQ(client.value().pmtud_stats().probes_sent,
+                   static_cast<std::uint64_t>(0U));
+
+  // Already at the configured upper bound: the search starts complete.
+  co.enable_pmtud = true;
+  co.pmtud_max_payload = 1200U;
+  auto capped = QuicConnection::create(co);
+  APPARCH_CHECK(capped.ok());
+  if (!capped.ok()) return;
+  stats = capped.value().pmtud_stats();
+  APPARCH_CHECK(stats.enabled);
+  APPARCH_CHECK(stats.search_complete);
+  APPARCH_CHECK_EQ(stats.current_max_payload, static_cast<std::size_t>(1200U));
+  auto no_probe = capped.value().retransmit(1000);
+  APPARCH_CHECK(no_probe.ok());
+  APPARCH_CHECK(no_probe.value().empty());
+
+  // Upper bound is clamped to QUIC's 65527-byte UDP payload ceiling.
+  co.pmtud_max_payload = 100000U;
+  auto clamped = QuicConnection::create(co);
+  APPARCH_CHECK(clamped.ok());
+  if (clamped.ok()) {
+    APPARCH_CHECK_EQ(clamped.value().pmtud_stats().search_high,
+                     static_cast<std::size_t>(65527U));
+  }
+}

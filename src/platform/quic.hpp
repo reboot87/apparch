@@ -404,6 +404,19 @@ struct QuicEcnStats {
   bool ecn_active = false;          // false if disabled or validation failed
 };
 
+// Read-only snapshot of RFC 9000 section 14.3 / RFC 8899 DPLPMTUD state.
+struct QuicPmtudStats {
+  bool enabled = false;
+  bool search_complete = false;
+  std::size_t current_max_payload = 0;  // validated send size (bytes)
+  std::size_t search_low = 0;           // largest validated probe size
+  std::size_t search_high = 0;          // current upper bound
+  std::size_t last_probe_size = 0;
+  std::uint64_t probes_sent = 0;
+  std::uint64_t probes_acked = 0;
+  std::uint64_t probes_lost = 0;
+};
+
 struct QuicConnectionOptions {
   bool is_server = false;
   // `dcid` is written into outgoing short headers (the peer's SCID).
@@ -479,6 +492,13 @@ struct QuicConnectionOptions {
   // and assumed for the peer (0 = only the primary path 0).
   bool multipath_enabled = false;
   std::uint64_t initial_max_path_id = 0U;
+  // RFC 9000 section 14.3 / RFC 8899 DPLPMTUD. When enabled, retransmit()
+  // emits PING+PADDING probe packets to binary-search max_packet_payload from
+  // its initial value up to pmtud_max_payload (clamped to 65527, and at least
+  // 1200). Probe ACKs raise the validated size; probe loss lowers the upper
+  // bound. `retransmit()` also ages out an unanswered probe after one PTO.
+  bool enable_pmtud = false;
+  std::size_t pmtud_max_payload = 1472U;
 };
 
 // Read-only snapshot of RFC 9000 section 4 flow-control state.
@@ -764,6 +784,7 @@ class QuicConnection final {
 
   QuicCongestionStats congestion_stats() const noexcept;
   QuicEcnStats ecn_stats() const noexcept;
+  QuicPmtudStats pmtud_stats() const noexcept;
   // ECN codepoint to set in the IP header of outgoing datagrams.
   QuicEcnCodepoint outgoing_ecn_codepoint() const noexcept;
   // False when ECN is disabled or an ACK_ECN validation failure turned it off.
