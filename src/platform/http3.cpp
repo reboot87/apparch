@@ -21,6 +21,31 @@ Result<void> apply_request_fields(const std::vector<HpackHeader>& fields,
                                   const Http3SessionOptions& options,
                                   Http3Request* request);
 
+// RFC 9297 section 2: decode inbound QUIC DATAGRAM frame payloads into HTTP/3
+// Datagrams. Datagrams on a closed receive-side stream are silently dropped.
+// Malformed datagrams or non-negotiated requests return kFormat so the caller
+// can terminate the request/connection with H3_DATAGRAM_ERROR (0x33).
+Result<std::size_t> consume_http3_datagrams(
+    const std::vector<std::string>& raw, const Http3SessionOptions& options,
+    bool peer_datagram_enabled,
+    const std::function<bool(std::uint64_t)>& recv_side_closed,
+    std::vector<Http3Datagram>* out) {
+  std::size_t accepted = 0U;
+  for (const auto& data : raw) {
+    auto decoded = http3_decode_datagram(data);
+    if (!decoded) return decoded.error();
+    if (!options.enable_datagram || !peer_datagram_enabled) {
+      return Error(ErrorCode::kFormat,
+                   "HTTP/3: datagram for request without datagram semantics");
+    }
+    const std::uint64_t stream_id = decoded.value().quarter_stream_id * 4U;
+    if (recv_side_closed(stream_id)) continue;
+    out->push_back(std::move(decoded.value()));
+    ++accepted;
+  }
+  return accepted;
+}
+
 enum class FrameParse { kOk, kIncomplete, kError };
 
 Result<std::pair<std::uint64_t, std::size_t>> read_varint_at(
@@ -137,6 +162,32 @@ Result<std::vector<Http3Frame>> http3_decode_frames(std::string_view data) {
   return frames;
 }
 
+Result<std::string> http3_encode_datagram(const Http3Datagram& datagram) {
+  if (datagram.quarter_stream_id > kHttp3MaxQuarterStreamId) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "HTTP/3: Quarter Stream ID exceeds 2^60-1");
+  }
+  std::string out = quic_encode_varint(datagram.quarter_stream_id).value();
+  out.append(datagram.payload);
+  return out;
+}
+
+Result<Http3Datagram> http3_decode_datagram(std::string_view data,
+                                            std::size_t* consumed) {
+  auto qsid = read_varint_at(data, 0U);
+  if (!qsid) {
+    return Error(ErrorCode::kFormat, "HTTP/3: truncated Quarter Stream ID");
+  }
+  if (qsid.value().first > kHttp3MaxQuarterStreamId) {
+    return Error(ErrorCode::kFormat, "HTTP/3: Quarter Stream ID exceeds 2^60-1");
+  }
+  Http3Datagram datagram;
+  datagram.quarter_stream_id = qsid.value().first;
+  datagram.payload.assign(data.substr(qsid.value().second));
+  if (consumed != nullptr) *consumed = data.size();
+  return datagram;
+}
+
 Result<std::string> http3_encode_settings(
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& settings) {
   std::string out;
@@ -163,6 +214,12 @@ http3_decode_settings(std::string_view payload) {
       if (existing.first == id.value().first) {
         return Error(ErrorCode::kFormat, "HTTP/3: duplicate SETTINGS identifier");
       }
+    }
+    // RFC 9297 2.1.1: SETTINGS_H3_DATAGRAM must be 0 or 1.
+    if (id.value().first == kHttp3SettingH3Datagram &&
+        value.value().first > 1U) {
+      return Error(ErrorCode::kFormat,
+                   "HTTP/3: SETTINGS_H3_DATAGRAM must be 0 or 1");
     }
     settings.emplace_back(id.value().first, value.value().first);
   }
@@ -337,6 +394,39 @@ struct Http3Session::Impl {
   std::set<std::uint64_t> local_fin_streams;
   std::map<std::uint64_t, std::string> connect_data;
   bool peer_enable_connect_protocol = false;
+  // RFC 9297 HTTP Datagram state (client side).
+  bool peer_enable_datagram = false;
+  std::vector<Http3Datagram> rx_datagrams;
+  bool datagram_enabled() const noexcept {
+    return options.enable_datagram && peer_enable_datagram;
+  }
+  Result<std::vector<std::string>> write_datagram_raw(std::string_view data) {
+    if (external_transport) {
+      if (!transport.write_datagram) {
+        return Error(ErrorCode::kInvalidState,
+                     "HTTP/3: transport has no datagram writer");
+      }
+      return transport.write_datagram(data);
+    }
+    return connection.send_datagram(data);
+  }
+  Result<std::size_t> consume_datagrams() {
+    std::vector<std::string> pending;
+    if (external_transport) {
+      if (transport.take_datagrams) pending = transport.take_datagrams();
+    } else {
+      auto raw = connection.take_datagrams();
+      if (!raw) return raw.error();
+      pending = std::move(raw.value());
+    }
+    return consume_http3_datagrams(
+        pending, options, peer_enable_datagram,
+        [this](std::uint64_t id) {
+          auto it = stream_fin.find(id);
+          return it != stream_fin.end() && it->second;
+        },
+        &rx_datagrams);
+  }
   // RFC 9114 server push state (client side).
   std::optional<std::uint64_t> client_max_push_id;
   std::set<std::uint64_t> abandoned_push_streams;
@@ -418,12 +508,14 @@ struct Http3Session::Impl {
   }
 
   Result<std::size_t> poll_inbound_streams() {
+    auto datagrams = consume_datagrams();
+    if (!datagrams) return datagrams.error();
     auto ids = inbound_stream_ids();
     for (std::uint64_t stream_id : ids) {
       auto consumed = consume_stream(stream_id);
       if (!consumed) return consumed.error();
     }
-    return ids.size();
+    return ids.size() + datagrams.value();
   }
 
   Result<std::vector<std::string>> send_on_stream(std::uint64_t stream_id,
@@ -845,6 +937,9 @@ struct Http3Session::Impl {
         if (entry.first == kHttp3SettingEnableConnectProtocol &&
             entry.second == 1U) {
           peer_enable_connect_protocol = true;
+        } else if (entry.first == kHttp3SettingH3Datagram &&
+                   entry.second == 1U) {
+          peer_enable_datagram = true;
         }
       }
       peer_settings = std::move(settings.value());
@@ -1075,6 +1170,9 @@ Result<std::string> Http3Session::client_control_stream(
                                  options.qpack_max_table_capacity);
     settings_values.emplace_back(kHttp3SettingQpackBlockedStreams,
                                  options.qpack_blocked_streams);
+  }
+  if (options.enable_datagram) {
+    settings_values.emplace_back(kHttp3SettingH3Datagram, 1U);
   }
   Http3Frame settings;
   settings.type = static_cast<std::uint64_t>(Http3FrameType::kSettings);
@@ -1329,6 +1427,51 @@ std::vector<std::uint64_t> Http3Session::promised_push_ids() const noexcept {
   return out;
 }
 
+bool Http3Session::datagram_enabled() const noexcept {
+  return impl_ && impl_->datagram_enabled();
+}
+
+Result<std::vector<std::string>> Http3Session::send_datagram(
+    std::uint64_t stream_id, std::string_view payload) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (!impl_->datagram_enabled()) {
+    return Error(ErrorCode::kInvalidState,
+                 "HTTP/3: HTTP Datagrams are not negotiated");
+  }
+  if (stream_id % 4U != 0U || stream_id / 4U > kHttp3MaxQuarterStreamId) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "HTTP/3: datagram requires a client bidi stream");
+  }
+  // RFC 9297 section 2.1: do not send unless our send side is open.
+  if (stream_id >= impl_->next_bidi ||
+      impl_->local_fin_streams.count(stream_id) != 0U) {
+    return Error(ErrorCode::kInvalidState,
+                 "HTTP/3: datagram stream send side is closed");
+  }
+  Http3Datagram datagram;
+  datagram.quarter_stream_id = stream_id / 4U;
+  datagram.payload.assign(payload);
+  auto encoded = http3_encode_datagram(datagram);
+  if (!encoded) return encoded.error();
+  return impl_->write_datagram_raw(encoded.value());
+}
+
+Result<std::size_t> Http3Session::receive_datagram(std::string_view data) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  std::vector<std::string> pending{std::string(data)};
+  return consume_http3_datagrams(
+      pending, impl_->options, impl_->peer_enable_datagram,
+      [this](std::uint64_t id) { auto it = impl_->stream_fin.find(id); return it != impl_->stream_fin.end() && it->second; },
+      &impl_->rx_datagrams);
+}
+
+Result<std::vector<Http3Datagram>> Http3Session::take_datagrams() {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  std::vector<Http3Datagram> out;
+  out.swap(impl_->rx_datagrams);
+  return out;
+}
+
 Result<std::size_t> Http3Session::receive_packet(std::string_view packet,
                                                   std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
@@ -1336,12 +1479,14 @@ Result<std::size_t> Http3Session::receive_packet(std::string_view packet,
   impl_->current_now_ms = now_ms;
   auto frames = impl_->connection.receive_packet(packet, now_ms);
   if (!frames) return frames.error();
+  auto datagrams = impl_->consume_datagrams();
+  if (!datagrams) return datagrams.error();
   auto ids = impl_->connection.inbound_streams();
   for (std::uint64_t stream_id : ids) {
     auto consumed = impl_->consume_stream(stream_id);
     if (!consumed) return consumed.error();
   }
-  return frames.value();
+  return frames.value() + datagrams.value();
 }
 
 Result<std::size_t> Http3Session::poll_streams() {
@@ -1628,6 +1773,39 @@ struct Http3ServerSession::Impl {
   std::set<std::uint64_t> local_fin_streams;
   std::map<std::uint64_t, std::string> connect_data;
   bool peer_enable_connect_protocol = false;
+  // RFC 9297 HTTP Datagram state (server side).
+  bool peer_enable_datagram = false;
+  std::vector<Http3Datagram> rx_datagrams;
+  bool datagram_enabled() const noexcept {
+    return options.enable_datagram && peer_enable_datagram;
+  }
+  Result<std::vector<std::string>> write_datagram_raw(std::string_view data) {
+    if (external_transport) {
+      if (!transport.write_datagram) {
+        return Error(ErrorCode::kInvalidState,
+                     "HTTP/3: transport has no datagram writer");
+      }
+      return transport.write_datagram(data);
+    }
+    return connection.send_datagram(data);
+  }
+  Result<std::size_t> consume_datagrams() {
+    std::vector<std::string> pending;
+    if (external_transport) {
+      if (transport.take_datagrams) pending = transport.take_datagrams();
+    } else {
+      auto raw = connection.take_datagrams();
+      if (!raw) return raw.error();
+      pending = std::move(raw.value());
+    }
+    return consume_http3_datagrams(
+        pending, options, peer_enable_datagram,
+        [this](std::uint64_t id) {
+          auto it = stream_fin.find(id);
+          return it != stream_fin.end() && it->second;
+        },
+        &rx_datagrams);
+  }
   // RFC 9114 server push state (server side).
   struct PushState {
     std::vector<HpackHeader> request_fields;
@@ -1718,12 +1896,14 @@ struct Http3ServerSession::Impl {
   }
 
   Result<std::size_t> poll_inbound_streams() {
+    auto datagrams = consume_datagrams();
+    if (!datagrams) return datagrams.error();
     auto ids = inbound_stream_ids();
     for (std::uint64_t stream_id : ids) {
       auto consumed = consume_stream(stream_id);
       if (!consumed) return consumed.error();
     }
-    return ids.size();
+    return ids.size() + datagrams.value();
   }
 
   Result<std::vector<std::string>> send_on_stream(std::uint64_t stream_id,
@@ -1878,6 +2058,9 @@ struct Http3ServerSession::Impl {
     if (options.enable_connect_protocol) {
       settings_values.emplace_back(kHttp3SettingEnableConnectProtocol, 1U);
     }
+    if (options.enable_datagram) {
+      settings_values.emplace_back(kHttp3SettingH3Datagram, 1U);
+    }
     Http3Frame settings;
     settings.type = static_cast<std::uint64_t>(Http3FrameType::kSettings);
     auto payload = http3_encode_settings(settings_values);
@@ -1917,6 +2100,9 @@ struct Http3ServerSession::Impl {
         if (entry.first == kHttp3SettingEnableConnectProtocol &&
             entry.second == 1U) {
           peer_enable_connect_protocol = true;
+        } else if (entry.first == kHttp3SettingH3Datagram &&
+                   entry.second == 1U) {
+          peer_enable_datagram = true;
         }
       }
       peer_settings = std::move(settings.value());
@@ -2434,6 +2620,50 @@ std::optional<std::uint64_t> Http3ServerSession::client_max_push_id()
   return impl_ ? impl_->client_max_push_id : std::optional<std::uint64_t>{};
 }
 
+bool Http3ServerSession::datagram_enabled() const noexcept {
+  return impl_ && impl_->datagram_enabled();
+}
+
+Result<std::vector<std::string>> Http3ServerSession::send_datagram(
+    std::uint64_t stream_id, std::string_view payload) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  if (!impl_->datagram_enabled()) {
+    return Error(ErrorCode::kInvalidState,
+                 "HTTP/3: HTTP Datagrams are not negotiated");
+  }
+  if (stream_id % 4U != 0U || stream_id / 4U > kHttp3MaxQuarterStreamId) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "HTTP/3: datagram requires a client bidi stream");
+  }
+  if (stream_id >= impl_->client_next_bidi_stream_id ||
+      impl_->local_fin_streams.count(stream_id) != 0U) {
+    return Error(ErrorCode::kInvalidState,
+                 "HTTP/3: datagram stream send side is closed");
+  }
+  Http3Datagram datagram;
+  datagram.quarter_stream_id = stream_id / 4U;
+  datagram.payload.assign(payload);
+  auto encoded = http3_encode_datagram(datagram);
+  if (!encoded) return encoded.error();
+  return impl_->write_datagram_raw(encoded.value());
+}
+
+Result<std::size_t> Http3ServerSession::receive_datagram(std::string_view data) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  std::vector<std::string> pending{std::string(data)};
+  return consume_http3_datagrams(
+      pending, impl_->options, impl_->peer_enable_datagram,
+      [this](std::uint64_t id) { auto it = impl_->stream_fin.find(id); return it != impl_->stream_fin.end() && it->second; },
+      &impl_->rx_datagrams);
+}
+
+Result<std::vector<Http3Datagram>> Http3ServerSession::take_datagrams() {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
+  std::vector<Http3Datagram> out;
+  out.swap(impl_->rx_datagrams);
+  return out;
+}
+
 Result<std::size_t> Http3ServerSession::receive_packet(std::string_view packet,
                                                        std::int64_t now_ms) {
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3: no session");
@@ -2441,12 +2671,14 @@ Result<std::size_t> Http3ServerSession::receive_packet(std::string_view packet,
   impl_->current_now_ms = now_ms;
   auto frames = impl_->connection.receive_packet(packet, now_ms);
   if (!frames) return frames.error();
+  auto datagrams = impl_->consume_datagrams();
+  if (!datagrams) return datagrams.error();
   auto ids = impl_->connection.inbound_streams();
   for (std::uint64_t stream_id : ids) {
     auto consumed = impl_->consume_stream(stream_id);
     if (!consumed) return consumed.error();
   }
-  return frames.value();
+  return frames.value() + datagrams.value();
 }
 
 Result<std::size_t> Http3ServerSession::poll_streams() {

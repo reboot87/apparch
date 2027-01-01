@@ -174,21 +174,27 @@ APPARCH_TEST_CASE("HTTP/3 external stream transport runs over in-memory streams"
   h3_opts.qpack_max_table_capacity = 4096U;
   h3_opts.qpack_blocked_streams = 16U;
 
-  auto client_t = Http3StreamTransport{
+  Http3StreamTransport client_t;
+  client_t.write_stream =
       [&server_rx](std::uint64_t id, std::string_view data, bool fin) {
         server_rx.deliver(id, data, fin);
         return apparch::foundation::Result<void>();
-      },
-      [&client_rx](std::uint64_t id) { return client_rx.read(id); },
-      [&client_rx]() { return client_rx.inbound(); }, nullptr};
+      };
+  client_t.read_stream = [&client_rx](std::uint64_t id) {
+    return client_rx.read(id);
+  };
+  client_t.inbound_streams = [&client_rx]() { return client_rx.inbound(); };
 
-  auto server_t = Http3StreamTransport{
+  Http3StreamTransport server_t;
+  server_t.write_stream =
       [&client_rx](std::uint64_t id, std::string_view data, bool fin) {
         client_rx.deliver(id, data, fin);
         return apparch::foundation::Result<void>();
-      },
-      [&server_rx](std::uint64_t id) { return server_rx.read(id); },
-      [&server_rx]() { return server_rx.inbound(); }, nullptr};
+      };
+  server_t.read_stream = [&server_rx](std::uint64_t id) {
+    return server_rx.read(id);
+  };
+  server_t.inbound_streams = [&server_rx]() { return server_rx.inbound(); };
 
   auto client_r = Http3Session::create_with_transport(std::move(client_t), h3_opts);
   auto server_r =
@@ -1606,4 +1612,98 @@ APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 graceful shutdown drains in-flight r
   APPARCH_CHECK(!client.shutdown_timed_out());
   APPARCH_CHECK(server.closed() || server.peer_closed());
   APPARCH_CHECK(client.closed() || client.peer_closed());
+}
+
+APPARCH_TEST_CASE("HTTP/3 over QUIC TLS 1.3 exchanges RFC 9297 Datagrams") {
+  if (!quic_tls_available()) return;
+  Http3SessionOptions h3_opts;
+  h3_opts.enable_datagram = true;
+  h3_opts.enable_connect_protocol = true;
+  auto client_tls = make_client_options(true);
+  auto server_tls = make_server_options();
+  client_tls.transport_parameters.max_datagram_frame_size = 1200U;
+  server_tls.transport_parameters.max_datagram_frame_size = 1200U;
+
+  auto cr = QuicTlsSession::create(client_tls);
+  auto sr = QuicTlsSession::create(server_tls);
+  APPARCH_CHECK(cr.ok() && sr.ok());
+  if (!cr.ok() || !sr.ok()) return;
+  auto client_r = Http3TlsClient::create(std::move(cr).take(), h3_opts);
+  auto server_r = Http3TlsServer::create(std::move(sr).take(), h3_opts);
+  APPARCH_CHECK(client_r.ok() && server_r.ok());
+  if (!client_r.ok() || !server_r.ok()) return;
+  auto client = std::move(client_r).take();
+  auto server = std::move(server_r).take();
+
+  std::int64_t now = 11000;
+  auto c0 = client.start(now);
+  auto s0 = server.start(now);
+  APPARCH_CHECK(c0.ok() && s0.ok());
+  if (!c0.ok() || !s0.ok()) return;
+  APPARCH_CHECK(pump_http3_handshake(now, client, server, std::move(c0).take(),
+                                     std::move(s0).take()));
+  APPARCH_CHECK(client.connected() && server.connected());
+  APPARCH_CHECK(client.datagram_enabled() && server.datagram_enabled());
+
+  auto cs = client.take_peer_settings();
+  APPARCH_CHECK(cs.ok() && cs.value().has_value());
+  bool negotiated = false;
+  if (cs.ok() && cs.value().has_value()) {
+    for (const auto& kv : cs.value().value()) {
+      if (kv.first == kHttp3SettingH3Datagram && kv.second == 1U) {
+        negotiated = true;
+      }
+    }
+  }
+  APPARCH_CHECK(negotiated);
+
+  // A CONNECT request keeps both stream halves open (RFC 9297 section 2.1);
+  // submit() returns the TLS bridge's packets directly for the caller to pump.
+  Http3Request req;
+  req.method = "CONNECT";
+  req.authority = "example.com:443";
+  req.protocol = "websocket";
+  const std::uint64_t stream_id = 0U;
+  auto submitted = client.submit(req, now);
+  APPARCH_CHECK(submitted.ok());
+  if (!submitted.ok()) return;
+  std::vector<std::string> c2s = std::move(submitted).take();
+  std::vector<std::string> s2c;
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, c2s, s2c);
+    if (server.pending_request_streams().size() == 1U) break;
+  }
+  APPARCH_CHECK_EQ(server.pending_request_streams().size(), 1U);
+  auto accepted = server.submit_response(stream_id, 200);
+  APPARCH_CHECK(accepted.ok());
+  if (!accepted.ok()) return;
+  for (auto& packet : std::move(accepted).take()) s2c.push_back(std::move(packet));
+  for (int round = 0; round < 40; ++round) {
+    now += 5;
+    exchange_once(client, server, now, c2s, s2c);
+    if (client.take_connect_response(stream_id).ok()) break;
+  }
+
+  auto ping = client.send_datagram(stream_id, "ping", now);
+  APPARCH_CHECK(ping.ok());
+  if (!ping.ok()) return;
+  deliver_into(server, std::move(ping).take(), now, &s2c);
+  auto s_rx = server.take_datagrams();
+  APPARCH_CHECK(s_rx.ok() && s_rx.value().size() == 1U);
+  if (s_rx.ok() && s_rx.value().size() == 1U) {
+    APPARCH_CHECK_EQ(s_rx.value()[0].quarter_stream_id, stream_id / 4U);
+    APPARCH_CHECK_EQ(s_rx.value()[0].payload, std::string("ping"));
+  }
+
+  auto pong = server.send_datagram(stream_id, "pong", now);
+  APPARCH_CHECK(pong.ok());
+  if (!pong.ok()) return;
+  deliver_into(client, std::move(pong).take(), now, &c2s);
+  auto c_rx = client.take_datagrams();
+  APPARCH_CHECK(c_rx.ok() && c_rx.value().size() == 1U);
+  if (c_rx.ok() && c_rx.value().size() == 1U) {
+    APPARCH_CHECK_EQ(c_rx.value()[0].quarter_stream_id, stream_id / 4U);
+    APPARCH_CHECK_EQ(c_rx.value()[0].payload, std::string("pong"));
+  }
 }

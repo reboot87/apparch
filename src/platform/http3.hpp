@@ -48,6 +48,14 @@
 
 namespace apparch::platform {
 
+// RFC 9297 section 2.1.1: SETTINGS_H3_DATAGRAM (0x33), value 0 or 1.
+constexpr std::uint64_t kHttp3SettingH3Datagram = 0x33;
+// RFC 9297 section 5.2: H3_DATAGRAM_ERROR, used for malformed HTTP Datagrams
+// and datagrams associated with requests that do not support them.
+constexpr std::uint64_t kHttp3DatagramError = 0x33;
+// RFC 9297 section 2.1: Quarter Stream ID = client bidi stream ID / 4 <= 2^60-1.
+constexpr std::uint64_t kHttp3MaxQuarterStreamId = (1ULL << 60) - 1ULL;
+
 // RFC 9114 section 7.2 frame types.
 enum class Http3FrameType : std::uint64_t {
   kData = 0x00,
@@ -92,6 +100,21 @@ struct Http3Frame {
   std::uint64_t type = 0;  // Http3FrameType value
   std::string payload;
 };
+
+// RFC 9297 section 2.1: HTTP Datagram carried in the Datagram Data field of a
+// QUIC DATAGRAM frame: Quarter Stream ID (i) + HTTP Datagram Payload (..).
+struct Http3Datagram {
+  std::uint64_t quarter_stream_id = 0U;
+  std::string payload;
+};
+
+// Encoding/decoding of the HTTP/3 Datagram payload (QUIC DATAGRAM frame data).
+// Rejects Quarter Stream IDs above 2^60-1 and payloads too short to hold the
+// varint; RFC 9297 requires H3_DATAGRAM_ERROR on either condition.
+foundation::Result<std::string> http3_encode_datagram(
+    const Http3Datagram& datagram);
+foundation::Result<Http3Datagram> http3_decode_datagram(
+    std::string_view data, std::size_t* consumed = nullptr);
 
 // RFC 9114 section 7.1 frame layout: Type (i), Length (i), Payload (..).
 foundation::Result<std::string> http3_encode_frame(const Http3Frame& frame);
@@ -188,6 +211,10 @@ struct Http3SessionOptions {
   // Server advertises SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08 = 1) and accepts
   // Extended CONNECT requests carrying `:protocol` (RFC 9220).
   bool enable_connect_protocol = false;
+  // RFC 9297 section 2.1.1: advertise SETTINGS_H3_DATAGRAM (0x33 = 1) on the
+  // control stream and permit sending/receiving HTTP/3 Datagrams once the peer
+  // has also advertised 1. When false, no QUIC DATAGRAM frames are emitted.
+  bool enable_datagram = false;
   // Client: when set, sends MAX_PUSH_ID(value) on its control stream, allowing
   // the server to promise push IDs <= value (RFC 9114 section 7.2.7).
   // nullopt leaves push disabled (no MAX_PUSH_ID frame is sent).
@@ -221,6 +248,14 @@ struct Http3StreamTransport {
       read_stream;
   // Stream IDs with unread contiguous data.
   std::function<std::vector<std::uint64_t>()> inbound_streams;
+  // RFC 9297 HTTP Datagrams over QUIC DATAGRAM frames (optional).
+  // `write_datagram` receives the HTTP/3 Datagram payload (Quarter Stream ID +
+  // application data) and returns the protected datagrams to write, or an empty
+  // list when the transport queues them itself.
+  std::function<foundation::Result<std::vector<std::string>>(std::string_view)>
+      write_datagram;
+  // Reads and consumes newly arrived QUIC DATAGRAM frame payloads.
+  std::function<std::vector<std::string>()> take_datagrams;
   // Optional: transport-level closed state (default false when null).
   std::function<bool()> is_closed;
 };
@@ -303,6 +338,17 @@ class Http3Session final {
       std::uint64_t push_id);
   std::vector<std::uint64_t> pending_push_ids() const noexcept;
   std::vector<std::uint64_t> promised_push_ids() const noexcept;
+
+  // RFC 9297 HTTP Datagrams (requires SETTINGS_H3_DATAGRAM=1 from both peers).
+  // `stream_id` is the client-initiated bidirectional request stream ID;
+  // encoded as Quarter Stream ID = stream_id / 4 in the QUIC DATAGRAM frame.
+  bool datagram_enabled() const noexcept;
+  foundation::Result<std::vector<std::string>> send_datagram(
+      std::uint64_t stream_id, std::string_view payload);
+  // Decodes and buffers inbound HTTP/3 Datagrams; returns the number accepted.
+  // Owned-QUIC receive_packet() drains QUIC DATAGRAM frames automatically.
+  foundation::Result<std::size_t> receive_datagram(std::string_view data);
+  foundation::Result<std::vector<Http3Datagram>> take_datagrams();
 
   // Feeds one protected QUIC datagram; parses any HTTP/3 frames on inbound
   // unidirectional and bidirectional streams. Returns frames processed.
@@ -426,6 +472,13 @@ class Http3ServerSession final {
   foundation::Result<std::vector<std::string>> cancel_push(
       std::uint64_t push_id);
   std::optional<std::uint64_t> client_max_push_id() const noexcept;
+
+  // RFC 9297 HTTP Datagrams (requires SETTINGS_H3_DATAGRAM=1 from both peers).
+  bool datagram_enabled() const noexcept;
+  foundation::Result<std::vector<std::string>> send_datagram(
+      std::uint64_t stream_id, std::string_view payload);
+  foundation::Result<std::size_t> receive_datagram(std::string_view data);
+  foundation::Result<std::vector<Http3Datagram>> take_datagrams();
 
   foundation::Result<std::size_t> receive_packet(std::string_view packet,
                                                 std::int64_t now_ms = -1);

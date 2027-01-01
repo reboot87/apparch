@@ -20,6 +20,7 @@ struct Http3TlsStreamBridge {
   std::int64_t current_now_ms = -1;
   bool in_early_phase = false;
   bool http3_shutdown_closed = false;
+  std::vector<std::string> inbound_datagrams;
 
   explicit Http3TlsStreamBridge(QuicTlsSession t) : tls(std::move(t)) {}
 
@@ -43,7 +44,30 @@ struct Http3TlsStreamBridge {
     };
     transport.inbound_streams = [this]() { return tls.inbound_streams(); };
     transport.is_closed = [this]() { return tls.closed(); };
+    transport.write_datagram = [this](std::string_view data)
+        -> Result<std::vector<std::string>> {
+      auto sent = tls.send_datagram(data);
+      if (!sent) return sent.error();
+      for (auto& packet : sent.value()) {
+        out_packets.push_back(std::move(packet));
+      }
+      return std::vector<std::string>{};
+    };
+    transport.take_datagrams = [this]() {
+      std::vector<std::string> out;
+      out.swap(inbound_datagrams);
+      return out;
+    };
     return transport;
+  }
+
+  Result<void> absorb_datagrams() {
+    auto datagrams = tls.take_datagrams();
+    if (!datagrams) return datagrams.error();
+    inbound_datagrams.insert(inbound_datagrams.end(),
+                             datagrams.value().begin(),
+                             datagrams.value().end());
+    return {};
   }
 
   void append_out(std::vector<std::string>* dst) {
@@ -218,6 +242,8 @@ Result<std::vector<std::string>> Http3TlsClient::receive(
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
   auto out = impl_->tls.receive(datagram, now_ms, ecn);
   if (!out) return out.error();
+  auto absorbed = impl_->absorb_datagrams();
+  if (!absorbed) return absorbed.error();
   auto synced = impl_->sync(now_ms);
   if (!synced) return synced.error();
   impl_->append_out(&out.value());
@@ -246,6 +272,31 @@ Result<std::vector<std::string>> Http3TlsClient::submit(
   std::vector<std::string> out = std::move(sent).take();
   impl_->append_out(&out);
   return out;
+}
+
+bool Http3TlsClient::datagram_enabled() const noexcept {
+  return impl_ && impl_->http3 && impl_->http3->datagram_enabled();
+}
+
+Result<std::vector<std::string>> Http3TlsClient::send_datagram(
+    std::uint64_t stream_id, std::string_view payload, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto sent = impl_->http3->send_datagram(stream_id, payload);
+  if (!sent) return sent.error();
+  std::vector<std::string> out = std::move(sent).take();
+  impl_->append_out(&out);
+  return out;
+}
+
+Result<std::vector<Http3Datagram>> Http3TlsClient::take_datagrams() {
+  if (!impl_ || !impl_->http3) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  }
+  return impl_->http3->take_datagrams();
 }
 
 Result<std::uint64_t> Http3TlsClient::submit_connect(
@@ -557,6 +608,8 @@ Result<std::vector<std::string>> Http3TlsServer::receive(
   if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
   auto out = impl_->tls.receive(datagram, now_ms, ecn);
   if (!out) return out.error();
+  auto absorbed = impl_->absorb_datagrams();
+  if (!absorbed) return absorbed.error();
   auto synced = impl_->sync(now_ms);
   if (!synced) return synced.error();
   impl_->append_out(&out.value());
@@ -571,6 +624,31 @@ Result<std::vector<std::string>> Http3TlsServer::retransmit(std::int64_t now_ms)
   if (!synced) return synced.error();
   impl_->append_out(&out.value());
   return std::move(out).take();
+}
+
+bool Http3TlsServer::datagram_enabled() const noexcept {
+  return impl_ && impl_->http3 && impl_->http3->datagram_enabled();
+}
+
+Result<std::vector<std::string>> Http3TlsServer::send_datagram(
+    std::uint64_t stream_id, std::string_view payload, std::int64_t now_ms) {
+  if (!impl_) return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  auto synced = impl_->sync(now_ms);
+  if (!synced) return synced.error();
+  auto ready = Http3TlsStreamBridge::require_http3(impl_->http3.get());
+  if (!ready) return ready.error();
+  auto sent = impl_->http3->send_datagram(stream_id, payload);
+  if (!sent) return sent.error();
+  std::vector<std::string> out = std::move(sent).take();
+  impl_->append_out(&out);
+  return out;
+}
+
+Result<std::vector<Http3Datagram>> Http3TlsServer::take_datagrams() {
+  if (!impl_ || !impl_->http3) {
+    return Error(ErrorCode::kInvalidState, "HTTP/3 over TLS: no session");
+  }
+  return impl_->http3->take_datagrams();
 }
 
 Result<std::vector<std::string>> Http3TlsServer::submit_response(

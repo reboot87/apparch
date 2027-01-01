@@ -74,6 +74,14 @@ class Http3TlsClient final {
   foundation::Result<std::vector<std::string>> submit(
       const Http3Request& request, std::int64_t now_ms = -1);
 
+  // RFC 9297 HTTP Datagrams over QUIC DATAGRAM frames (requires
+  // Http3SessionOptions::enable_datagram and peer SETTINGS_H3_DATAGRAM=1).
+  bool datagram_enabled() const noexcept;
+  foundation::Result<std::vector<std::string>> send_datagram(
+      std::uint64_t stream_id, std::string_view payload,
+      std::int64_t now_ms = -1);
+  foundation::Result<std::vector<Http3Datagram>> take_datagrams();
+
   // Sends an HTTP/3 request in 0-RTT using a resumption ticket that advertised
   // early data (transport().resumption_session() must be populated before
   // start()). Starts the handshake if needed and returns the 0-RTT stream ID
@@ -200,6 +208,13 @@ class Http3TlsServer final {
       std::string_view datagram = {}, std::int64_t now_ms = -1,
       QuicEcnCodepoint ecn = QuicEcnCodepoint::kNotEct);
   foundation::Result<std::vector<std::string>> retransmit(std::int64_t now_ms);
+
+  // RFC 9297 HTTP Datagrams over QUIC DATAGRAM frames.
+  bool datagram_enabled() const noexcept;
+  foundation::Result<std::vector<std::string>> send_datagram(
+      std::uint64_t stream_id, std::string_view payload,
+      std::int64_t now_ms = -1);
+  foundation::Result<std::vector<Http3Datagram>> take_datagrams();
 
   foundation::Result<std::vector<std::string>> submit_response(
       std::uint64_t stream_id, int status, std::string_view body = {},

@@ -15,6 +15,7 @@
 namespace {
 
 using apparch::platform::HpackHeader;
+using apparch::platform::Http3Datagram;
 using apparch::platform::Http3Frame;
 using apparch::platform::Http3FrameType;
 using apparch::platform::Http3PushResponse;
@@ -31,9 +32,11 @@ using apparch::platform::QuicFrameType;
 using apparch::platform::QuicHeader;
 using apparch::platform::QuicKeys;
 using apparch::platform::kHttp3ControlStreamType;
+using apparch::platform::kHttp3DatagramError;
 using apparch::platform::kHttp3NoError;
 using apparch::platform::kHttp3RequestCancelled;
 using apparch::platform::kHttp3SettingEnableConnectProtocol;
+using apparch::platform::kHttp3SettingH3Datagram;
 using apparch::platform::kHttp3SettingMaxFieldSectionSize;
 using apparch::platform::kHttp3SettingQpackBlockedStreams;
 using apparch::platform::kHttp3SettingQpackMaxTableCapacity;
@@ -71,6 +74,7 @@ using apparch::platform::quic_packet_number_length;
 using apparch::platform::quic_protect_packet;
 using apparch::platform::quic_unprotect;
 using apparch::platform::http3_decode_frame;
+using apparch::platform::http3_decode_datagram;
 using apparch::platform::http3_decode_frames;
 using apparch::platform::http3_decode_settings;
 using apparch::platform::http3_decode_cancel_push;
@@ -2754,4 +2758,167 @@ APPARCH_TEST_CASE("HTTP/3 client graceful drain timeout closes stalled request")
   APPARCH_CHECK(client.value().shutdown_timed_out());
   APPARCH_CHECK_EQ(client.value().shutdown_close_error_code(),
                    std::uint64_t(kHttp3RequestCancelled));
+}
+
+APPARCH_TEST_CASE("HTTP/3 DATAGRAM RFC 9297 codec and SETTINGS validation") {
+  // Quarter Stream ID = client bidi stream ID / 4; max legal value 2^60-1.
+  Http3Datagram d;
+  d.quarter_stream_id = 17U;
+  d.payload = "hello datagram";
+  auto encoded = http3_encode_datagram(d);
+  APPARCH_CHECK(encoded.ok());
+  if (encoded.ok()) {
+    auto decoded = http3_decode_datagram(encoded.value());
+    APPARCH_CHECK(decoded.ok());
+    if (decoded.ok()) {
+      APPARCH_CHECK_EQ(decoded.value().quarter_stream_id, 17U);
+      APPARCH_CHECK_EQ(decoded.value().payload, std::string("hello datagram"));
+    }
+  }
+
+  Http3Datagram max_d;
+  max_d.quarter_stream_id = (1ULL << 60) - 1ULL;
+  auto max_enc = http3_encode_datagram(max_d);
+  APPARCH_CHECK(max_enc.ok());
+  if (max_enc.ok()) {
+    auto max_dec = http3_decode_datagram(max_enc.value());
+    APPARCH_CHECK(max_dec.ok() && max_dec.value().quarter_stream_id ==
+                                      max_d.quarter_stream_id);
+  }
+
+  max_d.quarter_stream_id = 1ULL << 60;
+  APPARCH_CHECK(!http3_encode_datagram(max_d).ok());
+  APPARCH_CHECK(!http3_decode_datagram("").ok());
+  APPARCH_CHECK(!http3_decode_datagram(quic_encode_varint(1ULL << 60).value())
+                     .ok());
+  APPARCH_CHECK_EQ(kHttp3SettingH3Datagram, kHttp3DatagramError);
+  APPARCH_CHECK(!http3_decode_settings(
+                     http3_encode_settings({{kHttp3SettingH3Datagram, 2U}})
+                         .value())
+                     .ok());
+  APPARCH_CHECK(http3_decode_settings(
+                    http3_encode_settings({{kHttp3SettingH3Datagram, 1U}})
+                        .value())
+                    .ok());
+}
+
+APPARCH_TEST_CASE("HTTP/3 DATAGRAM negotiation and bidirectional exchange") {
+  const QuicKeys keys_c2s = make_keys(1);
+  const QuicKeys keys_s2c = make_keys(40);
+  auto client_qopts = make_peer_options(true, keys_c2s, keys_s2c);
+  auto server_qopts = make_peer_options(false, keys_c2s, keys_s2c);
+  client_qopts.max_datagram_frame_size = client_qopts.peer_max_datagram_frame_size =
+      1200U;
+  server_qopts.max_datagram_frame_size = server_qopts.peer_max_datagram_frame_size =
+      1200U;
+
+  Http3SessionOptions sopts;
+  sopts.enable_datagram = true;
+  sopts.enable_connect_protocol = true;
+  Http3SessionOptions copts;
+  copts.enable_datagram = true;
+  auto server =
+      Http3ServerSession::create(create_quic_or_throw(server_qopts), sopts);
+  auto client = Http3Session::create(create_quic_or_throw(client_qopts), copts);
+  APPARCH_CHECK(server.ok() && client.ok());
+  if (!server.ok() || !client.ok()) return;
+
+  auto deliver = [](auto& dst,
+                    const apparch::foundation::Result<std::vector<std::string>>& out,
+                    std::int64_t now) {
+    if (!out.ok()) return false;
+    for (const auto& p : out.value()) {
+      if (!dst.receive_packet(p, now).ok()) return false;
+    }
+    return true;
+  };
+  auto pump = [&](int rounds, std::int64_t start_ms) {
+    std::int64_t now = start_ms;
+    for (int i = 0; i < rounds; ++i) {
+      if (!deliver(server.value(), client.value().drain(now), now)) return false;
+      if (!deliver(client.value(), server.value().drain(now), now)) return false;
+      now += 5;
+    }
+    return true;
+  };
+
+  APPARCH_CHECK(pump(3, 1000));
+  APPARCH_CHECK(client.value().datagram_enabled());
+  APPARCH_CHECK(server.value().datagram_enabled());
+  auto c_settings = client.value().take_peer_settings();
+  APPARCH_CHECK(c_settings.ok() && c_settings.value().has_value());
+  bool negotiated = false;
+  if (c_settings.ok() && c_settings.value().has_value()) {
+    for (const auto& kv : c_settings.value().value()) {
+      if (kv.first == kHttp3SettingH3Datagram && kv.second == 1U) {
+        negotiated = true;
+      }
+    }
+  }
+  APPARCH_CHECK(negotiated);
+
+  // No datagrams before the request stream exists.
+  APPARCH_CHECK(!client.value().send_datagram(0U, "early").ok());
+  APPARCH_CHECK(!client.value().send_datagram(2U, "uni").ok());
+
+  // RFC 9297: GET/POST streams end with FIN and have no datagram semantics;
+  // use an Extended CONNECT tunnel so both stream halves stay open.
+  auto opened = client.value().submit_connect("example.com:443", "websocket");
+  APPARCH_CHECK(opened.ok() && opened.value() == 0U);
+  APPARCH_CHECK(pump(3, 1020));
+  APPARCH_CHECK(server.value().pending_request_streams().size() == 1U);
+  auto accept = server.value().submit_response(0U, 200);
+  APPARCH_CHECK(deliver(client.value(), accept, 1022));
+  APPARCH_CHECK(client.value().connect_closed(0U) == false);
+  APPARCH_CHECK(server.value().connect_closed(0U) == false);
+
+  auto c2s = client.value().send_datagram(0U, "ping");
+  APPARCH_CHECK(c2s.ok() && !c2s.value().empty());
+  APPARCH_CHECK(deliver(server.value(), c2s, 1025));
+  auto s_rx = server.value().take_datagrams();
+  APPARCH_CHECK(s_rx.ok() && s_rx.value().size() == 1U);
+  if (s_rx.ok() && s_rx.value().size() == 1U) {
+    APPARCH_CHECK_EQ(s_rx.value()[0].quarter_stream_id, 0U);
+    APPARCH_CHECK_EQ(s_rx.value()[0].payload, std::string("ping"));
+  }
+
+  auto s2c = server.value().send_datagram(0U, "pong");
+  APPARCH_CHECK(s2c.ok() && !s2c.value().empty());
+  APPARCH_CHECK(deliver(client.value(), s2c, 1030));
+  auto c_rx = client.value().take_datagrams();
+  APPARCH_CHECK(c_rx.ok() && c_rx.value().size() == 1U);
+  if (c_rx.ok() && c_rx.value().size() == 1U) {
+    APPARCH_CHECK_EQ(c_rx.value()[0].quarter_stream_id, 0U);
+    APPARCH_CHECK_EQ(c_rx.value()[0].payload, std::string("pong"));
+  }
+
+  // Malformed datagram (truncated Quarter Stream ID) is rejected.
+  APPARCH_CHECK(!server.value().receive_datagram("").ok());
+  APPARCH_CHECK(!server.value().receive_datagram(
+                      quic_encode_varint(1ULL << 60).value())
+                     .ok());
+
+  // RFC 9297 section 2.1: datagrams arriving after the receive side closed
+  // are silently dropped.
+  auto c_fin = client.value().finish_connect(0U);
+  APPARCH_CHECK(deliver(server.value(), c_fin, 1040));
+  APPARCH_CHECK(server.value().connect_closed(0U));
+  auto dropped = server.value().receive_datagram(
+      http3_encode_datagram(Http3Datagram{0U, "late"}).value());
+  APPARCH_CHECK(dropped.ok() && dropped.value() == 0U);
+  auto s_late = server.value().take_datagrams();
+  APPARCH_CHECK(s_late.ok() && s_late.value().empty());
+
+  // Datagrams on a request without negotiated semantics are refused.
+  Http3SessionOptions disabled_opts;
+  auto no_dgram =
+      Http3ServerSession::create(create_quic_or_throw(server_qopts),
+                                 disabled_opts);
+  APPARCH_CHECK(no_dgram.ok());
+  if (no_dgram.ok()) {
+    APPARCH_CHECK(!no_dgram.value().datagram_enabled());
+    auto bad = no_dgram.value().receive_datagram(
+        http3_encode_datagram(Http3Datagram{0U, "x"}).value());
+    APPARCH_CHECK(!bad.ok());
+  }
 }
