@@ -268,6 +268,10 @@ struct FakeTurnState {
   std::atomic<bool> done{false};
   std::atomic<bool> transaction_id_reused{false};
   std::atomic<int> refresh_count{0};
+  std::atomic<int> allocate_count{0};
+  std::atomic<int> create_permission_count{0};
+  std::atomic<std::uint32_t> allocate_lifetime_seconds{600U};
+  std::atomic<std::uint32_t> refresh_lifetime_seconds{300U};
   std::atomic<int> peer_family{0};
   std::atomic<int> peer_length{0};
   std::array<std::uint8_t, 16> peer_first_bytes{};  // de-XORed IPv6 prefix
@@ -474,11 +478,14 @@ void serve_turn(SocketLike& socket, FakeTurnState& state) {
       std::vector<std::uint8_t> response = message(kAllocateSuccess, txid);
       append_attribute(&response, kAttrXorRelayedAddress,
                        xor_address({"198.51.100.10", 50001U}, txid));
-      append_attribute(&response, kAttrLifetime, lifetime_attribute(600U));
+      append_attribute(
+          &response, kAttrLifetime,
+          lifetime_attribute(state.allocate_lifetime_seconds.load()));
       append_attribute(&response, kAttrRealm, kRealm);
       append_attribute(&response, kAttrNonce, nonce);
       sign(&response, key);
       send_message(socket, from, response);
+      state.allocate_count.fetch_add(1);
       continue;
     }
 
@@ -497,6 +504,7 @@ void serve_turn(SocketLike& socket, FakeTurnState& state) {
           message(kCreatePermissionSuccess, txid);
       sign(&response, key);
       send_message(socket, from, response);
+      state.create_permission_count.fetch_add(1);
       continue;
     }
 
@@ -545,7 +553,9 @@ void serve_turn(SocketLike& socket, FakeTurnState& state) {
         continue;
       }
       std::vector<std::uint8_t> response = message(kRefreshSuccess, txid);
-      append_attribute(&response, kAttrLifetime, lifetime_attribute(300U));
+      append_attribute(
+          &response, kAttrLifetime,
+          lifetime_attribute(state.refresh_lifetime_seconds.load()));
       sign(&response, key);
       send_message(socket, from, response);
       continue;
@@ -1292,6 +1302,80 @@ APPARCH_TEST_CASE("TURN client renews an allocation near expiry") {
     const int before = state.refresh_count.load();
     APPARCH_CHECK(manual_session.send_to({"203.0.113.6", 5000U}, "x").ok());
     APPARCH_CHECK_EQ(state.refresh_count.load(), before);
+  }
+}
+
+APPARCH_TEST_CASE("TURN caller-driven step refreshes and rebuilds an expired allocation") {
+  auto created = UdpSocket::bind({"127.0.0.1", 0U});
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  auto server_socket = std::move(created).take();
+  Endpoint server{"127.0.0.1", server_socket->port()};
+  FakeTurnState state;
+  state.allocate_lifetime_seconds.store(10U);
+  std::thread server_thread([&] { serve_turn(*server_socket, state); });
+  ServerGuard guard{state, server_thread};
+
+  TurnOptions options;
+  options.username = kUsername;
+  options.password = kPassword;
+  options.timeout_ms = 1000;
+  options.lifetime_seconds = 600;
+  options.auto_refresh_margin_seconds = 1;
+  auto allocated = TurnSession::allocate(server, options);
+  APPARCH_CHECK(allocated.ok());
+  if (!allocated.ok()) return;
+  TurnSession session = std::move(allocated).take();
+  const std::int64_t first_expiry = session.allocation().expires_at_ms;
+  APPARCH_CHECK_EQ(session.next_refresh_due_ms(), first_expiry - 1000);
+  APPARCH_CHECK_EQ(state.allocate_count.load(), 1);
+
+  // Before the margin: step() is a no-op.
+  APPARCH_CHECK(session.step(first_expiry - 5000).ok());
+  APPARCH_CHECK_EQ(state.refresh_count.load(), 0);
+
+  // Inside the margin: step() sends Refresh and extends from the injected clock.
+  const std::int64_t inside = first_expiry - 500;
+  APPARCH_CHECK(session.step(inside).ok());
+  APPARCH_CHECK_EQ(state.refresh_count.load(), 1);
+  APPARCH_CHECK_EQ(session.allocation().expires_at_ms, inside + 600000);
+
+  // Permissions and channel bindings live on the old allocation and must be
+  // recreated after an expiry-driven rebuild.
+  const Endpoint peer{"203.0.113.5", 5000U};
+  APPARCH_CHECK(session.allow_peer(peer).ok());
+  APPARCH_CHECK_EQ(state.create_permission_count.load(), 1);
+  APPARCH_CHECK(session.send_channel(peer, "chan").ok());
+  APPARCH_CHECK_EQ(state.allocate_count.load(), 1);
+
+  const std::int64_t after_expiry = session.allocation().expires_at_ms + 1;
+  APPARCH_CHECK(session.step(after_expiry).ok());
+  APPARCH_CHECK_EQ(state.allocate_count.load(), 2);
+  APPARCH_CHECK(session.allocation().expires_at_ms > after_expiry);
+  APPARCH_CHECK(session.allow_peer(peer).ok());
+  APPARCH_CHECK_EQ(state.create_permission_count.load(), 2);
+  APPARCH_CHECK(session.send_channel(peer, "chan2").ok());
+  APPARCH_CHECK_EQ(state.allocate_count.load(), 2);
+
+  // Disabled auto refresh: step() never renews or rebuilds automatically and
+  // reports an expired allocation as kInvalidState.
+  TurnOptions manual = options;
+  manual.auto_refresh_margin_seconds = 0;
+  auto second = TurnSession::allocate(server, manual);
+  APPARCH_CHECK(second.ok());
+  if (second.ok()) {
+    TurnSession manual_session = std::move(second).take();
+    const std::int64_t expiry = manual_session.allocation().expires_at_ms;
+    APPARCH_CHECK_EQ(manual_session.next_refresh_due_ms(), expiry);
+    const int refreshes_before = state.refresh_count.load();
+    APPARCH_CHECK(manual_session.step(expiry - 1).ok());
+    APPARCH_CHECK_EQ(state.refresh_count.load(), refreshes_before);
+    auto expired = manual_session.step(expiry + 1);
+    APPARCH_CHECK(!expired.ok());
+    if (!expired.ok()) {
+      APPARCH_CHECK(expired.error().is(
+          apparch::foundation::ErrorCode::kInvalidState));
+    }
   }
 }
 

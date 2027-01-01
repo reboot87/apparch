@@ -1005,8 +1005,8 @@ TurnSession::~TurnSession() = default;
 TurnSession::TurnSession(TurnSession&&) noexcept = default;
 TurnSession& TurnSession::operator=(TurnSession&&) noexcept = default;
 
-Result<TurnSession> TurnSession::allocate(const Endpoint& server,
-                                          const TurnOptions& options) {
+Result<std::unique_ptr<TurnSession::Impl>> TurnSession::allocate_impl(
+    const Endpoint& server, const TurnOptions& options, std::int64_t base_ms) {
   if (options.username.empty() || options.password.empty()) {
     return invalid_error(__func__, "TURN username and password are required");
   }
@@ -1144,21 +1144,30 @@ Result<TurnSession> TurnSession::allocate(const Endpoint& server,
     return format_error(__func__, "TURN Allocate response lacks a lifetime");
   }
 
-  TurnSession session;
-  session.impl_ = std::make_unique<Impl>();
-  session.impl_->transport = std::move(transport);
-  session.impl_->options = effective;
-  session.impl_->realm = realm;
-  session.impl_->nonce = nonce;
-  session.impl_->key = key;
-  session.impl_->allocation.server = server_endpoint;
-  session.impl_->allocation.relayed = decode_stun_address(
+  auto impl = std::make_unique<Impl>();
+  impl->transport = std::move(transport);
+  impl->options = effective;
+  impl->realm = realm;
+  impl->nonce = nonce;
+  impl->key = key;
+  impl->allocation.server = server_endpoint;
+  impl->allocation.relayed = decode_stun_address(
       reinterpret_cast<const std::uint8_t*>(relayed.data()), true,
       response.value().data.data() + 8U);
-  session.impl_->allocation.username = effective.username;
-  session.impl_->allocation.relay_transport = effective.relay_transport;
-  session.impl_->allocation.expires_at_ms =
-      now_ms() + std::min<std::int64_t>(lifetime, 86400) * 1000;
+  impl->allocation.username = effective.username;
+  impl->allocation.relay_transport = effective.relay_transport;
+  impl->allocation.expires_at_ms =
+      (base_ms > 0 ? base_ms : now_ms()) +
+      std::min<std::int64_t>(lifetime, 86400) * 1000;
+  return impl;
+}
+
+Result<TurnSession> TurnSession::allocate(const Endpoint& server,
+                                          const TurnOptions& options) {
+  auto impl = allocate_impl(server, options);
+  if (!impl) return impl.error();
+  TurnSession session;
+  session.impl_ = std::move(impl).take();
   return session;
 }
 
@@ -1287,6 +1296,8 @@ Result<void> TurnSession::send_channel(const Endpoint& peer,
   if (impl_->allocation.relay_transport != TurnRelayTransport::kUdp) {
     return invalid_error(__func__, "ChannelData requires a UDP allocation");
   }
+  auto refreshed = ensure_fresh();
+  if (!refreshed) return refreshed.error();
   if (payload.size() > 0xFFFFU) {
     return invalid_error(__func__, "ChannelData payload exceeds 65535 bytes");
   }
@@ -1376,6 +1387,11 @@ Result<std::optional<TurnData>> TurnSession::receive(int timeout_ms) {
 }
 
 Result<void> TurnSession::refresh(std::int64_t lifetime_seconds) {
+  return refresh_impl(lifetime_seconds, now_ms());
+}
+
+Result<void> TurnSession::refresh_impl(std::int64_t lifetime_seconds,
+                                       std::int64_t base_ms) {
   if (!impl_ || !impl_->transport || !impl_->transport->open()) {
     return invalid_error(__func__, "TURN session is not open");
   }
@@ -1400,8 +1416,17 @@ Result<void> TurnSession::refresh(std::int64_t lifetime_seconds) {
   }
   if (lifetime_seconds > 0) {
     impl_->allocation.expires_at_ms =
-        now_ms() + std::min<std::int64_t>(lifetime_seconds, 86400) * 1000;
+        base_ms + std::min<std::int64_t>(lifetime_seconds, 86400) * 1000;
   }
+  return {};
+}
+
+Result<void> TurnSession::reallocate(std::int64_t base_ms) {
+  if (!impl_) return invalid_error(__func__, "TURN session is not open");
+  auto reopened =
+      allocate_impl(impl_->allocation.server, impl_->options, base_ms);
+  if (!reopened) return reopened.error();
+  impl_ = std::move(reopened).take();
   return {};
 }
 
@@ -1411,10 +1436,35 @@ Result<void> TurnSession::ensure_fresh() {
   }
   const std::int64_t margin = impl_->options.auto_refresh_margin_seconds;
   if (margin <= 0) return {};
+  const std::int64_t current = now_ms();
   const std::int64_t remaining =
-      impl_->allocation.expires_at_ms - now_ms();
+      impl_->allocation.expires_at_ms - current;
   if (remaining > margin * 1000) return {};
-  return refresh(impl_->options.lifetime_seconds);
+  if (remaining <= 0) return reallocate(current);
+  return refresh_impl(impl_->options.lifetime_seconds, current);
+}
+
+Result<void> TurnSession::step(std::int64_t at_ms) {
+  if (!impl_) return invalid_error(__func__, "TURN session is not open");
+  if (at_ms <= 0) at_ms = now_ms();
+  if (at_ms >= impl_->allocation.expires_at_ms) {
+    if (impl_->options.auto_refresh_margin_seconds <= 0) {
+      return Error(ErrorCode::kInvalidState,
+                   "TURN step: allocation has expired");
+    }
+    return reallocate(at_ms);
+  }
+  const std::int64_t margin = impl_->options.auto_refresh_margin_seconds;
+  if (margin <= 0) return {};
+  if (impl_->allocation.expires_at_ms - at_ms > margin * 1000) return {};
+  return refresh_impl(impl_->options.lifetime_seconds, at_ms);
+}
+
+std::int64_t TurnSession::next_refresh_due_ms() const {
+  if (!impl_) return 0;
+  const std::int64_t margin = impl_->options.auto_refresh_margin_seconds;
+  if (margin <= 0) return impl_->allocation.expires_at_ms;
+  return impl_->allocation.expires_at_ms - margin * 1000;
 }
 
 Result<std::unique_ptr<ByteChannel>> TurnSession::bind_tcp_connection(

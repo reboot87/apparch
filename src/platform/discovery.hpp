@@ -100,12 +100,15 @@ struct TurnTcpConnection {
 // length and ChannelData is padded to a multiple of four bytes as required by
 // RFC 8656 §12.5. Send Indications are unauthenticated by design, so peers
 // must secure application payloads themselves. Automatic renewal is
-// opportunistic (checked on each operation, no background thread). TCP relay
-// uses Connect / ConnectionBind / ConnectionAttempt over a separate data
+// opportunistic (checked on each operation and via caller-driven step(), no
+// background thread); when an allocation has already expired and automatic
+// renewal is enabled, the session transparently allocates a new one on the
+// same server/options (permissions and channel bindings reset with it). TCP
+// relay uses Connect / ConnectionBind / ConnectionAttempt over a separate data
 // connection per peer and requires a TCP or TLS control connection; incoming
-// connections require a CreatePermission for the peer IP. Automatic
-// expiry-driven re-allocation and unsolicited ConnectionAttempt demultiplexing
-// alongside UDP relay traffic are not implemented.
+// connections require a CreatePermission for the peer IP. Unsolicited
+// ConnectionAttempt demultiplexing alongside UDP relay traffic is not
+// implemented.
 class TurnSession final {
  public:
   ~TurnSession();
@@ -133,6 +136,18 @@ class TurnSession final {
   foundation::Result<std::optional<TurnData>> receive(int timeout_ms);
   foundation::Result<void> refresh(std::int64_t lifetime_seconds);
 
+  // Caller-driven maintenance without a background thread. step(now_ms)
+  // refreshes once less than auto_refresh_margin_seconds remain; if now_ms is
+  // at or past the allocation expiry and auto refresh is enabled (margin > 0),
+  // it performs a fresh Allocate on the same server/options and resets
+  // permissions and channel bindings. With auto refresh disabled (margin == 0)
+  // an expired allocation returns kInvalidState; refresh() stays manual.
+  // next_refresh_due_ms() returns the steady-clock deadline for the next
+  // step() call (margin start, or expiry when auto refresh is disabled), or 0
+  // when there is no allocation.
+  foundation::Result<void> step(std::int64_t now_ms);
+  std::int64_t next_refresh_due_ms() const;
+
   // RFC 6062 TCP relay, valid only for TCP allocations. connect_tcp() sends
   // Connect on the control connection and binds a fresh client data connection
   // with ConnectionBind; the returned channel carries raw application bytes.
@@ -144,14 +159,23 @@ class TurnSession final {
       int timeout_ms);
 
  private:
+  struct Impl;
   TurnSession();
-  // Refreshes the allocation if it is within the configured margin of expiry.
+  // Builds a fresh session state and performs Allocate on `server`. base_ms
+  // overrides the steady clock used for the expiry deadline (0 = real clock).
+  static foundation::Result<std::unique_ptr<Impl>> allocate_impl(
+      const Endpoint& server, const TurnOptions& options,
+      std::int64_t base_ms = 0);
+  // Refreshes the allocation if it is within the configured margin of expiry,
+  // or re-allocates it when already expired (auto refresh enabled only).
   foundation::Result<void> ensure_fresh();
+  foundation::Result<void> refresh_impl(std::int64_t lifetime_seconds,
+                                        std::int64_t base_ms);
+  foundation::Result<void> reallocate(std::int64_t base_ms);
   // Opens a new client data connection and completes the ConnectionBind
   // handshake for `connection_id`.
   foundation::Result<std::unique_ptr<ByteChannel>> bind_tcp_connection(
       std::uint32_t connection_id, const char* function);
-  struct Impl;
   std::unique_ptr<Impl> impl_;
 };
 
