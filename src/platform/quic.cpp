@@ -296,6 +296,22 @@ Result<std::string> quic_encode_frame(const QuicFrame& frame) {
     append_varint(out, frame.sequence_number);
     return out;
   }
+  if (type == static_cast<std::uint64_t>(QuicFrameType::kAckFrequency)) {
+    constexpr std::uint64_t kMaxVarint = (1ULL << 62) - 1U;
+    if (frame.sequence_number > kMaxVarint ||
+        frame.ack_eliciting_threshold > kMaxVarint ||
+        frame.max_ack_delay_us > kMaxVarint ||
+        frame.reordering_threshold > kMaxVarint) {
+      return Error(ErrorCode::kInvalidArgument,
+                   "QUIC: ACK_FREQUENCY fields exceed varint range");
+    }
+    append_varint(out, type);
+    append_varint(out, frame.sequence_number);
+    append_varint(out, frame.ack_eliciting_threshold);
+    append_varint(out, frame.max_ack_delay_us);
+    append_varint(out, frame.reordering_threshold);
+    return out;
+  }
   if (type == static_cast<std::uint64_t>(QuicFrameType::kDatagram) ||
       type == static_cast<std::uint64_t>(QuicFrameType::kDatagramNoLength)) {
     append_varint(out, type);
@@ -603,6 +619,24 @@ Result<std::vector<QuicFrame>> quic_decode_frames(std::string_view payload) {
       if (!seq) return seq.error();
       frame.sequence_number = seq.value().first;
       pos += seq.value().second;
+    } else if (frame.type ==
+               static_cast<std::uint64_t>(QuicFrameType::kAckFrequency)) {
+      auto seq = read_varint(payload, pos);
+      if (!seq) return seq.error();
+      frame.sequence_number = seq.value().first;
+      pos += seq.value().second;
+      auto threshold = read_varint(payload, pos);
+      if (!threshold) return threshold.error();
+      frame.ack_eliciting_threshold = threshold.value().first;
+      pos += threshold.value().second;
+      auto delay = read_varint(payload, pos);
+      if (!delay) return delay.error();
+      frame.max_ack_delay_us = delay.value().first;
+      pos += delay.value().second;
+      auto reorder = read_varint(payload, pos);
+      if (!reorder) return reorder.error();
+      frame.reordering_threshold = reorder.value().first;
+      pos += reorder.value().second;
     } else if (frame.type ==
                    static_cast<std::uint64_t>(QuicFrameType::kDatagram) ||
                frame.type ==
@@ -1034,6 +1068,21 @@ struct QuicConnection::Impl {
   bool handshake_done_received = false;
   // RFC 9000 section 14.3 / RFC 8899 DPLPMTUD state.
   PmtudState pmtud;
+  // draft-ietf-quic-ack-frequency state: peer request applied to our ACK
+  // generation plus our own monotonically increasing send sequence number.
+  struct AckFrequencyState {
+    bool received = false;
+    std::uint64_t sequence_number = 0;
+    std::uint64_t ack_eliciting_threshold = 0;
+    std::uint64_t max_ack_delay_us = 0;
+    std::uint64_t reordering_threshold = 0;
+  };
+  AckFrequencyState peer_ack_frequency;
+  std::uint64_t next_ack_frequency_seq = 0U;
+  std::uint64_t ack_eliciting_since_ack = 0U;
+  std::int64_t first_ack_eliciting_rx_ms = 0;
+  bool ack_eliciting_rx_since_ack = false;
+  bool ack_reorder_immediate = false;
 
   // RFC 9001 section 6 key update state.
   bool ku_enabled = false;
@@ -1549,6 +1598,17 @@ struct QuicConnection::Impl {
 
   std::int64_t effective_now(std::int64_t now_ms) const {
     return now_ms < 0 ? steady_ms() : now_ms;
+  }
+
+  bool ack_due(std::int64_t ts) const {
+    if (!peer_ack_frequency.received) return true;
+    if (!ack_eliciting_rx_since_ack) return true;
+    const auto& freq = peer_ack_frequency;
+    if (ack_reorder_immediate && freq.reordering_threshold > 0U) return true;
+    if (ack_eliciting_since_ack > freq.ack_eliciting_threshold) return true;
+    const std::int64_t elapsed_us =
+        std::max<std::int64_t>(0, ts - first_ack_eliciting_rx_ms) * 1000;
+    return elapsed_us >= static_cast<std::int64_t>(freq.max_ack_delay_us);
   }
 
   std::int64_t compute_pto_ms() const {
@@ -2805,6 +2865,27 @@ struct QuicConnection::Impl {
       handshake_done_received = true;
       return {};
     }
+    if (frame.type ==
+        static_cast<std::uint64_t>(QuicFrameType::kAckFrequency)) {
+      // draft-ietf-quic-ack-frequency: ignore obsolete/duplicate sequence
+      // numbers; values >= 2^14 ms are invalid (PROTOCOL_VIOLATION).
+      if (!peer_ack_frequency.received ||
+          frame.sequence_number > peer_ack_frequency.sequence_number) {
+        if (frame.max_ack_delay_us >= (1ULL << 14) * 1000ULL) {
+          return Error(
+              ErrorCode::kFormat,
+              "QUIC: PROTOCOL_VIOLATION (ACK_FREQUENCY max_ack_delay)");
+        }
+        peer_ack_frequency.received = true;
+        peer_ack_frequency.sequence_number = frame.sequence_number;
+        peer_ack_frequency.ack_eliciting_threshold =
+            frame.ack_eliciting_threshold;
+        peer_ack_frequency.max_ack_delay_us = frame.max_ack_delay_us;
+        peer_ack_frequency.reordering_threshold =
+            frame.reordering_threshold;
+      }
+      return {};
+    }
     if (frame.type == kNewToken) {
       if (frame.data.size() > 2048U) {
         return Error(ErrorCode::kFormat, "QUIC: NEW_TOKEN frame too large");
@@ -4039,7 +4120,21 @@ Result<std::size_t> QuicConnection::receive_packet_on_path(
     }
     if (ack_eliciting) {
       if (path_id == 0U) {
-        s.pending_ack_pns[decoded.value().packet_number] = ts;
+        const std::uint64_t pn = decoded.value().packet_number;
+        s.pending_ack_pns[pn] = ts;
+        ++s.ack_eliciting_since_ack;
+        if (!s.ack_eliciting_rx_since_ack) {
+          s.first_ack_eliciting_rx_ms = ts;
+        }
+        s.ack_eliciting_rx_since_ack = true;
+        if (pn < s.largest_received_pn) {
+          const bool immediate =
+              !s.peer_ack_frequency.received ||
+              (s.peer_ack_frequency.reordering_threshold > 0U &&
+               s.largest_received_pn - pn >=
+                   s.peer_ack_frequency.reordering_threshold);
+          if (immediate) s.ack_reorder_immediate = true;
+        }
       }
       if (s.multipath_enabled) {
         auto* p = s.find_path(path_id);
@@ -4107,6 +4202,10 @@ Result<std::optional<std::string>> QuicConnection::take_ack(
     return std::optional<std::string>{};
   }
   auto& s = *impl_;
+  const std::int64_t send_ts = s.effective_now(now_ms);
+  if (!s.ack_due(send_ts)) {
+    return std::optional<std::string>{};
+  }
   std::uint64_t largest = 0U;
   std::uint64_t smallest = std::numeric_limits<std::uint64_t>::max();
   std::int64_t largest_rx_ms = 0;
@@ -4120,10 +4219,12 @@ Result<std::optional<std::string>> QuicConnection::take_ack(
     smallest = std::min(smallest, entry.first);
   }
   s.pending_ack_pns.clear();
+  s.ack_eliciting_since_ack = 0U;
+  s.ack_eliciting_rx_since_ack = false;
+  s.ack_reorder_immediate = false;
   // RFC 9000 section 19.3: ACK Delay is the time between receiving the
   // largest acknowledged packet and sending the ACK, in units of
   // 2^ack_delay_exponent microseconds.
-  const std::int64_t send_ts = s.effective_now(now_ms);
   const std::uint64_t delay_ms = static_cast<std::uint64_t>(
       std::min<std::int64_t>(std::max<std::int64_t>(0, send_ts - largest_rx_ms),
                              std::int64_t{1} << 40));
@@ -4841,6 +4942,58 @@ QuicPmtudStats QuicConnection::pmtud_stats() const noexcept {
   stats.probes_acked = s.pmtud.probes_acked;
   stats.probes_lost = s.pmtud.probes_lost;
   return stats;
+}
+
+Result<std::string> QuicConnection::send_ack_frequency(
+    std::uint64_t ack_eliciting_threshold, std::uint64_t max_ack_delay_us,
+    std::uint64_t reordering_threshold, std::int64_t now_ms) {
+  if (!impl_ || impl_->is_closed) {
+    return Error(ErrorCode::kInvalidState, "QUIC: connection is closed");
+  }
+  auto& s = *impl_;
+  constexpr std::uint64_t kMaxVarint = (1ULL << 62) - 1U;
+  if (max_ack_delay_us >= (1ULL << 14) * 1000ULL) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: ACK_FREQUENCY max_ack_delay_us must be < 2^14 ms");
+  }
+  if (ack_eliciting_threshold > kMaxVarint ||
+      reordering_threshold > kMaxVarint) {
+    return Error(ErrorCode::kInvalidArgument,
+                 "QUIC: ACK_FREQUENCY field exceeds varint range");
+  }
+  s.note_activity(now_ms);
+  const std::int64_t ts = s.send_timestamp(now_ms);
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kAckFrequency);
+  frame.sequence_number = s.next_ack_frequency_seq++;
+  frame.ack_eliciting_threshold = ack_eliciting_threshold;
+  frame.max_ack_delay_us = max_ack_delay_us;
+  frame.reordering_threshold = reordering_threshold;
+  auto emitted = s.emit_control_packet({frame}, ts);
+  if (!emitted) return emitted.error();
+  Impl::SentControl sent;
+  sent.packet_number = emitted.value().second;
+  sent.frames.push_back(frame);
+  sent.sent_at_ms = ts;
+  s.unacked_control.push_back(std::move(sent));
+  s.largest_sent_pn = std::max(s.largest_sent_pn, emitted.value().second);
+  return std::move(emitted.value().first);
+}
+
+std::uint64_t QuicConnection::next_ack_frequency_sequence() const noexcept {
+  return impl_ ? impl_->next_ack_frequency_seq : 0U;
+}
+
+QuicAckFrequencyState QuicConnection::peer_ack_frequency() const noexcept {
+  QuicAckFrequencyState state;
+  if (!impl_) return state;
+  const auto& peer = impl_->peer_ack_frequency;
+  state.received = peer.received;
+  state.sequence_number = peer.sequence_number;
+  state.ack_eliciting_threshold = peer.ack_eliciting_threshold;
+  state.max_ack_delay_us = peer.max_ack_delay_us;
+  state.reordering_threshold = peer.reordering_threshold;
+  return state;
 }
 
 QuicEcnCodepoint QuicConnection::outgoing_ecn_codepoint() const noexcept {

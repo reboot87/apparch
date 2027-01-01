@@ -3982,3 +3982,193 @@ APPARCH_TEST_CASE("QUIC DPLPMTUD is off by default and completes when capped") {
                      static_cast<std::size_t>(65527U));
   }
 }
+
+APPARCH_TEST_CASE("QUIC ACK_FREQUENCY frame codec roundtrip") {
+  QuicFrame frame;
+  frame.type = static_cast<std::uint64_t>(QuicFrameType::kAckFrequency);
+  frame.sequence_number = 3U;
+  frame.ack_eliciting_threshold = 4U;
+  frame.max_ack_delay_us = 12345U;
+  frame.reordering_threshold = 2U;
+  auto encoded = quic_encode_frame(frame);
+  APPARCH_CHECK(encoded.ok());
+  if (!encoded.ok()) return;
+  APPARCH_CHECK_EQ(encoded.value().substr(0U, 2U),
+                   std::string("\x40\xaf", 2U));
+  auto decoded = quic_decode_frames(encoded.value());
+  APPARCH_CHECK(decoded.ok());
+  if (!decoded.ok()) return;
+  APPARCH_CHECK_EQ(decoded.value().size(), static_cast<std::size_t>(1U));
+  const auto& out = decoded.value().front();
+  APPARCH_CHECK_EQ(out.type, frame.type);
+  APPARCH_CHECK_EQ(out.sequence_number, 3U);
+  APPARCH_CHECK_EQ(out.ack_eliciting_threshold, 4U);
+  APPARCH_CHECK_EQ(out.max_ack_delay_us, 12345U);
+  APPARCH_CHECK_EQ(out.reordering_threshold, 2U);
+
+  // Type-only frame (missing fields) is rejected.
+  APPARCH_CHECK(!quic_decode_frames(std::string("\x40\xaf", 2U)).ok());
+  // Out-of-range fields are rejected on encode.
+  frame.max_ack_delay_us = 1ULL << 62;
+  APPARCH_CHECK(!quic_encode_frame(frame).ok());
+}
+
+APPARCH_TEST_CASE("QUIC ACK_FREQUENCY throttles ACKs and ignores stale frames") {
+  const QuicKeys c2s = make_keys(11);
+  const QuicKeys s2c = make_keys(54);
+  auto co = make_peer_options(true, c2s, s2c);
+  auto so = make_peer_options(false, c2s, s2c);
+  auto client = QuicConnection::create(co);
+  auto server = QuicConnection::create(so);
+  APPARCH_CHECK(client.ok() && server.ok());
+  if (!client.ok() || !server.ok()) return;
+
+  // Before any frame: immediate ACK behaviour is preserved.
+  APPARCH_CHECK(!client.value().peer_ack_frequency().received);
+  auto hello = server.value().send_stream(0U, "hello", false, 1000);
+  APPARCH_CHECK(hello.ok());
+  for (const auto& pkt : hello.value()) {
+    APPARCH_CHECK(client.value().receive_packet(pkt, 1005).ok());
+  }
+  auto ack0 = client.value().take_ack(1006);
+  APPARCH_CHECK(ack0.ok() && ack0.value().has_value());
+  APPARCH_CHECK(
+      server.value().receive_packet(ack0.value().value(), 1010).ok());
+
+  // Server requests: ACK after >1 ack-eliciting packet, max 50ms delay,
+  // reordering threshold 1.
+  auto freq = server.value().send_ack_frequency(1U, 50000U, 1U, 1020);
+  APPARCH_CHECK(freq.ok());
+  APPARCH_CHECK_EQ(server.value().next_ack_frequency_sequence(),
+                   static_cast<std::uint64_t>(1U));
+  APPARCH_CHECK(client.value().receive_packet(freq.value(), 1025).ok());
+  auto applied = client.value().peer_ack_frequency();
+  APPARCH_CHECK(applied.received);
+  APPARCH_CHECK_EQ(applied.sequence_number, 0U);
+  APPARCH_CHECK_EQ(applied.ack_eliciting_threshold, 1U);
+  APPARCH_CHECK_EQ(applied.max_ack_delay_us, 50000U);
+  APPARCH_CHECK_EQ(applied.reordering_threshold, 1U);
+
+  // One ack-eliciting packet is not enough and only 5ms passed: no ACK yet.
+  auto throttled = client.value().take_ack(1030);
+  APPARCH_CHECK(throttled.ok());
+  APPARCH_CHECK(!throttled.value().has_value());
+  // After the 50ms max ACK delay the pending ACK is released.
+  auto delayed = client.value().take_ack(1080);
+  APPARCH_CHECK(delayed.ok() && delayed.value().has_value());
+  APPARCH_CHECK(server.value().receive_packet(delayed.value().value(), 1085).ok());
+
+  // Two ack-eliciting packets exceed threshold=1, so ACK immediately.
+  auto p1 = server.value().send_stream(0U, "a", false, 1100);
+  auto p2 = server.value().send_stream(0U, "b", false, 1101);
+  APPARCH_CHECK(p1.ok() && p2.ok());
+  APPARCH_CHECK(!p1.value().empty() && !p2.value().empty());
+  APPARCH_CHECK(client.value().receive_packet(p1.value().front(), 1102).ok());
+  APPARCH_CHECK(client.value().receive_packet(p2.value().front(), 1103).ok());
+  auto counted = client.value().take_ack(1104);
+  APPARCH_CHECK(counted.ok() && counted.value().has_value());
+  APPARCH_CHECK(server.value().receive_packet(counted.value().value(), 1108).ok());
+
+  // Newer sequence number with a high threshold: out-of-order delivery still
+  // triggers an immediate ACK because reordering_threshold is 1.
+  auto freq2 = server.value().send_ack_frequency(5U, 50000U, 1U, 1110);
+  APPARCH_CHECK(freq2.ok());
+  APPARCH_CHECK(client.value().receive_packet(freq2.value(), 1112).ok());
+  auto flush_freq2 = client.value().take_ack(1113);
+  APPARCH_CHECK(flush_freq2.ok() && !flush_freq2.value().has_value());
+  auto flush_freq2_late = client.value().take_ack(1200);
+  APPARCH_CHECK(flush_freq2_late.ok() && flush_freq2_late.value().has_value());
+  APPARCH_CHECK(server.value().receive_packet(flush_freq2_late.value().value(),
+                                              1205).ok());
+  auto q1 = server.value().send_stream(0U, "c", false, 1210);
+  auto q2 = server.value().send_stream(0U, "d", false, 1211);
+  APPARCH_CHECK(q1.ok() && q2.ok());
+  APPARCH_CHECK(!q1.value().empty() && !q2.value().empty());
+  // Deliver the higher packet number first, then the lower one (out of order).
+  APPARCH_CHECK(client.value().receive_packet(q2.value().front(), 1212).ok());
+  APPARCH_CHECK(client.value().receive_packet(q1.value().front(), 1213).ok());
+  auto reorder_ack = client.value().take_ack(1214);
+  APPARCH_CHECK(reorder_ack.ok() && reorder_ack.value().has_value());
+
+  // Stale sequence numbers are ignored: seq 3 arrives before seq 2.
+  auto freq3 = server.value().send_ack_frequency(3U, 40000U, 0U, 1220);
+  auto freq4 = server.value().send_ack_frequency(0U, 10000U, 0U, 1221);
+  APPARCH_CHECK(freq3.ok() && freq4.ok());
+  APPARCH_CHECK(client.value().receive_packet(freq4.value(), 1225).ok());
+  APPARCH_CHECK(client.value().receive_packet(freq3.value(), 1226).ok());
+  applied = client.value().peer_ack_frequency();
+  APPARCH_CHECK_EQ(applied.sequence_number, 3U);
+  APPARCH_CHECK_EQ(applied.ack_eliciting_threshold, 0U);
+  APPARCH_CHECK_EQ(applied.max_ack_delay_us, 10000U);
+  APPARCH_CHECK_EQ(applied.reordering_threshold, 0U);
+
+  // Sender-side validation: max_ack_delay must be below 2^14 ms.
+  auto invalid = server.value().send_ack_frequency(1U, 16384000U, 0U, 1230);
+  APPARCH_CHECK(!invalid.ok());
+  if (!invalid.ok()) {
+    APPARCH_CHECK(invalid.error().is(
+        apparch::foundation::ErrorCode::kInvalidArgument));
+  }
+}
+
+APPARCH_TEST_CASE("QUIC ACK_FREQUENCY retransmits until acknowledged") {
+  const QuicKeys c2s = make_keys(13);
+  const QuicKeys s2c = make_keys(56);
+  auto co = make_peer_options(true, c2s, s2c);
+  auto so = make_peer_options(false, c2s, s2c);
+  auto client = QuicConnection::create(co);
+  auto server = QuicConnection::create(so);
+  APPARCH_CHECK(client.ok() && server.ok());
+  if (!client.ok() || !server.ok()) return;
+
+  // threshold=0 / delay=0 keeps the client's ACK immediate for this test.
+  auto sent = server.value().send_ack_frequency(0U, 0U, 0U, 1000);
+  APPARCH_CHECK(sent.ok());
+  auto resent = server.value().retransmit(1000 + 10000);
+  APPARCH_CHECK(resent.ok());
+  APPARCH_CHECK_EQ(resent.value().size(), static_cast<std::size_t>(1U));
+  // Deliver the retransmission; the client ACKs it and the server stops
+  // retransmitting once acknowledged.
+  APPARCH_CHECK(client.value().receive_packet(resent.value().front(), 11010).ok());
+  auto ack = client.value().take_ack(11015);
+  APPARCH_CHECK(ack.ok() && ack.value().has_value());
+  if (!ack.ok() || !ack.value().has_value()) return;
+  APPARCH_CHECK(
+      server.value().receive_packet(ack.value().value(), 11020).ok());
+  auto quiet = server.value().retransmit(11020 + 10000);
+  APPARCH_CHECK(quiet.ok());
+  APPARCH_CHECK(quiet.value().empty());
+}
+
+APPARCH_TEST_CASE(
+    "QUIC ACK_FREQUENCY max delay starts at first packet since last ACK") {
+  const QuicKeys c2s = make_keys(15);
+  const QuicKeys s2c = make_keys(58);
+  auto co = make_peer_options(true, c2s, s2c);
+  auto so = make_peer_options(false, c2s, s2c);
+  auto client = QuicConnection::create(co);
+  auto server = QuicConnection::create(so);
+  APPARCH_CHECK(client.ok() && server.ok());
+  if (!client.ok() || !server.ok()) return;
+
+  // High threshold + 50ms max ACK delay, no reordering-triggered ACKs.
+  auto freq = server.value().send_ack_frequency(10U, 50000U, 0U, 1000);
+  APPARCH_CHECK(freq.ok());
+  APPARCH_CHECK(client.value().receive_packet(freq.value(), 1005).ok());
+  auto ack0 = client.value().take_ack(1055);
+  APPARCH_CHECK(ack0.ok() && ack0.value().has_value());
+  if (!ack0.ok() || !ack0.value().has_value()) return;
+  APPARCH_CHECK(
+      server.value().receive_packet(ack0.value().value(), 1060).ok());
+
+  auto p1 = server.value().send_stream(0U, "x", false, 1100);
+  auto p2 = server.value().send_stream(0U, "y", false, 1120);
+  APPARCH_CHECK(p1.ok() && p2.ok());
+  APPARCH_CHECK(!p1.value().empty() && !p2.value().empty());
+  APPARCH_CHECK(client.value().receive_packet(p1.value().front(), 1105).ok());
+  APPARCH_CHECK(client.value().receive_packet(p2.value().front(), 1125).ok());
+  // 50ms after the first packet (1105), but only 30ms after the second
+  // (1125): the timer must not be restarted by subsequent packets.
+  auto ack1 = client.value().take_ack(1155);
+  APPARCH_CHECK(ack1.ok() && ack1.value().has_value());
+}

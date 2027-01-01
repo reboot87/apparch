@@ -111,6 +111,8 @@ enum class QuicFrameType : std::uint64_t {
   // RFC 9221 DATAGRAM: 0x30 (with Length), 0x31 (Length omitted).
   kDatagram = 0x30,
   kDatagramNoLength = 0x31,
+  // draft-ietf-quic-ack-frequency.
+  kAckFrequency = 0xaf,
   // draft-ietf-quic-multipath frames.
   kPathAck = 0x15228c00,
   kPathAckEcn = 0x15228c01,
@@ -152,6 +154,11 @@ struct QuicFrame {
   std::uint64_t sequence_number = 0;
   std::uint64_t retire_prior_to = 0;
   std::string reset_token;  // 16-byte Stateless Reset Token
+  // draft-ietf-quic-ack-frequency (0xaf): Sequence Number reuses
+  // sequence_number; the remaining fields carry the requested ACK policy.
+  std::uint64_t ack_eliciting_threshold = 0;
+  std::uint64_t max_ack_delay_us = 0;
+  std::uint64_t reordering_threshold = 0;
   // draft-ietf-quic-multipath: Path ID carried by PATH_ACK / PATH_ABANDON /
   // PATH_STATUS / MAX_PATH_ID / PATH_NEW_CONNECTION_ID / PATH_RETIRE_CONNECTION_ID.
   std::uint64_t path_id = 0;
@@ -402,6 +409,17 @@ struct QuicEcnStats {
   std::uint64_t ce_acked = 0;       // latest ECN-CE count reported by peer
   std::uint64_t ecn_congestion_events = 0;  // once-per-RTT CE responses
   bool ecn_active = false;          // false if disabled or validation failed
+};
+
+// Read-only snapshot of the peer's ACK_FREQUENCY request applied to our ACK
+// generation (draft-ietf-quic-ack-frequency). Before any frame arrives
+// `received` is false and the default RFC 9000 immediate-ACK behaviour holds.
+struct QuicAckFrequencyState {
+  bool received = false;
+  std::uint64_t sequence_number = 0;
+  std::uint64_t ack_eliciting_threshold = 0;  // 0 = ACK every ack-eliciting packet
+  std::uint64_t max_ack_delay_us = 0;         // 0 = no delay
+  std::uint64_t reordering_threshold = 0;
 };
 
 // Read-only snapshot of RFC 9000 section 14.3 / RFC 8899 DPLPMTUD state.
@@ -671,9 +689,24 @@ class QuicConnection final {
   // Takes a pending ACK datagram for packets received since the last call.
   // ACK Delay is measured from the arrival of the largest acknowledged packet
   // to `now_ms` and encoded in units of 2^ack_delay_exponent microseconds
-  // (RFC 9000 section 19.3); `now_ms < 0` uses the steady clock.
+  // (RFC 9000 section 19.3); `now_ms < 0` uses the steady clock. Once a peer
+  // ACK_FREQUENCY frame has been applied, take_ack() returns nullopt until the
+  // requested ack-eliciting threshold, max ACK delay or reordering threshold
+  // is met.
   foundation::Result<std::optional<std::string>> take_ack(
       std::int64_t now_ms = -1);
+
+  // draft-ietf-quic-ack-frequency: emits one protected ACK_FREQUENCY frame
+  // requesting the peer's ACK policy. Sequence numbers start at 0 and increase
+  // monotonically per call; the frame is ack-eliciting and retransmitted on
+  // PTO until acknowledged. `max_ack_delay_us` must be below 2^14 ms.
+  foundation::Result<std::string> send_ack_frequency(
+      std::uint64_t ack_eliciting_threshold, std::uint64_t max_ack_delay_us,
+      std::uint64_t reordering_threshold, std::int64_t now_ms = -1);
+  // Next ACK_FREQUENCY sequence number this endpoint will use.
+  std::uint64_t next_ack_frequency_sequence() const noexcept;
+  // Peer request currently governing our ACK generation.
+  QuicAckFrequencyState peer_ack_frequency() const noexcept;
 
   // Takes a pending flow-control / control datagram (MAX_DATA,
   // NEW_CONNECTION_ID, RETIRE_CONNECTION_ID, PATH_RESPONSE, etc.).
