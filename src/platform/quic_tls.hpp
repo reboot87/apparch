@@ -180,8 +180,10 @@ struct QuicTlsOptions {
   // TLS settings: `server_name` (SNI + client hostname check), `verify_peer`,
   // `ca_file`/`ca_certificate_pem`, `cert_file`/`key_file` or PEM equivalents,
   // `request_client_cert`, `pinned_certificate_sha256` /
-  // `pinned_public_key_sha256` (independent of `verify_peer`), and
-  // `alpn_protocols` (RFC 9001 requires ALPN; an empty list defaults to `{"h3"}`).
+  // `pinned_public_key_sha256` (independent of `verify_peer`), `crl_file` /
+  // `revocation_policy` (OpenSSL CRL and OCSP stapling; kRequired needs
+  // `verify_peer` and mTLS on the server), and `alpn_protocols` (RFC 9001
+  // requires ALPN; an empty list defaults to `{"h3"}`).
   TlsOptions tls;
   // Local transport parameters to advertise in the TLS handshake.
   QuicTransportParameters transport_parameters;

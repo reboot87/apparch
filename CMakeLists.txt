@@ -185,6 +185,16 @@ add_executable(apparch_tests
   tests/test_web_ui.cpp)
 target_include_directories(apparch_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests")
 target_link_libraries(apparch_tests PRIVATE apparch_ui apparch_application apparch_foundation)
+if(APPARCH_TLS_OPENSSL)
+  # OpenSSL-only revocation tests generate CRLs at runtime; keep OpenSSL headers
+  # out of the backend-agnostic suites and out of SChannel builds.
+  find_package(OpenSSL QUIET)
+  if(OpenSSL_FOUND)
+    target_sources(apparch_tests PRIVATE tests/test_quic_tls_revocation.cpp)
+    target_compile_definitions(apparch_tests PRIVATE APPARCH_TEST_TLS_OPENSSL=1)
+    target_link_libraries(apparch_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  endif()
+endif()
 add_test(NAME apparch_unit_tests COMMAND apparch_tests)
 
 # Plugins are MODULE libraries collected in one directory: dropping a library

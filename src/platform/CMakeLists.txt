@@ -40,6 +40,9 @@ elseif(APPARCH_TLS_OPENSSL)
 else()
   set(APPARCH_TLS_SOURCE detail/tls_null.cpp)
 endif()
+# Expose the resolved backend to the root CMakeLists so OpenSSL-only test
+# translation units can be compiled/linked conditionally.
+set(APPARCH_TLS_OPENSSL ${APPARCH_TLS_OPENSSL} PARENT_SCOPE)
 
 # DTLS needs OpenSSL's DTLS state machine. SChannel and no-TLS builds link the
 # explicit-failure adapter so callers get kNotConfigured instead of plaintext.

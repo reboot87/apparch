@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "foundation/text/checksum.hpp"
+#include "platform/detail/tls_openssl_revocation.hpp"
 #include "platform/detail/tls_policy.hpp"
 
 namespace apparch::platform {
@@ -1069,6 +1070,14 @@ struct QuicTlsEngine {
     if (options.max_packet_payload < 128U || options.initial_pto_ms <= 0) {
       return invalid_error("max_packet_payload must be >= 128 and PTO > 0");
     }
+    if (t.revocation_policy == TlsRevocationPolicy::kRequired &&
+        !t.verify_peer) {
+      return invalid_error("revocation checking requires verify_peer");
+    }
+    if (t.revocation_policy != TlsRevocationPolicy::kOff && options.is_server &&
+        !t.request_client_cert) {
+      return invalid_error("server revocation policy requires mTLS");
+    }
 
     if (options.tls.alpn_protocols.empty()) {
       options.tls.alpn_protocols = {"h3"};
@@ -1180,6 +1189,13 @@ struct QuicTlsEngine {
     ssl = SSL_new(ctx);
     if (ssl == nullptr) return tls_error("SSL_new failed");
     SSL_set_ex_data(ssl, ex_data_index(), this);
+    std::string revocation_error;
+    if (!detail::apply_revocation_policy(ctx, ssl,
+                                         &options.tls.revocation_policy, t,
+                                         !options.is_server,
+                                         revocation_error)) {
+      return invalid_error(revocation_error.c_str());
+    }
     if (options.is_server && options.max_early_data > 0U) {
       // SSL_new does not inherit the context max_early_data into the SSL
       // object; without this the issued ticket advertises 0 early data bytes.
