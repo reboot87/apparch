@@ -64,6 +64,7 @@ add_library(apparch_platform STATIC
   http2_hpack.cpp
   http2.cpp
   http_transfer.cpp
+  websocket.cpp
   quic_crypto.cpp
   quic.cpp
   quic_tls_params.cpp
