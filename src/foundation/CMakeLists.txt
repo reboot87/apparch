@@ -9,6 +9,8 @@ set(APPARCH_JSON_BACKEND "0" CACHE STRING
     "JSON backend: 0=builtin (C++17), 1=nlohmann/json")
 set(APPARCH_COMPRESS_BACKEND "0" CACHE STRING
     "Compression backend: 0=none (kNotConfigured), 1=zlib")
+set(APPARCH_BROTLI_BACKEND "0" CACHE STRING
+    "Brotli backend: 0=none (kNotConfigured), 1=libbrotli (enc+dec)")
 set(APPARCH_FORMAT_BACKEND "0" CACHE STRING
     "Formatting backend: 0=builtin (C++17), 1=fmt")
 
@@ -16,6 +18,7 @@ foreach(_backend
     APPARCH_LOG_BACKEND
     APPARCH_JSON_BACKEND
     APPARCH_COMPRESS_BACKEND
+    APPARCH_BROTLI_BACKEND
     APPARCH_FORMAT_BACKEND)
   set_property(CACHE ${_backend} PROPERTY STRINGS "0" "1")
   # Accepts 0/1, ON/OFF and TRUE/FALSE alike.
@@ -45,6 +48,24 @@ else()
   set(APPARCH_COMPRESS_SOURCE text/compress.cpp)
 endif()
 
+# The brotli backend is independent of the zlib one: it only adds the brotli
+# format and never changes how the zlib formats behave.
+if(APPARCH_BROTLI_BACKEND_VALUE)
+  find_path(BROTLI_INCLUDE_DIR brotli/decode.h)
+  find_library(BROTLI_COMMON_LIBRARY NAMES brotlicommon brotlicommon-static)
+  find_library(BROTLI_DEC_LIBRARY NAMES brotlidec brotlidec-static)
+  find_library(BROTLI_ENC_LIBRARY NAMES brotlienc brotlienc-static)
+  if(NOT BROTLI_INCLUDE_DIR OR NOT BROTLI_COMMON_LIBRARY OR
+     NOT BROTLI_DEC_LIBRARY OR NOT BROTLI_ENC_LIBRARY)
+    message(FATAL_ERROR "APPARCH_BROTLI_BACKEND=1 requires libbrotlienc, "
+        "libbrotlidec and libbrotlicommon (set BROTLI_INCLUDE_DIR, "
+        "BROTLI_ENC_LIBRARY, BROTLI_DEC_LIBRARY, BROTLI_COMMON_LIBRARY)")
+  endif()
+  set(APPARCH_BROTLI_SOURCE text/compress_brotli.cpp)
+else()
+  set(APPARCH_BROTLI_SOURCE text/compress_brotli_stub.cpp)
+endif()
+
 # Sources are grouped by the category directories defined in FOUNDATION.md.
 add_library(apparch_foundation STATIC
   ${APPARCH_LOG_SOURCE}
@@ -59,6 +80,8 @@ add_library(apparch_foundation STATIC
   text/unicode.cpp
   text/regex.cpp
   ${APPARCH_COMPRESS_SOURCE}
+  ${APPARCH_BROTLI_SOURCE}
+  text/decompress_stream.cpp
   ${APPARCH_JSON_SOURCE}
   text/string.cpp
   system/path.cpp
@@ -124,9 +147,19 @@ if(APPARCH_COMPRESS_BACKEND_VALUE)
   target_link_libraries(apparch_foundation PRIVATE ZLIB::ZLIB)
 endif()
 
+if(APPARCH_BROTLI_BACKEND_VALUE)
+  target_include_directories(apparch_foundation PRIVATE ${BROTLI_INCLUDE_DIR})
+  # Link order matters for static archives: enc/dec reference symbols in
+  # common, so common must come last.
+  target_link_libraries(apparch_foundation PRIVATE
+    ${BROTLI_ENC_LIBRARY} ${BROTLI_DEC_LIBRARY} ${BROTLI_COMMON_LIBRARY})
+endif()
+
 # Numeric values only: format.cpp tests `APPARCH_FORMAT_BACKEND == 1` in a
 # preprocessor expression, where a leftover ON/OFF would be an undefined
 # identifier (evaluates to 0) and quietly select the builtin implementation.
 target_compile_definitions(apparch_foundation PRIVATE
   APPARCH_FORMAT_BACKEND=${APPARCH_FORMAT_BACKEND_VALUE}
-  APPARCH_JSON_BACKEND=${APPARCH_JSON_BACKEND_VALUE})
+  APPARCH_JSON_BACKEND=${APPARCH_JSON_BACKEND_VALUE}
+  APPARCH_COMPRESS_BACKEND=${APPARCH_COMPRESS_BACKEND_VALUE}
+  APPARCH_BROTLI_BACKEND=${APPARCH_BROTLI_BACKEND_VALUE})

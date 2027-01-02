@@ -339,6 +339,200 @@ APPARCH_TEST_CASE("compression roundtrip") {
                      .ok());
 }
 
+APPARCH_TEST_CASE("brotli compression") {
+  const std::string input = "apparch brotli roundtrip " + std::string(2000, 'y');
+
+  if (!foundation::brotli_available()) {
+    // Without the brotli backend the format must say so instead of silently
+    // storing or misreading data.
+    APPARCH_CHECK(!foundation::brotli_compress(input).ok());
+    APPARCH_CHECK(!foundation::brotli_decompress("\x1b\x3f\x00").ok());
+    APPARCH_CHECK(!foundation::brotli_compress(input).ok());
+    APPARCH_CHECK(!foundation::format_available(
+        foundation::CompressionFormat::kBrotli));
+    return;
+  }
+  APPARCH_CHECK(
+      foundation::format_available(foundation::CompressionFormat::kBrotli));
+
+  const auto packed =
+      foundation::compress(input, foundation::CompressionFormat::kBrotli, 5);
+  APPARCH_CHECK(packed.ok());
+  const std::string packed_text = packed.value();
+  APPARCH_CHECK(packed_text.size() < input.size());
+
+  const auto unpacked = foundation::decompress(packed_text,
+                                               foundation::CompressionFormat::kBrotli);
+  APPARCH_CHECK(unpacked.ok());
+  APPARCH_CHECK_EQ(unpacked.value(), input);
+
+  // Direct brotli_* entry points behave identically.
+  const auto direct = foundation::brotli_decompress(packed_text);
+  APPARCH_CHECK(direct.ok());
+  APPARCH_CHECK_EQ(direct.value(), input);
+
+  // Corrupt, truncated and capped inputs all fail with kFormat.
+  std::string corrupt = packed_text;
+  corrupt[corrupt.size() / 2U] ^= 0xFF;
+  APPARCH_CHECK(!foundation::brotli_decompress(corrupt).ok());
+  APPARCH_CHECK(!foundation::brotli_decompress(packed_text.substr(
+                    0U, packed_text.size() / 2U))
+                     .ok());
+  APPARCH_CHECK(!foundation::brotli_decompress(packed_text, 16U).ok());
+}
+
+APPARCH_TEST_CASE("incremental decompression") {
+  if (!foundation::compression_available()) return;
+
+  // Large enough that several push() chunks and the internal 64 KiB buffers
+  // are all exercised.
+  const std::string input =
+      "apparch incremental decompression " + std::string(150000, 'n');
+
+  for (const foundation::CompressionFormat format :
+       {foundation::CompressionFormat::kZlib,
+        foundation::CompressionFormat::kGzip,
+        foundation::CompressionFormat::kDeflate}) {
+    const auto packed = foundation::compress(input, format);
+    APPARCH_CHECK(packed.ok());
+    const std::string& payload = packed.value();
+
+    auto stream = foundation::DecompressStream::create(format, 1U << 20U);
+    APPARCH_CHECK(stream.ok());
+    if (!stream.ok()) return;
+    APPARCH_CHECK(!stream.value()->finished());
+
+    // Odd-sized chunks so block boundaries never align.
+    std::string output;
+    for (std::size_t offset = 0U; offset < payload.size(); offset += 7001U) {
+      const auto piece = stream.value()->push(
+          std::string_view(payload).substr(offset, 7001U));
+      APPARCH_CHECK(piece.ok());
+      if (!piece.ok()) return;
+      output += piece.value();
+    }
+    const auto tail = stream.value()->finish();
+    APPARCH_CHECK(tail.ok());
+    if (!tail.ok()) return;
+    output += tail.value();
+    APPARCH_CHECK_EQ(output, input);
+    APPARCH_CHECK(stream.value()->finished());
+
+    // Anything fed after the end is trailing garbage, not silent loss.
+    const auto extra = stream.value()->push("trailing");
+    APPARCH_CHECK(!extra.ok());
+  }
+
+  // Truncation is caught at finish(), not silently swallowed.
+  {
+    const auto packed =
+        foundation::compress(input, foundation::CompressionFormat::kGzip);
+    APPARCH_CHECK(packed.ok());
+    auto stream = foundation::DecompressStream::create(
+        foundation::CompressionFormat::kGzip);
+    APPARCH_CHECK(stream.ok());
+    if (!stream.ok()) return;
+    const auto half = stream.value()->push(packed.value().substr(
+        0U, packed.value().size() / 2U));
+    APPARCH_CHECK(half.ok());
+    const auto done = stream.value()->finish();
+    APPARCH_CHECK(!done.ok());
+    APPARCH_CHECK(done.error().is(foundation::ErrorCode::kFormat));
+  }
+
+  // Corruption fails instead of producing bytes.
+  {
+    const auto packed =
+        foundation::compress(input, foundation::CompressionFormat::kGzip);
+    APPARCH_CHECK(packed.ok());
+    std::string payload = packed.value();
+    payload[payload.size() / 3U] ^= 0x5A;
+    auto stream = foundation::DecompressStream::create(
+        foundation::CompressionFormat::kGzip);
+    APPARCH_CHECK(stream.ok());
+    if (!stream.ok()) return;
+    auto pushed = stream.value()->push(payload);
+    // The error may surface on push or on finish depending on where the
+    // corrupted block lands; either way it must not pass silently.
+    if (pushed.ok()) {
+      const auto done = stream.value()->finish();
+      APPARCH_CHECK(!done.ok());
+    }
+  }
+
+  // The cap counts the combined decoded output across pushes.
+  {
+    const auto packed =
+        foundation::compress(input, foundation::CompressionFormat::kGzip);
+    APPARCH_CHECK(packed.ok());
+    auto stream = foundation::DecompressStream::create(
+        foundation::CompressionFormat::kGzip, 1024U);
+    APPARCH_CHECK(stream.ok());
+    if (!stream.ok()) return;
+    auto pushed = stream.value()->push(packed.value());
+    APPARCH_CHECK(!pushed.ok());
+    APPARCH_CHECK(pushed.error().is(foundation::ErrorCode::kFormat));
+  }
+
+  // Trailing garbage after a complete gzip stream is a framing bug.
+  {
+    const auto packed =
+        foundation::compress("short", foundation::CompressionFormat::kGzip);
+    APPARCH_CHECK(packed.ok());
+    auto stream = foundation::DecompressStream::create(
+        foundation::CompressionFormat::kGzip);
+    APPARCH_CHECK(stream.ok());
+    if (!stream.ok()) return;
+    auto pushed = stream.value()->push(packed.value() + "junk");
+    // Junk may be reported by push (same chunk) or by finish (later chunk).
+    if (pushed.ok()) {
+      const auto done = stream.value()->finish();
+      APPARCH_CHECK(!done.ok());
+    }
+  }
+}
+
+APPARCH_TEST_CASE("incremental brotli decompression") {
+  if (!foundation::brotli_available()) return;
+
+  const std::string input =
+      "apparch incremental brotli " + std::string(90000, 'm');
+  const auto packed =
+      foundation::compress(input, foundation::CompressionFormat::kBrotli);
+  APPARCH_CHECK(packed.ok());
+  if (!packed.ok()) return;
+  const std::string& payload = packed.value();
+
+  auto stream = foundation::DecompressStream::create(
+      foundation::CompressionFormat::kBrotli, 1U << 20U);
+  APPARCH_CHECK(stream.ok());
+  if (!stream.ok()) return;
+
+  std::string output;
+  for (std::size_t offset = 0U; offset < payload.size(); offset += 997U) {
+    const auto piece =
+        stream.value()->push(std::string_view(payload).substr(offset, 997U));
+    APPARCH_CHECK(piece.ok());
+    if (!piece.ok()) return;
+    output += piece.value();
+  }
+  const auto tail = stream.value()->finish();
+  APPARCH_CHECK(tail.ok());
+  if (!tail.ok()) return;
+  output += tail.value();
+  APPARCH_CHECK_EQ(output, input);
+
+  // Truncated brotli input fails at finish().
+  auto broken = foundation::DecompressStream::create(
+      foundation::CompressionFormat::kBrotli);
+  APPARCH_CHECK(broken.ok());
+  if (!broken.ok()) return;
+  const auto half = broken.value()->push(payload.substr(0U, payload.size() / 2U));
+  APPARCH_CHECK(half.ok());
+  const auto done = broken.value()->finish();
+  APPARCH_CHECK(!done.ok());
+}
+
 APPARCH_TEST_CASE("legacy credential digests") {
   APPARCH_CHECK_EQ(foundation::md5("abc").hex(),
                    std::string("900150983cd24fb0d6963f7d28e17f72"));

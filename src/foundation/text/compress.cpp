@@ -13,14 +13,19 @@ Result<std::string> not_configured() {
 
 }  // namespace
 
-Result<std::string> compress(std::string_view /*input*/,
-                             CompressionFormat /*format*/, int /*level*/) {
+Result<std::string> compress(std::string_view input, CompressionFormat format,
+                             int level) {
+  if (format == CompressionFormat::kBrotli) {
+    return brotli_compress(input, level);
+  }
   return not_configured();
 }
 
-Result<std::string> decompress(std::string_view /*input*/,
-                               CompressionFormat /*format*/,
-                               std::size_t /*max_output_bytes*/) {
+Result<std::string> decompress(std::string_view input, CompressionFormat format,
+                               std::size_t max_output_bytes) {
+  if (format == CompressionFormat::kBrotli) {
+    return brotli_decompress(input, max_output_bytes);
+  }
   return not_configured();
 }
 

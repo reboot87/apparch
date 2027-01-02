@@ -141,9 +141,11 @@ struct HttpUrl {
 // other requests while a stream is alive. `read()` returns the number of bytes
 // written to `dst`; 0 means the body is complete. Errors are returned as a
 // Result. Content-Length, chunked and close-delimited bodies are supported.
-// Compressed bodies (Content-Encoding gzip/deflate) are rejected at open time:
-// incremental decompression would need a full decompressor stream, which the
-// buffering API already owns.
+// Compressed bodies are decoded transparently: Content-Encoding gzip/deflate
+// (with the RFC 9110 "deflate" flavor sniffed from the zlib wrapper) and br
+// (brotli backend required) are incrementally decompressed inside read(), so
+// a caller never sees compressed bytes. Unsupported encodings fail at open
+// time; decompression failures fail the stream.
 class HttpResponseStream final {
  public:
   HttpResponseStream();
@@ -197,10 +199,11 @@ class HttpSession final {
 
   // Opens an incremental response stream. Redirects are followed up to
   // `HttpRequest::max_redirects`; the returned response carries final_url and
-  // redirect_chain. Compressed bodies are still rejected because incremental
-  // decompression would need a streaming decompressor. The connection is taken
-  // out of the pool until the stream is destroyed. Useful for large downloads
-  // where buffering the whole body would exceed max_body_bytes.
+  // redirect_chain. Content-Encoding gzip/deflate/br are decoded transparently
+  // inside read() (br requires the brotli backend); unsupported encodings fail
+  // at open time. The connection is taken out of the pool until the stream is
+  // destroyed. Useful for large downloads where buffering the whole body
+  // would exceed max_body_bytes.
   foundation::Result<HttpResponseStream> open_stream(HttpRequest request);
 
   // Preloads a cookie (useful when the caller already has one from a config).

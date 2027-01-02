@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <random>
 #include <system_error>
 #include <utility>
@@ -516,6 +517,11 @@ Result<std::string> decompress_body(const HttpResponse& response,
     if (decoded) return std::move(decoded).take();
     return foundation::decompress(response.body,
                                   foundation::CompressionFormat::kDeflate,
+                                  max_body_bytes);
+  }
+  if (value.find("br") != std::string::npos) {
+    return foundation::decompress(response.body,
+                                  foundation::CompressionFormat::kBrotli,
                                   max_body_bytes);
   }
   return format_error(__func__, "unsupported Content-Encoding '" +
@@ -1519,7 +1525,14 @@ Result<HttpResponse> HttpSession::request(HttpRequest request) {
           head += "\r\n";
         }
       }
-      if (!has_accept_encoding) head += "Accept-Encoding: gzip, deflate\r\n";
+      if (!has_accept_encoding) {
+        head += "Accept-Encoding: gzip, deflate";
+        if (foundation::format_available(
+                foundation::CompressionFormat::kBrotli)) {
+          head += ", br";
+        }
+        head += "\r\n";
+      }
       if (!multipart_type.empty()) {
         head += "Content-Type: ";
         head += multipart_type;
@@ -1634,12 +1647,90 @@ struct HttpResponseStream::Impl {
   bool complete = false;
   bool failed = false;
 
+  // Content-Encoding decoding. `decoder` is created lazily on the first raw
+  // body bytes so the "deflate" flavor can be picked from the zlib wrapper's
+  // first two bytes (RFC 9110 section 8.4.1.2: usually zlib-wrapped, sometimes
+  // raw). The sniff buffer holds those first bytes because chunked framing
+  // interleaves them with size lines in `pending`.
+  std::optional<foundation::CompressionFormat> encoding;
+  bool deflate_auto = false;
+  std::unique_ptr<foundation::DecompressStream> decoder;
+  bool decoder_finished = false;
+  // Raw body has been fully consumed; only decoder finish output remains.
+  bool raw_done = false;
+  std::string sniff_prefix;
+
   // Chunked decoder state. `decode_chunked` is fine for whole bodies but
   // cannot report a consumed prefix on a partial chunk, so streaming needs an
   // incremental state machine.
   enum class ChunkState { kSize, kData, kDataEnd, kTrailer, kDone };
   ChunkState chunk_state = ChunkState::kSize;
   std::size_t chunk_remaining = 0;
+
+  // Creates the decoder once the deflate flavor is decidable.
+  Result<void> create_decoder() {
+    foundation::CompressionFormat format = *encoding;
+    if (deflate_auto) {
+      deflate_auto = false;
+      if (sniff_prefix.size() >= 2U) {
+        // Sniff the zlib wrapper: CMF low nibble must be 8 and (CMF<<8|FLG)
+        // must be divisible by 31 (RFC 1950 section 2.2).
+        const auto b0 = static_cast<unsigned char>(sniff_prefix[0]);
+        const auto b1 = static_cast<unsigned char>(sniff_prefix[1]);
+        format = ((b0 & 0x0FU) == 8U && ((b0 << 8U) | b1) % 31U == 0U)
+                     ? foundation::CompressionFormat::kZlib
+                     : foundation::CompressionFormat::kDeflate;
+      } else {
+        // Shorter than two bytes cannot be a valid stream; create the default
+        // flavor so finish() reports the truncation cleanly.
+        format = foundation::CompressionFormat::kZlib;
+      }
+    }
+    auto created = foundation::DecompressStream::create(
+        format, max_body_bytes > 0U ? max_body_bytes : 256U * 1024U * 1024U);
+    if (!created) {
+      failed = true;
+      return created.error();
+    }
+    decoder = std::move(created).take();
+    return {};
+  }
+
+  // Moves raw body bytes through the decoder (or straight to `ready` when the
+  // body is not compressed). Buffers the first two bytes until the deflate
+  // flavor can be sniffed.
+  Result<void> emit_raw(std::string_view bytes) {
+    if (!encoding) {
+      ready.append(bytes);
+      return {};
+    }
+    if (!decoder) {
+      if (sniff_prefix.size() < 2U && !raw_done) {
+        const std::size_t take =
+            std::min<std::size_t>(2U - sniff_prefix.size(), bytes.size());
+        sniff_prefix.append(bytes.substr(0U, take));
+        bytes.remove_prefix(take);
+        if (sniff_prefix.size() < 2U) return {};
+      }
+      auto created = create_decoder();
+      if (!created) return created.error();
+      auto out = decoder->push(sniff_prefix);
+      if (!out) {
+        failed = true;
+        return out.error();
+      }
+      ready += out.value();
+      sniff_prefix.clear();
+    }
+    if (bytes.empty()) return {};
+    auto out = decoder->push(bytes);
+    if (!out) {
+      failed = true;
+      return out.error();
+    }
+    ready += out.value();
+    return {};
+  }
 
   // Consumes whole chunks from `pending` into `ready`. Sets `terminal` when the
   // zero-size terminator has been fully consumed. A partial chunk is left in
@@ -1680,11 +1771,12 @@ struct HttpResponseStream::Impl {
       }
       if (chunk_state == ChunkState::kData) {
         const std::size_t take = std::min(chunk_remaining, pending.size());
-        ready.append(pending, 0U, take);
+        if (take == 0U) return {};
+        auto emitted = emit_raw(std::string_view(pending.data(), take));
+        if (!emitted) return emitted.error();
         pending.erase(0U, take);
         chunk_remaining -= take;
         if (chunk_remaining == 0U) chunk_state = ChunkState::kDataEnd;
-        if (take == 0U) return {};
         continue;
       }
       if (chunk_state == ChunkState::kDataEnd) {
@@ -1729,39 +1821,59 @@ struct HttpResponseStream::Impl {
         complete = true;
         break;
       }
-      if (plan.kind == BodyKind::kLength) {
-        const std::size_t need = plan.length - consumed;
-        const std::size_t take = std::min(need, pending.size());
-        if (take > 0U) {
-          ready.append(pending, 0U, take);
-          pending.erase(0U, take);
-          consumed += take;
-          continue;
+      if (!raw_done) {
+        if (plan.kind == BodyKind::kLength) {
+          const std::size_t need = plan.length - consumed;
+          const std::size_t take = std::min(need, pending.size());
+          if (take > 0U) {
+            auto emitted = emit_raw(std::string_view(pending.data(), take));
+            if (!emitted) return emitted.error();
+            pending.erase(0U, take);
+            consumed += take;
+            continue;
+          }
+          if (consumed >= plan.length) {
+            raw_done = true;
+            continue;
+          }
+        } else if (plan.kind == BodyKind::kChunked) {
+          if (!pending.empty()) {
+            bool terminal = false;
+            auto pumped = pump_chunked(terminal);
+            if (!pumped) {
+              failed = true;
+              return pumped.error();
+            }
+            if (terminal) raw_done = true;
+            if (raw_done || !ready.empty()) continue;
+          }
+        } else {  // kUntilClose
+          if (!pending.empty()) {
+            auto emitted = emit_raw(pending);
+            if (!emitted) return emitted.error();
+            pending.clear();
+            continue;
+          }
         }
-        if (consumed >= plan.length) {
-          complete = true;
-          break;
+      } else {
+        if (encoding && !decoder) {
+          // The raw body ended before the flavor decision; force-create the
+          // decoder so finish() reports the malformed stream properly.
+          auto created = create_decoder();
+          if (!created) return created.error();
         }
-      } else if (plan.kind == BodyKind::kChunked) {
-        if (!pending.empty()) {
-          bool terminal = false;
-          auto pumped = pump_chunked(terminal);
-          if (!pumped) {
+        if (decoder && !decoder_finished) {
+          auto rest = decoder->finish();
+          decoder_finished = true;
+          if (!rest) {
             failed = true;
-            return pumped.error();
+            return rest.error();
           }
-          if (terminal) {
-            complete = true;
-            break;
-          }
-          if (!ready.empty()) continue;
-        }
-      } else {  // kUntilClose
-        if (!pending.empty()) {
-          ready.swap(pending);
-          pending.clear();
+          ready += rest.value();
           continue;
         }
+        complete = true;
+        break;
       }
 
       const std::int64_t remaining = deadline_ms - now_ms();
@@ -1779,8 +1891,8 @@ struct HttpResponseStream::Impl {
       }
       if (result.status == IoStatus::kClosed || result.bytes == 0) {
         if (plan.kind == BodyKind::kUntilClose) {
-          complete = true;
-          break;
+          raw_done = true;
+          continue;
         }
         failed = true;
         return format_error(__func__, "connection closed before body completed");
@@ -1849,18 +1961,6 @@ Result<HttpResponseStream> HttpSession::open_stream_impl(
   // and replay on the Location channel before producing a live stream.
   const bool follow_redirects = request.follow_redirects;
   request.follow_redirects = false;
-  // Incremental decompression is not supported; make the no-compression
-  // contract explicit so a caller cannot get mangled bytes.
-  for (const HttpHeader& header : request.headers) {
-    if (!iequals(header.name, "Accept-Encoding")) continue;
-    const std::string value = lower(header.value);
-    if (value.find("gzip") != std::string::npos ||
-        value.find("deflate") != std::string::npos ||
-        value.find("br") != std::string::npos) {
-      return invalid_error(__func__,
-                           "open_stream does not support compressed bodies");
-    }
-  }
   if (!request.form_fields.empty() || !request.form_files.empty()) {
     return invalid_error(__func__, "open_stream cannot send form parts");
   }
@@ -1934,7 +2034,15 @@ Result<HttpResponseStream> HttpSession::open_stream_impl(
     head += header.value;
     head += "\r\n";
   }
-  if (!has_accept_encoding) head += "Accept-Encoding: identity\r\n";
+  if (!has_accept_encoding) {
+    // Streams decode Content-Encoding transparently now, so compressed
+    // bodies are as safe here as they are in request().
+    head += "Accept-Encoding: gzip, deflate";
+    if (foundation::format_available(foundation::CompressionFormat::kBrotli)) {
+      head += ", br";
+    }
+    head += "\r\n";
+  }
   const std::string cookies = impl_->cookie_header(target);
   if (!cookies.empty()) {
     head += "Cookie: ";
@@ -1985,11 +2093,26 @@ Result<HttpResponseStream> HttpSession::open_stream_impl(
     }
   }
 
+  // Content-Encoding is decoded transparently; unsupported encodings fail at
+  // open time so a caller cannot get mangled bytes.
+  std::optional<foundation::CompressionFormat> stream_encoding;
   const HttpHeader* encoding = find_header(parsed_head.headers, "Content-Encoding");
-  if (encoding != nullptr && !lower(encoding->value).empty() &&
-      lower(encoding->value) != "identity") {
-    return invalid_error(__func__,
-                         "open_stream does not support compressed bodies");
+  if (encoding != nullptr) {
+    const std::string value = lower(encoding->value);
+    if (!value.empty() && value != "identity") {
+      if (value.find("gzip") != std::string::npos) {
+        stream_encoding = foundation::CompressionFormat::kGzip;
+      } else if (value.find("deflate") != std::string::npos) {
+        // Flavor (zlib-wrapped vs raw) is sniffed from the first bytes.
+        stream_encoding = foundation::CompressionFormat::kZlib;
+      } else if (value.find("br") != std::string::npos) {
+        stream_encoding = foundation::CompressionFormat::kBrotli;
+      } else {
+        return invalid_error(
+            __func__, "open_stream does not support Content-Encoding '" +
+                          encoding->value + "'");
+      }
+    }
   }
   for (const HttpHeader& header : parsed_head.headers) {
     if (!iequals(header.name, "Set-Cookie")) continue;
@@ -2037,6 +2160,11 @@ Result<HttpResponseStream> HttpSession::open_stream_impl(
   stream->pending = raw.substr(parsed_head.body_offset);
   stream->deadline_ms = deadline;
   stream->max_body_bytes = request.max_body_bytes;
+  if (stream_encoding) {
+    stream->encoding = stream_encoding;
+    stream->deflate_auto =
+        *stream_encoding == foundation::CompressionFormat::kZlib;
+  }
 
   HttpResponseStream result;
   result.impl_ = std::move(stream);

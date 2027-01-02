@@ -19,6 +19,8 @@ int window_bits(CompressionFormat format) noexcept {
       return 15 + 16;  // gzip wrapper
     case CompressionFormat::kDeflate:
       return -15;  // raw deflate
+    case CompressionFormat::kBrotli:
+      break;  // handled by the brotli backend, never reaches zlib
   }
   return 15;
 }
@@ -31,6 +33,8 @@ const char* format_name(CompressionFormat format) noexcept {
       return "gzip";
     case CompressionFormat::kDeflate:
       return "deflate";
+    case CompressionFormat::kBrotli:
+      break;
   }
   return "unknown";
 }
@@ -46,6 +50,9 @@ Error zlib_failure(const char* function, const char* what, int status,
 
 Result<std::string> compress(std::string_view input, CompressionFormat format,
                              int level) {
+  if (format == CompressionFormat::kBrotli) {
+    return brotli_compress(input, level);
+  }
   if (level < 0 || level > 9) {
     return Result<std::string>(
         Error{ErrorCode::kInvalidArgument,
@@ -95,6 +102,9 @@ Result<std::string> compress(std::string_view input, CompressionFormat format,
 
 Result<std::string> decompress(std::string_view input, CompressionFormat format,
                                std::size_t max_output_bytes) {
+  if (format == CompressionFormat::kBrotli) {
+    return brotli_decompress(input, max_output_bytes);
+  }
   z_stream stream{};
   int status =
       ::inflateInit2(&stream, window_bits(format));
