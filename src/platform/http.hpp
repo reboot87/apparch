@@ -9,6 +9,7 @@
 
 #include "foundation/core/result.hpp"
 #include "platform/tls.hpp"
+#include "platform/websocket.hpp"
 
 namespace apparch::platform {
 
@@ -206,6 +207,21 @@ class HttpSession final {
   // would exceed max_body_bytes.
   foundation::Result<HttpResponseStream> open_stream(HttpRequest request);
 
+  // Performs the RFC 6455 opening handshake for `request.url` -- "ws://" and
+  // "wss://" (mapped to plain/TLS), plain "http(s)://" also accepted -- over
+  // the session's usual transport stack: keep-alive pool, TLS with the
+  // request's certificate/pinning/revocation options, HTTP CONNECT and
+  // SOCKS5 proxies, cookies. The returned WebSocketConnection owns the
+  // upgraded connection, which is never returned to the pool. Request
+  // method, body and form parts are ignored; extra request headers are
+  // forwarded except the managed handshake headers (Host, Connection,
+  // Upgrade, Sec-WebSocket-*), Cookie and Content-Length. `key` pins the
+  // Sec-WebSocket-Key (a fresh random nonce when empty) so tests can compute
+  // the expected Sec-WebSocket-Accept. 3xx responses are followed like any
+  // request; anything other than the final 101 fails.
+  foundation::Result<WebSocketConnection> open_websocket(
+      HttpRequest request, std::string_view key = {});
+
   // Preloads a cookie (useful when the caller already has one from a config).
   void set_cookie(HttpCookie cookie);
   const std::vector<HttpCookie>& cookies() const;
@@ -213,6 +229,8 @@ class HttpSession final {
  private:
   foundation::Result<HttpResponseStream> open_stream_impl(
       HttpRequest request, int hop, std::vector<std::string> redirect_chain);
+  foundation::Result<WebSocketConnection> open_websocket_impl(
+      HttpRequest request, std::string_view key, int hop);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

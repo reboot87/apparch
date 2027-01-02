@@ -18,10 +18,13 @@
 #include "foundation/text/checksum.hpp"
 #include "foundation/text/compress.hpp"
 #include "foundation/text/string.hpp"
+#include "foundation/system/random.hpp"
+#include "foundation/text/base64.hpp"
 #include "platform/http2.hpp"
 #include "platform/proxy.hpp"
 #include "platform/socket.hpp"
 #include "platform/tls.hpp"
+#include "platform/websocket.hpp"
 
 namespace apparch::platform {
 
@@ -2169,6 +2172,195 @@ Result<HttpResponseStream> HttpSession::open_stream_impl(
   HttpResponseStream result;
   result.impl_ = std::move(stream);
   return result;
+}
+
+Result<WebSocketConnection> HttpSession::open_websocket(
+    HttpRequest request, std::string_view key) {
+  return open_websocket_impl(std::move(request), key, 0);
+}
+
+Result<WebSocketConnection> HttpSession::open_websocket_impl(
+    HttpRequest request, std::string_view key, int hop) {
+  const int max_redirects = std::max(0, request.max_redirects);
+  if (hop > max_redirects) {
+    return format_error(__func__, "too many redirects");
+  }
+  if (request.http2) {
+    return Error(ErrorCode::kUnsupported,
+                 "WebSocket upgrades are not supported on HTTP/2");
+  }
+  if (!request.form_fields.empty() || !request.form_files.empty()) {
+    return invalid_error(__func__, "open_websocket cannot send form parts");
+  }
+
+  // WebSocket URLs map onto the plain/TLS transport selection.
+  std::string url = request.url;
+  if (url.rfind("ws://", 0U) == 0U) {
+    url = "http://" + url.substr(5U);
+  } else if (url.rfind("wss://", 0U) == 0U) {
+    url = "https://" + url.substr(6U);
+  }
+  const bool follow_redirects = request.follow_redirects;
+  request.follow_redirects = false;  // recursion handles each hop
+
+  auto parsed = parse_http_url(url);
+  if (!parsed) return parsed.error();
+  const HttpUrl& target = parsed.value();
+  const bool use_tls = target.scheme == "https";
+  Endpoint endpoint;
+  endpoint.host = target.host;
+  if (!parse_port_text(target.port, &endpoint.port)) {
+    return invalid_error(__func__, "invalid port '" + target.port + "'");
+  }
+  const std::uint16_t target_port = endpoint.port;
+  auto selected = select_proxy(request, target);
+  if (!selected) return selected.error();
+
+  std::string request_target = target.target;
+  std::string socks_target;
+  std::string connect_target;
+  if (!request.proxy_url.empty()) {
+    auto proxy = parse_proxy_endpoint(request.proxy_url);
+    if (!proxy) return proxy.error();
+    endpoint = proxy.value();
+    if (use_tls) {
+      connect_target = authority_text(target);
+    } else {
+      request_target = "http://" + authority_text(target) + target.target;
+    }
+  } else if (!request.socks5_proxy_url.empty()) {
+    auto proxy = parse_proxy_endpoint(request.socks5_proxy_url);
+    if (!proxy) return proxy.error();
+    endpoint = proxy.value();
+    socks_target = target.host;
+  }
+
+  // Sec-WebSocket-Key: caller-pinned or a fresh random nonce (RFC 6455
+  // section 4.1 wants 16 bytes of entropy, base64-encoded).
+  std::string nonce(key);
+  if (nonce.empty()) {
+    auto bytes = foundation::secure_random_bytes(16U);
+    if (!bytes.ok() || bytes.value().size() != 16U) {
+      return Error(ErrorCode::kExternal,
+                   "WebSocket: secure random source unavailable");
+    }
+    nonce = foundation::base64_encode(bytes.value().data(),
+                                      bytes.value().size());
+  }
+
+  // Forward caller headers except the managed handshake ones.
+  std::vector<std::string> extra;
+  for (const HttpHeader& header : request.headers) {
+    const std::string name = lower(header.name);
+    if (name == "host" || name == "connection" || name == "upgrade" ||
+        name == "sec-websocket-key" || name == "sec-websocket-version" ||
+        name == "sec-websocket-accept" || name == "cookie" ||
+        name == "content-length" || name == "transfer-encoding" ||
+        name == "proxy-connection" || name == "accept-encoding") {
+      continue;
+    }
+    extra.push_back(header.name + ": " + header.value);
+  }
+  const std::string cookies = impl_->cookie_header(target);
+  if (!cookies.empty()) {
+    extra.push_back("Cookie: " + cookies);
+  }
+
+  const int timeout =
+      static_cast<int>(std::min<std::size_t>(request.timeout_millis, 60000U));
+  std::string prefix;
+  auto acquired = impl_->acquire(endpoint, &prefix, timeout, use_tls, request,
+                                 target.host, socks_target, target_port,
+                                 connect_target);
+  if (!acquired) {
+    return Error(ErrorCode::kIo,
+                 __func__ + std::string(": connect to ") + endpoint.host +
+                     ":" + std::to_string(endpoint.port) +
+                     " failed: " + acquired.error().message);
+  }
+  auto channel = std::move(acquired).take();
+  // Leftover bytes from a pooled keep-alive connection would corrupt the
+  // handshake framing; fail instead of silently misparsing.
+  if (!prefix.empty()) {
+    return invalid_error(__func__,
+                         "pooled connection has unexpected leftover data");
+  }
+
+  // `request_target` is origin-form for direct/CONNECT/SOCKS5 and absolute-form
+  // for plain HTTP proxy upgrades (RFC 7230 section 5.3.2).
+  const std::string handshake = websocket_client_request(
+      authority_text(target), request_target, nonce, extra);
+  auto sent = channel->send(handshake.data(), handshake.size());
+  if (!sent) {
+    return io_error(__func__, "send failed: " + sent.error().message);
+  }
+
+  const std::int64_t deadline = now_ms() + timeout;
+  std::string raw;
+  ParsedHead parsed_head;
+  for (;;) {
+    auto parsed_result = parse_head(raw);
+    if (parsed_result) {
+      parsed_head = parsed_result.value();
+      break;
+    }
+    if (!parsed_result.error().is(ErrorCode::kFormat)) {
+      return parsed_result.error();
+    }
+    const std::int64_t remaining = deadline - now_ms();
+    if (remaining <= 0) return io_error(__func__, "handshake timed out");
+    std::array<char, kChunkRead> buffer{};
+    const IoResult result = channel->receive(
+        buffer.data(), buffer.size(),
+        static_cast<int>(std::min<std::int64_t>(remaining, 60000)));
+    if (result.status == IoStatus::kTimeout || result.bytes == 0) {
+      return io_error(__func__, "handshake timed out or closed");
+    }
+    raw.append(buffer.data(), result.bytes);
+    if (raw.size() > kHeadSlack) {
+      return format_error(__func__, "response head is too large");
+    }
+  }
+
+  for (const HttpHeader& header : parsed_head.headers) {
+    if (!iequals(header.name, "Set-Cookie")) continue;
+    auto cookie = parse_http_cookie(header.value, target.host);
+    if (cookie) impl_->store_cookie(std::move(cookie).take());
+  }
+
+  const bool redirect = parsed_head.status == 301 ||
+                        parsed_head.status == 302 ||
+                        parsed_head.status == 303 ||
+                        parsed_head.status == 307 ||
+                        parsed_head.status == 308;
+  const HttpHeader* location =
+      find_header(parsed_head.headers, "Location");
+  if (follow_redirects && redirect && location != nullptr &&
+      !location->value.empty()) {
+    // The upgrade failed before it started; the connection is dropped and
+    // the handshake replayed on the Location channel.
+    HttpRequest next = request;
+    next.url = resolve_url(target, location->value);
+    next.follow_redirects = follow_redirects;
+    next.method = "GET";
+    next.body.clear();
+    return open_websocket_impl(std::move(next), nonce, hop + 1);
+  }
+
+  std::vector<std::pair<std::string, std::string>> response_headers;
+  for (const HttpHeader& header : parsed_head.headers) {
+    response_headers.emplace_back(header.name, header.value);
+  }
+  auto validated = websocket_client_validate_response(
+      parsed_head.status, response_headers, nonce);
+  if (!validated) {
+    return Error(ErrorCode::kIo,
+                 "WebSocket handshake failed with status " +
+                     std::to_string(parsed_head.status) + ": " +
+                     validated.error().message);
+  }
+
+  return WebSocketConnection::adopt(std::move(channel), true);
 }
 
 }  // namespace apparch::platform

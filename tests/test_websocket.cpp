@@ -4,6 +4,7 @@
 #include "support/test_helpers.hpp"
 
 #include "foundation/diagnostics/test.hpp"
+#include "platform/http.hpp"
 #include "platform/websocket.hpp"
 
 #include <string>
@@ -432,4 +433,128 @@ APPARCH_TEST_CASE("websocket connection fails a protocol-violating peer") {
                    apparch::platform::kWsProtocolError);
   raw_client.value()->close();
   listener.close();
+}
+
+// A minimal RFC 6455 echo server used to exercise the full
+// HttpSession::open_websocket path against a real peer.
+class EchoServer {
+ public:
+  bool start() {
+    auto bound = apparch::platform::TcpListener::bind({"127.0.0.1", 0});
+    if (!bound.ok()) return false;
+    listener_ = std::move(bound).take();
+    thread_ = std::thread([this] { run(); });
+    return true;
+  }
+  std::uint16_t port() const { return listener_->port(); }
+  void stop() {
+    listener_->close();
+    thread_.join();
+  }
+
+ private:
+  void run() {
+    auto accepted = listener_->accept(3000);
+    if (accepted.status != apparch::platform::AcceptStatus::kAccepted) return;
+    // Read the handshake head, answer 101.
+    std::string head;
+    char buffer[1024];
+    while (head.find("\r\n\r\n") == std::string::npos) {
+      const auto received = accepted.connection->receive(buffer, sizeof(buffer), 3000);
+      if (received.status != apparch::platform::IoStatus::kOk ||
+          received.bytes == 0U) {
+        return;
+      }
+      head.append(buffer, received.bytes);
+    }
+    std::vector<std::pair<std::string, std::string>> headers;
+    const std::size_t head_end = head.find("\r\n\r\n");
+    const std::size_t first_eol = head.find("\r\n");
+    parse_header_lines(head, first_eol + 2U, head_end, headers);
+    auto key = apparch::platform::websocket_server_key(headers);
+    if (!key.ok()) return;
+    const std::string response =
+        apparch::platform::websocket_server_response(key.value());
+    accepted.connection->send(response.data(), response.size());
+
+    // Echo text/binary messages back; stop after one close.
+    auto server = WebSocketConnection::adopt(std::move(accepted.connection), false);
+    if (!server.ok()) return;
+    for (;;) {
+      auto message = server.value().read(2000);
+      if (!message.ok() || !message.value().has_value()) return;
+      const WsMessage& received_message = message.value().value();
+      if (received_message.opcode == WsOpcode::kText) {
+        server.value().send_text(received_message.payload);
+      } else if (received_message.opcode == WsOpcode::kBinary) {
+        server.value().send_binary(received_message.payload);
+      } else {
+        return;  // pong or unexpected control traffic
+      }
+    }
+  }
+
+  std::unique_ptr<apparch::platform::TcpListener> listener_;
+  std::thread thread_;
+};
+
+APPARCH_TEST_CASE("http session opens a websocket through the full stack") {
+  namespace pf = apparch::platform;
+  EchoServer server;
+  const bool server_started = server.start();
+  APPARCH_CHECK(server_started);
+  if (!server_started) return;
+
+  const std::string key = "c2Vzc2lvbiBvcGVuIHRlc3Qh";
+  pf::HttpRequest request;
+  request.url = "ws://127.0.0.1:" + std::to_string(server.port()) + "/echo";
+  request.headers.push_back({"X-Demo", "1"});
+  pf::HttpSession session;
+  auto opened = session.open_websocket(request, key);
+  APPARCH_CHECK(opened.ok());
+  if (!opened.ok()) {
+    server.stop();
+    return;
+  }
+  WebSocketConnection ws = std::move(opened).take();
+
+  // The extra header reached the server with the handshake (the server
+  // answered the handshake, so it parsed). Text echoes back through the
+  // upgraded connection.
+  APPARCH_CHECK(ws.send_text("session echo"));
+  auto message = ws.read(3000);
+  APPARCH_CHECK(message.ok() && message.value().has_value());
+  if (message.ok() && message.value().has_value()) {
+    APPARCH_CHECK_EQ(message.value().value().opcode, WsOpcode::kText);
+    APPARCH_CHECK_EQ(message.value().value().payload,
+                     std::string("session echo"));
+  }
+  // Binary echo too.
+  APPARCH_CHECK(ws.send_binary("\x01\x02\x03"));
+  auto binary = ws.read(3000);
+  APPARCH_CHECK(binary.ok() && binary.value().has_value());
+  if (binary.ok() && binary.value().has_value()) {
+    APPARCH_CHECK_EQ(binary.value().value().opcode, WsOpcode::kBinary);
+    APPARCH_CHECK_EQ(binary.value().value().payload,
+                     std::string("\x01\x02\x03"));
+  }
+  APPARCH_CHECK(ws.close(1000, "bye"));
+  server.stop();
+}
+
+APPARCH_TEST_CASE("http session rejects a non-101 websocket handshake") {
+  namespace pf = apparch::platform;
+  apparch::test_support::ScriptedHttpServer server;
+  // The scripted server answers the upgrade request with a plain 404.
+  const bool started = server.start({"HTTP/1.1 404 Not Found\r\n"
+                                     "Content-Length: 0\r\n"
+                                     "Connection: close\r\n\r\n"});
+  APPARCH_CHECK(started);
+  if (!started) return;
+  pf::HttpRequest request;
+  request.url = "http://127.0.0.1:" + std::to_string(server.port()) + "/ws";
+  pf::HttpSession session;
+  auto opened = session.open_websocket(request);
+  APPARCH_CHECK(!opened.ok());
+  server.stop();
 }
