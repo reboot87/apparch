@@ -2265,6 +2265,14 @@ Result<WebSocketConnection> HttpSession::open_websocket_impl(
   if (!cookies.empty()) {
     extra.push_back("Cookie: " + cookies);
   }
+  const std::string extension_offer = request.websocket_permessage_deflate
+      ? websocket_permessage_deflate_offer(
+            request.websocket_deflate_window_bits,
+            request.websocket_deflate_no_context_takeover)
+      : std::string{};
+  if (!extension_offer.empty()) {
+    extra.push_back("Sec-WebSocket-Extensions: " + extension_offer);
+  }
 
   const int timeout =
       static_cast<int>(std::min<std::size_t>(request.timeout_millis, 60000U));
@@ -2360,7 +2368,22 @@ Result<WebSocketConnection> HttpSession::open_websocket_impl(
                      validated.error().message);
   }
 
-  return WebSocketConnection::adopt(std::move(channel), true);
+  std::vector<std::pair<std::string, std::string>> extension_headers;
+  if (request.websocket_permessage_deflate) {
+    for (const HttpHeader& header : parsed_head.headers) {
+      if (iequals(header.name, "Sec-WebSocket-Extensions")) {
+        extension_headers.emplace_back(header.name, header.value);
+      }
+    }
+  }
+  auto deflate = websocket_accept_permessage_deflate(
+      extension_headers, request.websocket_deflate_window_bits,
+      request.websocket_deflate_no_context_takeover);
+  if (!deflate) return deflate.error();
+
+  return WebSocketConnection::adopt(std::move(channel), true,
+                                    8U * 1024U * 1024U,
+                                    std::move(deflate).take());
 }
 
 }  // namespace apparch::platform

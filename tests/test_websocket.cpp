@@ -4,6 +4,8 @@
 #include "support/test_helpers.hpp"
 
 #include "foundation/diagnostics/test.hpp"
+#include "foundation/text/compress.hpp"
+#include "foundation/text/deflate_stream.hpp"
 #include "platform/http.hpp"
 #include "platform/websocket.hpp"
 
@@ -473,12 +475,22 @@ class EchoServer {
     parse_header_lines(head, first_eol + 2U, head_end, headers);
     auto key = apparch::platform::websocket_server_key(headers);
     if (!key.ok()) return;
-    const std::string response =
+    auto negotiated =
+        apparch::platform::websocket_negotiate_permessage_deflate(headers);
+    if (!negotiated.ok()) return;
+    std::string response =
         apparch::platform::websocket_server_response(key.value());
+    if (negotiated.value().first.enabled) {
+      response.resize(response.size() - 2U);
+      response += "Sec-WebSocket-Extensions: " + negotiated.value().second +
+                  "\r\n\r\n";
+    }
     accepted.connection->send(response.data(), response.size());
 
     // Echo text/binary messages back; stop after one close.
-    auto server = WebSocketConnection::adopt(std::move(accepted.connection), false);
+    auto server = WebSocketConnection::adopt(
+        std::move(accepted.connection), false, 8U * 1024U * 1024U,
+        negotiated.value().first);
     if (!server.ok()) return;
     for (;;) {
       auto message = server.value().read(2000);
@@ -556,5 +568,268 @@ APPARCH_TEST_CASE("http session rejects a non-101 websocket handshake") {
   pf::HttpSession session;
   auto opened = session.open_websocket(request);
   APPARCH_CHECK(!opened.ok());
+  server.stop();
+}
+
+APPARCH_TEST_CASE("permessage-deflate extension negotiation") {
+  namespace pf = apparch::platform;
+  const auto offer = pf::websocket_permessage_deflate_offer();
+  const bool backend =
+      apparch::foundation::format_available(
+          apparch::foundation::CompressionFormat::kDeflate);
+  APPARCH_CHECK_EQ(offer.empty(), !backend);
+  APPARCH_CHECK_EQ(pf::websocket_permessage_deflate_offer(7), std::string{});
+  APPARCH_CHECK_EQ(pf::websocket_permessage_deflate_offer(16), std::string{});
+  if (!backend) return;
+
+  APPARCH_CHECK_EQ(pf::websocket_permessage_deflate_offer(10, true),
+                   std::string("permessage-deflate; client_max_window_bits=10; "
+                               "client_no_context_takeover"));
+  // Client offers window 12 + no_context_takeover; server limits its compressor
+  // window to 10 and also disables its own context takeover.
+  const std::string client_offer =
+      pf::websocket_permessage_deflate_offer(12, true);
+  auto negotiated = pf::websocket_negotiate_permessage_deflate(
+      {{"Sec-WebSocket-Extensions", client_offer}}, 10, true);
+  APPARCH_CHECK(negotiated.ok());
+  if (!negotiated.ok()) return;
+  APPARCH_CHECK(negotiated.value().first.enabled);
+  APPARCH_CHECK_EQ(negotiated.value().first.client_max_window_bits, 12);
+  APPARCH_CHECK_EQ(negotiated.value().first.server_max_window_bits, 10);
+  APPARCH_CHECK(negotiated.value().first.client_no_context_takeover);
+  APPARCH_CHECK(negotiated.value().first.server_no_context_takeover);
+  APPARCH_CHECK(negotiated.value().second.find("client_max_window_bits=12") !=
+                std::string::npos);
+  APPARCH_CHECK(negotiated.value().second.find("server_max_window_bits=10") !=
+                std::string::npos);
+
+  auto accepted = pf::websocket_accept_permessage_deflate(
+      {{"Sec-WebSocket-Extensions", negotiated.value().second}}, 12, true);
+  APPARCH_CHECK(accepted.ok());
+  if (accepted.ok()) {
+    APPARCH_CHECK(accepted.value().enabled);
+    APPARCH_CHECK_EQ(accepted.value().server_max_window_bits, 10);
+    APPARCH_CHECK_EQ(accepted.value().client_max_window_bits, 12);
+    APPARCH_CHECK(accepted.value().client_no_context_takeover);
+    APPARCH_CHECK(accepted.value().server_no_context_takeover);
+  }
+
+  // No offer from the client means the server declines cleanly.
+  auto declined = pf::websocket_negotiate_permessage_deflate({}, 15, false);
+  APPARCH_CHECK(declined.ok() && !declined.value().first.enabled &&
+                declined.value().second.empty());
+  // Unknown client parameter is declined rather than failing the handshake.
+  auto unknown = pf::websocket_negotiate_permessage_deflate(
+      {{"Sec-WebSocket-Extensions", "permessage-deflate; bogus=1"}}, 15, false);
+  APPARCH_CHECK(unknown.ok() && !unknown.value().first.enabled);
+  // Unsolicited client_no_context_takeover in a server response is a
+  // handshake failure on the client (RFC 7692 section 7.1.2.2).
+  auto unsolicited = pf::websocket_accept_permessage_deflate(
+      {{"Sec-WebSocket-Extensions", "permessage-deflate; "
+                                    "client_no_context_takeover"}},
+      15, false);
+  APPARCH_CHECK(!unsolicited.ok());
+  auto bad_bits = pf::websocket_accept_permessage_deflate(
+      {{"Sec-WebSocket-Extensions",
+        "permessage-deflate; client_max_window_bits=16"}},
+      15, false);
+  APPARCH_CHECK(!bad_bits.ok());
+  auto too_big_bits = pf::websocket_accept_permessage_deflate(
+      {{"Sec-WebSocket-Extensions",
+        "permessage-deflate; server_max_window_bits=7"}},
+      15, false);
+  APPARCH_CHECK(!too_big_bits.ok());
+}
+
+APPARCH_TEST_CASE("deflate stream preserves context and enforces output cap") {
+  if (!apparch::foundation::format_available(
+          apparch::foundation::CompressionFormat::kDeflate)) {
+    return;
+  }
+  auto created = apparch::foundation::DeflateStream::create(12);
+  APPARCH_CHECK(created.ok());
+  if (!created.ok()) return;
+  auto& stream = *created.value();
+  APPARCH_CHECK_EQ(stream.window_bits(), 12);
+
+  const std::string repeated(400U, 'a');
+  for (int i = 0; i < 3; ++i) {
+    const std::string message = repeated + std::to_string(i);
+    auto compressed = stream.compress(message);
+    APPARCH_CHECK(compressed.ok());
+    if (!compressed.ok()) return;
+    APPARCH_CHECK(!compressed.value().empty());
+    auto decoded = stream.decompress(compressed.value());
+    APPARCH_CHECK(decoded.ok());
+    if (decoded.ok()) APPARCH_CHECK_EQ(decoded.value(), message);
+  }
+  // RFC 7692 section 7.2.1: an empty compressed message has an empty payload
+  // (Z_SYNC_FLUSH yields no pending bits; the peer restores 00 00 ff ff).
+  auto empty = stream.compress("");
+  APPARCH_CHECK(empty.ok() && empty.value().empty());
+  auto empty_decoded = stream.decompress(empty.value());
+  APPARCH_CHECK(empty_decoded.ok() && empty_decoded.value().empty());
+
+  stream.reset_context();
+  auto after_reset = stream.compress("reset works");
+  APPARCH_CHECK(after_reset.ok());
+  auto after_reset_decoded = stream.decompress(after_reset.value());
+  APPARCH_CHECK(after_reset_decoded.ok());
+  if (after_reset_decoded.ok()) {
+    APPARCH_CHECK_EQ(after_reset_decoded.value(), std::string("reset works"));
+  }
+  // Decompression cap protects against zip bombs.
+  APPARCH_CHECK(!stream.decompress(after_reset.value(), 2U).ok());
+  APPARCH_CHECK(!apparch::foundation::DeflateStream::create(7).ok());
+}
+
+APPARCH_TEST_CASE("websocket connection exchanges permessage-deflate messages") {
+  namespace pf = apparch::platform;
+  if (!apparch::foundation::format_available(
+          apparch::foundation::CompressionFormat::kDeflate)) {
+    return;
+  }
+  const auto bound = pf::TcpListener::bind({"127.0.0.1", 0});
+  APPARCH_CHECK(bound.ok());
+  if (!bound.ok()) return;
+  pf::TcpListener& listener = *bound.value();
+
+  const std::string offer = pf::websocket_permessage_deflate_offer();
+  std::string response_head;
+  std::thread server_thread([&] {
+    auto accepted = listener.accept(3000);
+    if (accepted.status != pf::AcceptStatus::kAccepted) return;
+    std::string request_head;
+    char buffer[1024];
+    while (request_head.find("\r\n\r\n") == std::string::npos) {
+      auto received =
+          accepted.connection->receive(buffer, sizeof(buffer), 3000);
+      if (received.status != pf::IoStatus::kOk || received.bytes == 0U) return;
+      request_head.append(buffer, received.bytes);
+    }
+    const std::size_t head_end = request_head.find("\r\n\r\n");
+    const std::size_t first_eol = request_head.find("\r\n");
+    std::vector<std::pair<std::string, std::string>> headers;
+    parse_header_lines(request_head, first_eol + 2U, head_end, headers);
+    auto key = pf::websocket_server_key(headers);
+    if (!key.ok()) return;
+    auto negotiated = pf::websocket_negotiate_permessage_deflate(headers);
+    if (!negotiated.ok() || !negotiated.value().first.enabled) return;
+    response_head = pf::websocket_server_response(key.value());
+    response_head.resize(response_head.size() - 2U);  // before final CRLF
+    response_head += "Sec-WebSocket-Extensions: " + negotiated.value().second +
+                     "\r\n\r\n";
+    accepted.connection->send(response_head.data(), response_head.size());
+
+    auto server = WebSocketConnection::adopt(
+        std::move(accepted.connection), false, 8U * 1024U * 1024U,
+        negotiated.value().first);
+    if (!server.ok()) return;
+    for (;;) {
+      auto message = server.value().read(3000);
+      if (!message.ok() || !message.value().has_value()) return;
+      const WsMessage& received_message = message.value().value();
+      if (received_message.opcode != WsOpcode::kText &&
+          received_message.opcode != WsOpcode::kBinary) {
+        return;
+      }
+      auto sent = received_message.opcode == WsOpcode::kText
+                      ? server.value().send_text(received_message.payload)
+                      : server.value().send_binary(received_message.payload);
+      if (!sent.ok()) return;
+    }
+  });
+
+  auto raw_client = pf::tcp_connect({"127.0.0.1", listener.port()}, 3000);
+  APPARCH_CHECK(raw_client.ok());
+  if (!raw_client.ok()) {
+    listener.close();
+    server_thread.join();
+    return;
+  }
+  const std::string key = "cGVybWVzc2FnZS1kZWZsYXRlIQ==";
+  const std::string request = pf::websocket_client_request(
+      "127.0.0.1:" + std::to_string(listener.port()), "/pmd", key,
+      {"Sec-WebSocket-Extensions: " + offer});
+  auto sent = raw_client.value()->send(request.data(), request.size());
+  APPARCH_CHECK(sent.ok());
+  const std::string response = read_http_head(*raw_client.value());
+  int status = 0;
+  std::vector<std::pair<std::string, std::string>> headers;
+  APPARCH_CHECK(parse_response_head(response, status, headers));
+  APPARCH_CHECK_EQ(status, 101);
+  auto deflate = pf::websocket_accept_permessage_deflate(headers);
+  APPARCH_CHECK(deflate.ok() && deflate.value().enabled);
+  if (!deflate.ok() || !deflate.value().enabled) {
+    listener.close();
+    server_thread.join();
+    return;
+  }
+  auto client = WebSocketConnection::adopt(std::move(raw_client.value()), true,
+                                           8U * 1024U * 1024U,
+                                           std::move(deflate).take());
+  APPARCH_CHECK(client.ok());
+  if (!client.ok()) {
+    listener.close();
+    server_thread.join();
+    return;
+  }
+
+  // Context takeover: repeated blocks compress to very few bytes across
+  // messages, and every message still echoes byte-for-byte.
+  const std::string block(1024U, 'z');
+  for (int i = 0; i < 4; ++i) {
+    const std::string message = block + std::to_string(i) + ":payload";
+    APPARCH_CHECK(client.value().send_text(message));
+    auto echoed = client.value().read(3000);
+    APPARCH_CHECK(echoed.ok() && echoed.value().has_value());
+    if (echoed.ok() && echoed.value().has_value()) {
+      APPARCH_CHECK_EQ(echoed.value().value().opcode, WsOpcode::kText);
+      APPARCH_CHECK_EQ(echoed.value().value().payload, message);
+    }
+  }
+  APPARCH_CHECK(client.value().send_binary(std::string("\x00\xff\x01", 3U)));
+  auto binary = client.value().read(3000);
+  APPARCH_CHECK(binary.ok() && binary.value().has_value());
+  if (binary.ok() && binary.value().has_value()) {
+    APPARCH_CHECK_EQ(binary.value().value().opcode, WsOpcode::kBinary);
+    APPARCH_CHECK_EQ(binary.value().value().payload,
+                     std::string("\x00\xff\x01", 3U));
+  }
+  APPARCH_CHECK(client.value().close(1000, "done"));
+  listener.close();
+  server_thread.join();
+}
+
+APPARCH_TEST_CASE("http session negotiates permessage-deflate") {
+  namespace pf = apparch::platform;
+  if (!apparch::foundation::format_available(
+          apparch::foundation::CompressionFormat::kDeflate)) {
+    return;
+  }
+  EchoServer server;
+  const bool server_started = server.start();
+  APPARCH_CHECK(server_started);
+  if (!server_started) return;
+  const std::string key = "c2Vzc2lvbiBkZWZsYXRlIHRlc3Qh";
+  pf::HttpRequest request;
+  request.url = "ws://127.0.0.1:" + std::to_string(server.port()) + "/echo";
+  request.websocket_permessage_deflate = true;
+  pf::HttpSession session;
+  auto opened = session.open_websocket(request, key);
+  APPARCH_CHECK(opened.ok());
+  if (!opened.ok()) {
+    server.stop();
+    return;
+  }
+  WebSocketConnection ws = std::move(opened).take();
+  const std::string payload(2048U, 'q');
+  APPARCH_CHECK(ws.send_text(payload));
+  auto echoed = ws.read(3000);
+  APPARCH_CHECK(echoed.ok() && echoed.value().has_value());
+  if (echoed.ok() && echoed.value().has_value()) {
+    APPARCH_CHECK_EQ(echoed.value().value().payload, payload);
+  }
+  APPARCH_CHECK(ws.close(1000, "bye"));
   server.stop();
 }

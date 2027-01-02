@@ -82,6 +82,7 @@ add_library(apparch_foundation STATIC
   ${APPARCH_COMPRESS_SOURCE}
   ${APPARCH_BROTLI_SOURCE}
   text/decompress_stream.cpp
+  text/deflate_stream.cpp
   ${APPARCH_JSON_SOURCE}
   text/string.cpp
   system/path.cpp

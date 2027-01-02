@@ -32,6 +32,8 @@ foundation 是分层架构的最底层（`foundation` → `platform`/`domain` �
 | `text/unicode.hpp` | `utf8_to_utf16` / `utf16_to_utf8` / `utf8_to_utf32` / `utf32_to_utf8` / `utf8_next` / `utf8_append`；严格校验 overlong、代理对、越界，失败 `kFormat` 带字节偏移 |
 | `text/regex.hpp` | `Regex`：`compile` / `matches` / `search` / `capture` / `replace_all`；默认 std::regex（ECMAScript），`APPARCH_REGEX_BACKEND` 预留 RE2 切换；非法模式 `kFormat` |
 | `text/compress.hpp` | `compress` / `decompress` / `compression_available`，支持 zlib/gzip/raw deflate；`APPARCH_COMPRESS_BACKEND` 0=无（`kNotConfigured`）1=zlib；解压带输出上限防内存炸弹 |
+| `text/decompress_stream.hpp` | `DecompressStream`：增量解压 zlib/gzip/raw deflate/brotli，`create/push/finish/finished` |
+| `text/deflate_stream.hpp` | `DeflateStream`：有状态 raw deflate 上下文（Z_SYNC_FLUSH、尾标剥离/补齐、`reset_context`），供 RFC 7692 permessage-deflate 跨消息复用滑动窗口 |
 | `text/humanize.hpp` | `format_size`：字节数转 "1.5 MB"，纯头文件 |
 | `text/json.hpp` | `JsonValue`,pimpl,可换 nlohmann 后端 |
 | `text/detail/format_builtin.hpp` | 内置格式化后端 |

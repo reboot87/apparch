@@ -13,6 +13,8 @@
 #include "foundation/system/random.hpp"
 #include "foundation/text/base64.hpp"
 #include "foundation/text/checksum.hpp"
+#include "foundation/text/compress.hpp"
+#include "foundation/text/deflate_stream.hpp"
 
 namespace apparch::platform {
 
@@ -120,8 +122,11 @@ const std::string* find_header(
 
 std::string ws_encode_frame(const WsFrame& frame, bool client) {
   std::string out;
+  const std::uint8_t rsv1 =
+      (frame.rsv1 && !is_control_opcode(frame.opcode)) ? 0x40U : 0U;
   out.push_back(static_cast<char>(
-      (frame.fin ? 0x80U : 0U) | static_cast<std::uint8_t>(frame.opcode)));
+      (frame.fin ? 0x80U : 0U) | rsv1 |
+      static_cast<std::uint8_t>(frame.opcode)));
 
   const std::size_t size = frame.payload.size();
   std::uint8_t length_byte = 0U;
@@ -164,17 +169,19 @@ std::string ws_encode_frame(const WsFrame& frame, bool client) {
 }
 
 Result<std::size_t> ws_decode_frame(std::string_view buffer, WsFrame& out,
-                                    std::size_t max_payload_bytes) {
+                                    std::size_t max_payload_bytes,
+                                    bool allow_rsv1) {
   if (buffer.size() < 2U) return std::size_t{0};
 
   const std::uint8_t b0 = static_cast<std::uint8_t>(buffer[0]);
   const std::uint8_t b1 = static_cast<std::uint8_t>(buffer[1]);
   const bool fin = (b0 & 0x80U) != 0U;
+  const bool rsv1 = (b0 & 0x40U) != 0U;
   const std::uint8_t opcode_value = b0 & 0x0FU;
   const bool masked = (b1 & 0x80U) != 0U;
   const std::uint8_t length_byte = b1 & 0x7FU;
 
-  if ((b0 & 0x70U) != 0U) {
+  if ((b0 & 0x30U) != 0U || (rsv1 && !allow_rsv1)) {
     return Result<std::size_t>(ws_format_error(
         __func__, "reserved RSV bits are set"));
   }
@@ -186,6 +193,10 @@ Result<std::size_t> ws_decode_frame(std::string_view buffer, WsFrame& out,
   const WsOpcode opcode = static_cast<WsOpcode>(opcode_value);
   // Control frames must be short and unfragmented (section 5.5).
   if (is_control_opcode(opcode)) {
+    if (rsv1) {
+      return Result<std::size_t>(ws_format_error(
+          __func__, "control frame must not set RSV1"));
+    }
     if (!fin) {
       return Result<std::size_t>(ws_format_error(
           __func__, "control frame must not be fragmented"));
@@ -246,6 +257,7 @@ Result<std::size_t> ws_decode_frame(std::string_view buffer, WsFrame& out,
   if (buffer.size() < header + payload_size) return std::size_t{0};
 
   out.fin = fin;
+  out.rsv1 = rsv1;
   out.opcode = opcode;
   out.payload.assign(buffer.data() + header,
                      static_cast<std::size_t>(payload_size));
@@ -328,14 +340,348 @@ std::string websocket_server_response(std::string_view client_key) {
   return response;
 }
 
+namespace {
+
+struct WsExtensionParam {
+  std::string name;
+  std::string value;
+  bool has_value = false;
+};
+
+struct WsExtension {
+  std::string name;
+  std::vector<WsExtensionParam> params;
+};
+
+std::string trim(std::string_view text) {
+  while (!text.empty() &&
+         (text.front() == ' ' || text.front() == '\t')) {
+    text.remove_prefix(1U);
+  }
+  while (!text.empty() &&
+         (text.back() == ' ' || text.back() == '\t')) {
+    text.remove_suffix(1U);
+  }
+  return std::string(text);
+}
+
+std::vector<WsExtension> parse_extension_headers(
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+  std::vector<WsExtension> extensions;
+  for (const auto& header : headers) {
+    if (lower(header.first) != "sec-websocket-extensions") continue;
+    std::size_t start = 0U;
+    while (start <= header.second.size()) {
+      const std::size_t comma = header.second.find(',', start);
+      const std::size_t end =
+          comma == std::string::npos ? header.second.size() : comma;
+      const std::string item = trim(std::string_view(
+          header.second.data() + start, end - start));
+      if (!item.empty()) {
+        WsExtension extension;
+        std::size_t pos = 0U;
+        while (pos <= item.size()) {
+          const std::size_t semi = item.find(';', pos);
+          const std::size_t part_end =
+              semi == std::string::npos ? item.size() : semi;
+          const std::string part = trim(std::string_view(
+              item.data() + pos, part_end - pos));
+          if (!part.empty()) {
+            const std::size_t eq = part.find('=');
+            if (eq == std::string::npos) {
+              if (extension.name.empty()) {
+                extension.name = lower(part);
+              } else {
+                extension.params.push_back({lower(part), {}, false});
+              }
+            } else {
+              WsExtensionParam param;
+              param.name = lower(trim(std::string_view(part.data(), eq)));
+              std::string value = trim(std::string_view(
+                  part.data() + eq + 1U, part.size() - eq - 1U));
+              if (value.size() >= 2U && value.front() == '"' &&
+                  value.back() == '"') {
+                value = value.substr(1U, value.size() - 2U);
+              }
+              param.value = std::move(value);
+              param.has_value = true;
+              extension.params.push_back(std::move(param));
+            }
+          }
+          if (semi == std::string::npos) break;
+          pos = semi + 1U;
+        }
+        if (!extension.name.empty()) {
+          extensions.push_back(std::move(extension));
+        }
+      }
+      if (comma == std::string::npos) break;
+      start = comma + 1U;
+    }
+  }
+  return extensions;
+}
+
+const WsExtension* find_permessage_deflate(
+    const std::vector<WsExtension>& extensions) {
+  for (const auto& extension : extensions) {
+    if (extension.name == "permessage-deflate") return &extension;
+  }
+  return nullptr;
+}
+
+bool parse_window_bits(const std::string& value, int& out) {
+  if (value.empty() || value.size() > 2U) return false;
+  int parsed = 0;
+  for (char c : value) {
+    if (c < '0' || c > '9') return false;
+    parsed = parsed * 10 + (c - '0');
+  }
+  if (parsed < 8 || parsed > 15) return false;
+  out = parsed;
+  return true;
+}
+
+bool duplicate_param(bool& seen) {
+  if (seen) return true;
+  seen = true;
+  return false;
+}
+
+}  // namespace
+
+std::string websocket_permessage_deflate_offer(int window_bits,
+                                               bool no_context_takeover) {
+  if (window_bits < 8 || window_bits > 15 ||
+      !foundation::format_available(foundation::CompressionFormat::kDeflate)) {
+    return {};
+  }
+  std::string offer = "permessage-deflate; client_max_window_bits";
+  if (window_bits < 15) {
+    offer += "=" + std::to_string(window_bits);
+  }
+  if (no_context_takeover) {
+    offer += "; client_no_context_takeover";
+  }
+  return offer;
+}
+
+Result<WsPerMessageDeflate> websocket_accept_permessage_deflate(
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    int offered_window_bits, bool offered_no_context_takeover) {
+  WsPerMessageDeflate config;
+  if (!foundation::format_available(foundation::CompressionFormat::kDeflate)) {
+    return config;
+  }
+  const WsExtension* pmd =
+      find_permessage_deflate(parse_extension_headers(headers));
+  if (pmd == nullptr) return config;
+
+  config.enabled = true;
+  bool seen_client_bits = false;
+  bool seen_server_bits = false;
+  bool seen_client_nct = false;
+  bool seen_server_nct = false;
+  for (const WsExtensionParam& param : pmd->params) {
+    if (param.name == "server_max_window_bits") {
+      if (duplicate_param(seen_server_bits) ||
+          !param.has_value ||
+          !parse_window_bits(param.value, config.server_max_window_bits)) {
+        return Result<WsPerMessageDeflate>(ws_format_error(
+            __func__, "invalid server_max_window_bits parameter"));
+      }
+    } else if (param.name == "client_max_window_bits") {
+      int bits = 15;
+      if (duplicate_param(seen_client_bits) ||
+          !param.has_value || !parse_window_bits(param.value, bits) ||
+          bits > offered_window_bits) {
+        return Result<WsPerMessageDeflate>(ws_format_error(
+            __func__, "invalid client_max_window_bits parameter"));
+      }
+      config.client_max_window_bits = bits;
+    } else if (param.name == "client_no_context_takeover") {
+      if (duplicate_param(seen_client_nct) ||
+          param.has_value || !offered_no_context_takeover) {
+        return Result<WsPerMessageDeflate>(ws_format_error(
+            __func__, "unsolicited client_no_context_takeover parameter"));
+      }
+      config.client_no_context_takeover = true;
+    } else if (param.name == "server_no_context_takeover") {
+      if (duplicate_param(seen_server_nct) ||
+          param.has_value) {
+        return Result<WsPerMessageDeflate>(ws_format_error(
+            __func__, "invalid server_no_context_takeover parameter"));
+      }
+      config.server_no_context_takeover = true;
+    } else {
+      return Result<WsPerMessageDeflate>(ws_format_error(
+          __func__, "unknown permessage-deflate parameter '" + param.name +
+                        "'"));
+    }
+  }
+  return config;
+}
+
+Result<std::pair<WsPerMessageDeflate, std::string>>
+websocket_negotiate_permessage_deflate(
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    int server_window_bits, bool server_no_context_takeover) {
+  std::pair<WsPerMessageDeflate, std::string> result;
+  if (server_window_bits < 8 || server_window_bits > 15 ||
+      !foundation::format_available(foundation::CompressionFormat::kDeflate)) {
+    return result;
+  }
+  const WsExtension* pmd =
+      find_permessage_deflate(parse_extension_headers(headers));
+  if (pmd == nullptr) return result;
+
+  int offered_client_bits = 15;
+  int offered_server_bits = 15;
+  bool client_bits_offered = false;
+  bool server_bits_offered = false;
+  bool client_nct = false;
+  bool server_nct_requested = false;
+  bool seen_client_bits = false;
+  bool seen_server_bits = false;
+  bool seen_client_nct = false;
+  bool seen_server_nct = false;
+  bool valid = true;
+  for (const WsExtensionParam& param : pmd->params) {
+    if (param.name == "client_max_window_bits") {
+      if (duplicate_param(seen_client_bits)) {
+        valid = false;
+        break;
+      }
+      client_bits_offered = true;
+      if (param.has_value) {
+        if (!parse_window_bits(param.value, offered_client_bits)) {
+          valid = false;
+          break;
+        }
+      }
+    } else if (param.name == "server_max_window_bits") {
+      if (duplicate_param(seen_server_bits) ||
+          !param.has_value ||
+          !parse_window_bits(param.value, offered_server_bits)) {
+        valid = false;
+        break;
+      }
+      server_bits_offered = true;
+    } else if (param.name == "client_no_context_takeover") {
+      if (duplicate_param(seen_client_nct) ||
+          param.has_value) {
+        valid = false;
+        break;
+      }
+      client_nct = true;
+    } else if (param.name == "server_no_context_takeover") {
+      if (duplicate_param(seen_server_nct) ||
+          param.has_value) {
+        valid = false;
+        break;
+      }
+      server_nct_requested = true;
+    } else {
+      valid = false;
+      break;
+    }
+  }
+  // RFC 7692 section 7.1: a server simply declines an offer it does not
+  // support rather than failing the opening handshake.
+  if (!valid) return result;
+
+  WsPerMessageDeflate& config = result.first;
+  config.enabled = true;
+  config.client_max_window_bits = offered_client_bits;
+  config.server_max_window_bits =
+      std::min(server_window_bits, offered_server_bits);
+  config.client_no_context_takeover = client_nct;
+  config.server_no_context_takeover =
+      server_no_context_takeover || server_nct_requested;
+
+  std::string response = "permessage-deflate";
+  if (config.client_no_context_takeover) {
+    response += "; client_no_context_takeover";
+  }
+  if (config.server_no_context_takeover) {
+    response += "; server_no_context_takeover";
+  }
+  if (client_bits_offered) {
+    response += "; client_max_window_bits=" +
+                std::to_string(config.client_max_window_bits);
+  }
+  if (server_bits_offered || config.server_max_window_bits < 15) {
+    response += "; server_max_window_bits=" +
+                std::to_string(config.server_max_window_bits);
+  }
+  result.second = std::move(response);
+  return result;
+}
+
 struct WebSocketConnection::Impl {
   std::unique_ptr<ByteChannel> channel;
   bool client = false;
   std::size_t max_message_bytes = 0U;
+  WsPerMessageDeflate deflate;
+  std::unique_ptr<foundation::DeflateStream> compressor;
+  std::unique_ptr<foundation::DeflateStream> decompressor;
 
   std::string buffer;  // raw bytes not yet decoded into frames
   std::optional<WsOpcode> fragment_opcode;  // set while a message is open
   std::string fragment_payload;
+  bool fragment_compressed = false;
+
+  int out_window_bits() const noexcept {
+    return client ? deflate.client_max_window_bits
+                  : deflate.server_max_window_bits;
+  }
+  int in_window_bits() const noexcept {
+    return client ? deflate.server_max_window_bits
+                  : deflate.client_max_window_bits;
+  }
+  bool out_no_context_takeover() const noexcept {
+    return client ? deflate.client_no_context_takeover
+                  : deflate.server_no_context_takeover;
+  }
+  bool in_no_context_takeover() const noexcept {
+    return client ? deflate.server_no_context_takeover
+                  : deflate.client_no_context_takeover;
+  }
+
+  foundation::Result<std::string> inflate_message(std::string_view payload) {
+    if (in_no_context_takeover()) decompressor->reset_context();
+    auto decoded = decompressor->decompress(payload, max_message_bytes);
+    if (!decoded) {
+      failed = true;
+      closed = true;
+      close_code = kWsInvalidPayloadData;
+      return Result<std::string>(ws_format_error(
+          __func__, "invalid permessage-deflate payload: " +
+                        decoded.error().message));
+    }
+    return decoded;
+  }
+
+  foundation::Result<void> send_message(WsOpcode opcode,
+                                        std::string_view payload) {
+    WsFrame frame;
+    frame.opcode = opcode;
+    frame.fin = true;
+    if (deflate.enabled) {
+      // RFC 7692 section 7.2.1: compress with Z_SYNC_FLUSH and strip the
+      // trailing 00 00 ff ff. Every message goes through the compressor so
+      // its LZ77 window stays in lockstep with the peer's decompressor; a
+      // skipped oversized message would desynchronize both contexts.
+      if (out_no_context_takeover()) compressor->reset_context();
+      auto compressed = compressor->compress(payload);
+      if (!compressed) return compressed.error();
+      frame.rsv1 = true;
+      frame.payload = std::move(compressed).take();
+    } else {
+      frame.payload.assign(payload);
+    }
+    return send_frame(frame);
+  }
 
   bool peer_closed = false;   // close frame seen from the peer
   bool close_sent = false;    // we sent our close frame
@@ -374,7 +720,8 @@ struct WebSocketConnection::Impl {
         timeout_ms < 0 ? 365LL * 24 * 3600 * 1000 : timeout_ms);
     for (;;) {
       WsFrame frame;
-      auto decoded = ws_decode_frame(buffer, frame, max_message_bytes);
+      auto decoded =
+          ws_decode_frame(buffer, frame, max_message_bytes, deflate.enabled);
       if (!decoded.ok()) {
         failed = true;
         closed = true;
@@ -463,18 +810,28 @@ struct WebSocketConnection::Impl {
           return Result<void>(ws_format_error(
               __func__, "new data frame inside a fragmented message"));
         }
-        if (frame.fin) return make_message(frame.opcode, frame.payload);
+        if (frame.fin) {
+          if (frame.rsv1) {
+            auto decoded = inflate_message(frame.payload);
+            if (!decoded) return decoded.error();
+            return make_message(frame.opcode, std::move(decoded).take());
+          }
+          return make_message(frame.opcode, frame.payload);
+        }
         fragment_opcode = frame.opcode;
         fragment_payload = frame.payload;
+        fragment_compressed = frame.rsv1;
         return {};
       }
       case WsOpcode::kContinuation: {
-        if (!fragment_opcode.has_value()) {
+        if (!fragment_opcode.has_value() || frame.rsv1) {
           closed = true;
           failed = true;
           close_code = kWsProtocolError;
           return Result<void>(ws_format_error(
-              __func__, "continuation frame without a started message"));
+              __func__, !fragment_opcode.has_value()
+                            ? "continuation frame without a started message"
+                            : "RSV1 set on a continuation frame"));
         }
         fragment_payload += frame.payload;
         if (fragment_payload.size() > max_message_bytes) {
@@ -486,10 +843,17 @@ struct WebSocketConnection::Impl {
         }
         if (frame.fin) {
           const WsOpcode opcode = *fragment_opcode;
+          const bool compressed = fragment_compressed;
           std::string payload = std::move(fragment_payload);
           fragment_opcode.reset();
           fragment_payload.clear();
-          return make_message(opcode, payload);
+          fragment_compressed = false;
+          if (compressed) {
+            auto decoded = inflate_message(payload);
+            if (!decoded) return decoded.error();
+            return make_message(opcode, std::move(decoded).take());
+          }
+          return make_message(opcode, std::move(payload));
         }
         return {};
       }
@@ -517,7 +881,7 @@ WebSocketConnection::~WebSocketConnection() = default;
 
 Result<WebSocketConnection> WebSocketConnection::adopt(
     std::unique_ptr<ByteChannel> channel, bool client,
-    std::size_t max_message_bytes) {
+    std::size_t max_message_bytes, WsPerMessageDeflate deflate) {
   if (channel == nullptr) {
     return Result<WebSocketConnection>(
         Error{ErrorCode::kInvalidArgument,
@@ -528,21 +892,39 @@ Result<WebSocketConnection> WebSocketConnection::adopt(
   connection.impl_->channel = std::move(channel);
   connection.impl_->client = client;
   connection.impl_->max_message_bytes = max_message_bytes;
+  connection.impl_->deflate = deflate;
+  if (deflate.enabled) {
+    if (deflate.client_max_window_bits < 8 ||
+        deflate.client_max_window_bits > 15 ||
+        deflate.server_max_window_bits < 8 ||
+        deflate.server_max_window_bits > 15) {
+      return Result<WebSocketConnection>(ws_format_error(
+          __func__, "invalid permessage-deflate window bits"));
+    }
+    auto compressor = foundation::DeflateStream::create(
+        client ? deflate.client_max_window_bits
+               : deflate.server_max_window_bits);
+    if (!compressor) {
+      return Result<WebSocketConnection>(compressor.error());
+    }
+    auto decompressor = foundation::DeflateStream::create(
+        client ? deflate.server_max_window_bits
+               : deflate.client_max_window_bits);
+    if (!decompressor) {
+      return Result<WebSocketConnection>(decompressor.error());
+    }
+    connection.impl_->compressor = std::move(compressor).take();
+    connection.impl_->decompressor = std::move(decompressor).take();
+  }
   return connection;
 }
 
 Result<void> WebSocketConnection::send_text(std::string_view text) {
-  WsFrame frame;
-  frame.opcode = WsOpcode::kText;
-  frame.payload.assign(text);
-  return impl_->send_frame(frame);
+  return impl_->send_message(WsOpcode::kText, text);
 }
 
 Result<void> WebSocketConnection::send_binary(std::string_view bytes) {
-  WsFrame frame;
-  frame.opcode = WsOpcode::kBinary;
-  frame.payload.assign(bytes);
-  return impl_->send_frame(frame);
+  return impl_->send_message(WsOpcode::kBinary, bytes);
 }
 
 Result<void> WebSocketConnection::send_fragment(WsOpcode opcode,

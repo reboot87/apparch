@@ -111,6 +111,12 @@ struct HttpRequest {
   // Http2Session on a dedicated connection (not pooled with HTTP/1.1).
   // Streaming reads (open_stream) do not support HTTP/2.
   bool http2 = false;
+  // RFC 7692 permessage-deflate for WebSocket upgrades (open_websocket only):
+  // offers Sec-WebSocket-Extensions and negotiates the response. Ignored by
+  // ordinary HTTP requests; a build without the zlib backend sends no offer.
+  bool websocket_permessage_deflate = false;
+  int websocket_deflate_window_bits = 15;
+  bool websocket_deflate_no_context_takeover = false;
 };
 
 struct HttpResponse {
