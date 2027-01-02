@@ -457,6 +457,10 @@ class TlsChannelImpl final : public TlsChannel {
   BioState& state() noexcept { return *state_; }
   ByteChannel* transport_raw() noexcept { return transport_.get(); }
   TlsRevocationPolicy& revocation_policy() noexcept { return revocation_policy_; }
+  std::string& ocsp_staple_der() noexcept { return ocsp_staple_der_; }
+  const std::string* ocsp_staple_der_ptr() const noexcept {
+    return &ocsp_staple_der_;
+  }
 
  private:
   bool retryable() const {
@@ -476,6 +480,7 @@ class TlsChannelImpl final : public TlsChannel {
   bool handshake_done_ = false;
   std::vector<std::string> alpn_server_protocols_;
   TlsRevocationPolicy revocation_policy_ = TlsRevocationPolicy::kOff;
+  std::string ocsp_staple_der_;  // server staple backing the status callback
 };
 
 Result<std::unique_ptr<TlsChannel>> wrap_impl(
@@ -650,6 +655,16 @@ Result<std::unique_ptr<TlsChannel>> wrap_impl(
                                        client, revocation_error)) {
     return Error(ErrorCode::kInvalidArgument,
                  "TLS " + revocation_error);
+  }
+  if (!client && (!options.ocsp_staple_der.empty() ||
+                  !options.ocsp_staple_file.empty())) {
+    std::string staple_error;
+    if (!detail::load_ocsp_staple(options, channel->ocsp_staple_der(),
+                                  staple_error) ||
+        !detail::apply_server_ocsp_staple(
+            context, channel->ocsp_staple_der_ptr(), staple_error)) {
+      return Error(ErrorCode::kInvalidArgument, "TLS " + staple_error);
+    }
   }
 
   if (client && !options.resume_session.empty()) {

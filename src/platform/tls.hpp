@@ -69,6 +69,12 @@ struct TlsOptions {
   // policy is not kOff; a missing staple is accepted only in kBestEffort.
   std::string crl_file;
   TlsRevocationPolicy revocation_policy = TlsRevocationPolicy::kOff;
+  // Server-side OCSP staple (RFC 6066 / RFC 8446): DER-encoded OCSP response
+  // sent when the client requests certificate status. `ocsp_staple_file` is
+  // read when `ocsp_staple_der` is empty. OpenSSL only; SChannel ignores both
+  // and relies on Windows OS stapling configuration.
+  std::string ocsp_staple_der;
+  std::string ocsp_staple_file;
   // Session exported by tls_export_session(). OpenSSL loads it before the
   // handshake; SChannel ignores it and resumes from its own cache.
   std::string resume_session;

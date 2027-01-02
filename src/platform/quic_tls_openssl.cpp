@@ -382,6 +382,7 @@ struct QuicTlsEngine {
   SSL_CTX* ctx = nullptr;
   SSL* ssl = nullptr;
   BIO* bio = nullptr;
+  std::string ocsp_staple_der;  // server-side staple; outlives ctx/ssl
 
   LevelState levels[2];  // 0 = Initial, 1 = Handshake
 
@@ -1195,6 +1196,15 @@ struct QuicTlsEngine {
                                          !options.is_server,
                                          revocation_error)) {
       return invalid_error(revocation_error.c_str());
+    }
+    if (options.is_server &&
+        (!t.ocsp_staple_der.empty() || !t.ocsp_staple_file.empty())) {
+      std::string staple_error;
+      if (!detail::load_ocsp_staple(t, ocsp_staple_der, staple_error) ||
+          !detail::apply_server_ocsp_staple(ctx, &ocsp_staple_der,
+                                             staple_error)) {
+        return invalid_error(staple_error.c_str());
+      }
     }
     if (options.is_server && options.max_early_data > 0U) {
       // SSL_new does not inherit the context max_early_data into the SSL

@@ -4,12 +4,17 @@
 // QUIC TLS 1.3 adapter. Never include from a public header, from the SChannel
 // backend, or from tests that target a non-OpenSSL build.
 
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/ocsp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 #include "platform/tls.hpp"
@@ -65,6 +70,45 @@ inline X509* peer_certificate(SSL* ssl) {
 #endif
 }
 
+// Returns an up-ref'd issuer certificate (caller must X509_free it). On the
+// client side SSL_get_peer_cert_chain() includes the leaf at index 0, so the
+// issuer comes from later chain entries or the local verify store.
+inline X509* ocsp_issuer(SSL* ssl, X509* certificate,
+                         STACK_OF(X509)* chain) {
+  if (certificate == nullptr) return nullptr;
+  const X509_NAME* issuer_name = X509_get_issuer_name(certificate);
+  auto matches = [&](X509* candidate) {
+    return candidate != nullptr &&
+           X509_NAME_cmp(issuer_name, X509_get_subject_name(candidate)) == 0 &&
+           X509_verify(certificate, X509_get0_pubkey(candidate)) == 1;
+  };
+  if (chain != nullptr) {
+    for (int i = 1; i < sk_X509_num(chain); ++i) {
+      X509* candidate = sk_X509_value(chain, i);
+      if (matches(candidate)) {
+        X509_up_ref(candidate);
+        return candidate;
+      }
+    }
+  }
+  X509_STORE* store = SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl));
+  STACK_OF(X509)* trusted =
+      store != nullptr ? X509_STORE_get1_all_certs(store) : nullptr;
+  X509* found = nullptr;
+  if (trusted != nullptr) {
+    for (int i = 0; i < sk_X509_num(trusted); ++i) {
+      X509* candidate = sk_X509_value(trusted, i);
+      if (matches(candidate)) {
+        found = candidate;
+        X509_up_ref(found);
+        break;
+      }
+    }
+    sk_X509_pop_free(trusted, X509_free);
+  }
+  return found;
+}
+
 inline bool stapled_ocsp_is_good(SSL* ssl, OCSP_RESPONSE* response) {
   if (OCSP_response_status(response) != OCSP_RESPONSE_STATUS_SUCCESSFUL) {
     return false;
@@ -75,15 +119,14 @@ inline bool stapled_ocsp_is_good(SSL* ssl, OCSP_RESPONSE* response) {
   bool good = false;
   X509* certificate = peer_certificate(ssl);
   STACK_OF(X509)* chain = SSL_get_peer_cert_chain(ssl);
-  X509* issuer = chain != nullptr && sk_X509_num(chain) > 0
-                     ? sk_X509_value(chain, 0)
-                     : certificate;
+  X509* issuer = ocsp_issuer(ssl, certificate, chain);
   OCSP_CERTID* id = certificate != nullptr && issuer != nullptr
                         ? OCSP_cert_to_id(nullptr, certificate, issuer)
                         : nullptr;
-  if (id != nullptr &&
+  const int basic_ok =
       OCSP_basic_verify(basic, chain,
-                        SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl)), 0) == 1) {
+                        SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl)), 0);
+  if (id != nullptr && basic_ok == 1) {
     int status = -1;
     int reason = -1;
     ASN1_TIME* this_update = nullptr;
@@ -93,6 +136,7 @@ inline bool stapled_ocsp_is_good(SSL* ssl, OCSP_RESPONSE* response) {
            status == V_OCSP_CERTSTATUS_GOOD;
   }
   if (id != nullptr) OCSP_CERTID_free(id);
+  if (issuer != nullptr) X509_free(issuer);
   if (certificate != nullptr) X509_free(certificate);
   OCSP_BASICRESP_free(basic);
   return good;
@@ -154,6 +198,74 @@ inline bool apply_revocation_policy(SSL_CTX* context, SSL* ssl,
   if (client) {
     SSL_set_tlsext_status_type(ssl, TLSEXT_STATUSTYPE_ocsp);
     SSL_CTX_set_tlsext_status_cb(context, stapled_ocsp_callback);
+  }
+  return true;
+}
+
+// Reads and validates a server-side DER OCSP staple into `storage`, which
+// must outlive the SSL_CTX / SSL objects that reference it.
+inline bool load_ocsp_staple(const TlsOptions& options, std::string& storage,
+                             std::string& error) {
+  if (!options.ocsp_staple_der.empty()) {
+    storage = options.ocsp_staple_der;
+  } else if (!options.ocsp_staple_file.empty()) {
+    std::ifstream input(options.ocsp_staple_file, std::ios::binary);
+    if (!input) {
+      error = "OCSP staple file failed: " + options.ocsp_staple_file;
+      return false;
+    }
+    storage.assign(std::istreambuf_iterator<char>(input),
+                   std::istreambuf_iterator<char>());
+    if (storage.empty()) {
+      error = "OCSP staple file is empty: " + options.ocsp_staple_file;
+      return false;
+    }
+  } else {
+    storage.clear();
+    return true;
+  }
+  const unsigned char* cursor =
+      reinterpret_cast<const unsigned char*>(storage.data());
+  OCSP_RESPONSE* response = d2i_OCSP_RESPONSE(
+      nullptr, &cursor, static_cast<long>(storage.size()));
+  if (response == nullptr) {
+    error = "OCSP staple DER failed: " + last_openssl_error();
+    return false;
+  }
+  OCSP_RESPONSE_free(response);
+  return true;
+}
+
+inline int server_ocsp_status_callback(SSL* ssl, void* arg) {
+  const auto* staple = static_cast<const std::string*>(arg);
+  if (staple == nullptr || staple->empty() ||
+      SSL_get_tlsext_status_type(ssl) != TLSEXT_STATUSTYPE_ocsp) {
+    return SSL_TLSEXT_ERR_NOACK;
+  }
+  auto* copy = static_cast<unsigned char*>(OPENSSL_malloc(staple->size()));
+  if (copy == nullptr) return SSL_TLSEXT_ERR_ALERT_FATAL;
+  std::memcpy(copy, staple->data(), staple->size());
+  // SSL_set_tlsext_status_ocsp_resp takes ownership of `copy`.
+  const int set_ok = SSL_set_tlsext_status_ocsp_resp(
+      ssl, copy, static_cast<int>(staple->size()));
+  if (set_ok != 1) {
+    OPENSSL_free(copy);
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+  }
+  return SSL_TLSEXT_ERR_OK;
+}
+
+// Configures a server SSL_CTX to staple `staple` (which must outlive the SSL
+// objects using this context). Called only on the server side.
+inline bool apply_server_ocsp_staple(SSL_CTX* context,
+                                     const std::string* staple,
+                                     std::string& error) {
+  if (staple == nullptr || staple->empty()) return true;
+  if (SSL_CTX_set_tlsext_status_cb(context, server_ocsp_status_callback) != 1 ||
+      SSL_CTX_set_tlsext_status_arg(
+          context, const_cast<std::string*>(staple)) != 1) {
+    error = "server OCSP staple setup failed: " + last_openssl_error();
+    return false;
   }
   return true;
 }

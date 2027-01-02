@@ -10,6 +10,7 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/ocsp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -174,6 +175,46 @@ std::string make_crl_pem(X509* ca_cert, EVP_PKEY* ca_key,
   return out;
 }
 
+std::string make_ocsp_response_der(X509* ca_cert, EVP_PKEY* ca_key,
+                                   X509* subject, bool good) {
+  if (ca_cert == nullptr || ca_key == nullptr || subject == nullptr) return {};
+  OCSP_CERTID* id = OCSP_cert_to_id(nullptr, subject, ca_cert);
+  OCSP_BASICRESP* basic = OCSP_BASICRESP_new();
+  OCSP_RESPONSE* response = nullptr;
+  BIO* bio = nullptr;
+  std::string out;
+  const std::time_t now = std::time(nullptr);
+  ASN1_TIME* this_upd = ASN1_TIME_adj(nullptr, now, 0, -3600);
+  ASN1_TIME* next_upd = ASN1_TIME_adj(nullptr, now, 0, 86400);
+  ASN1_TIME* revoked_time =
+      good ? nullptr : ASN1_TIME_adj(nullptr, now, 0, -60);
+  bool ok = id != nullptr && basic != nullptr && this_upd != nullptr &&
+            next_upd != nullptr && (good || revoked_time != nullptr) &&
+            OCSP_basic_add1_status(
+                basic, id,
+                good ? V_OCSP_CERTSTATUS_GOOD : V_OCSP_CERTSTATUS_REVOKED,
+                good ? -1 : OCSP_REVOKED_STATUS_KEYCOMPROMISE, revoked_time,
+                this_upd, next_upd) != nullptr &&
+            OCSP_basic_sign(basic, ca_cert, ca_key, EVP_sha256(), nullptr, 0) ==
+                1;
+  if (ok) {
+    response = OCSP_response_create(OCSP_RESPONSE_STATUS_SUCCESSFUL, basic);
+    bio = BIO_new(BIO_s_mem());
+    ok = response != nullptr && bio != nullptr &&
+         i2d_OCSP_RESPONSE_bio(bio, response) == 1;
+    if (ok) out = bio_to_string(bio);
+  }
+  if (bio != nullptr) BIO_free(bio);
+  if (response != nullptr) OCSP_RESPONSE_free(response);
+  if (basic != nullptr) OCSP_BASICRESP_free(basic);
+  if (id != nullptr) OCSP_CERTID_free(id);
+  if (this_upd != nullptr) ASN1_TIME_free(this_upd);
+  if (next_upd != nullptr) ASN1_TIME_free(next_upd);
+  if (revoked_time != nullptr) ASN1_TIME_free(revoked_time);
+  ERR_clear_error();
+  return out;
+}
+
 PkiFixture make_pki_fixture() {
   PkiFixture fixture;
   EVP_PKEY* ca_key = make_rsa_key();
@@ -208,17 +249,17 @@ PkiFixture make_pki_fixture() {
   return fixture;
 }
 
-class TempCrlFile {
+class TempFixtureFile {
  public:
-  explicit TempCrlFile(std::string pem) {
+  TempFixtureFile(const std::string& bytes, const char* suffix) {
     static std::uint64_t counter = 0U;
     path_ = std::filesystem::temp_directory_path() /
-            ("apparch_quic_tls_crl_" + std::to_string(counter++) + ".pem");
+            ("apparch_quic_tls_" + std::to_string(counter++) + suffix);
     std::ofstream out(path_, std::ios::binary | std::ios::trunc);
-    out.write(pem.data(), static_cast<std::streamsize>(pem.size()));
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     out.flush();
   }
-  ~TempCrlFile() {
+  ~TempFixtureFile() {
     std::error_code ec;
     std::filesystem::remove(path_, ec);
   }
@@ -251,6 +292,12 @@ QuicTlsOptions make_server_options(const PkiFixture& pki) {
   opts.tls.alpn_protocols = {"h3"};
   opts.handshake_timeout_ms = 5000;
   opts.initial_pto_ms = 200;
+  // The synchronous test driver exchanges no ACK-bearing flight after the
+  // server's first response, so a stapled server flight (~2.5 KB) exceeds the
+  // RFC 9000 8.1 anti-amplification budget (3x ClientHello bytes) and the
+  // tail packets would be dropped forever. Stapling correctness is not what
+  // these tests exercise, so the budget is disabled here.
+  opts.enforce_anti_amplification = false;
   return opts;
 }
 
@@ -298,8 +345,8 @@ APPARCH_TEST_CASE("QUIC TLS CRL policy accepts clean CRL and rejects revoked pee
                 !pki.clean_crl_pem.empty() && !pki.revoked_crl_pem.empty());
   if (pki.ca_pem.empty() || pki.revoked_crl_pem.empty()) return;
 
-  TempCrlFile clean(pki.clean_crl_pem);
-  TempCrlFile revoked(pki.revoked_crl_pem);
+  TempFixtureFile clean(pki.clean_crl_pem, ".pem");
+  TempFixtureFile revoked(pki.revoked_crl_pem, ".pem");
 
   auto run = [&](TlsRevocationPolicy policy, const std::string& crl_file) {
     auto copts = make_client_options(pki);
@@ -396,8 +443,8 @@ APPARCH_TEST_CASE("QUIC TLS CRL policy verifies client certificate in mTLS") {
   APPARCH_CHECK(!client_revoked_crl.empty());
   if (client_revoked_crl.empty()) return;
 
-  TempCrlFile clean(pki.clean_crl_pem);
-  TempCrlFile revoked(client_revoked_crl);
+  TempFixtureFile clean(pki.clean_crl_pem, ".pem");
+  TempFixtureFile revoked(client_revoked_crl, ".pem");
 
   auto run = [&](TlsRevocationPolicy policy, const std::string& crl_file) {
     auto copts = make_client_options(pki);
@@ -418,6 +465,71 @@ APPARCH_TEST_CASE("QUIC TLS CRL policy verifies client certificate in mTLS") {
 
   APPARCH_CHECK(run(TlsRevocationPolicy::kRequired, clean.path()));
   APPARCH_CHECK(!run(TlsRevocationPolicy::kRequired, revoked.path()));
+}
+
+APPARCH_TEST_CASE("QUIC TLS server OCSP stapling satisfies kRequired") {
+  const PkiFixture pki = make_pki_fixture();
+  APPARCH_CHECK(!pki.ca_pem.empty() && !pki.ca_key_pem.empty() &&
+                !pki.server_cert_pem.empty() && !pki.clean_crl_pem.empty());
+  if (pki.ca_pem.empty() || pki.ca_key_pem.empty() ||
+      pki.server_cert_pem.empty() || pki.clean_crl_pem.empty()) return;
+
+  EVP_PKEY* ca_key = nullptr;
+  X509* ca_cert = nullptr;
+  X509* server_cert = nullptr;
+  BIO* key_bio = BIO_new_mem_buf(pki.ca_key_pem.data(),
+                                 static_cast<int>(pki.ca_key_pem.size()));
+  BIO* ca_bio =
+      BIO_new_mem_buf(pki.ca_pem.data(), static_cast<int>(pki.ca_pem.size()));
+  BIO* cert_bio = BIO_new_mem_buf(pki.server_cert_pem.data(),
+                                  static_cast<int>(pki.server_cert_pem.size()));
+  if (key_bio != nullptr && ca_bio != nullptr && cert_bio != nullptr) {
+    ca_key = PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
+    ca_cert = PEM_read_bio_X509(ca_bio, nullptr, nullptr, nullptr);
+    server_cert = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
+  }
+  BIO_free(key_bio);
+  BIO_free(ca_bio);
+  BIO_free(cert_bio);
+  const std::string good_der =
+      make_ocsp_response_der(ca_cert, ca_key, server_cert, true);
+  const std::string revoked_der =
+      make_ocsp_response_der(ca_cert, ca_key, server_cert, false);
+  X509_free(server_cert);
+  X509_free(ca_cert);
+  EVP_PKEY_free(ca_key);
+  APPARCH_CHECK(!good_der.empty() && !revoked_der.empty());
+  if (good_der.empty() || revoked_der.empty()) return;
+
+  TempFixtureFile clean(pki.clean_crl_pem, ".pem");
+  TempFixtureFile good_file(good_der, ".der");
+
+  auto run = [&](TlsRevocationPolicy policy, const std::string& crl_file,
+                 const std::string& staple_der,
+                 const std::string& staple_file) {
+    auto copts = make_client_options(pki);
+    copts.tls.revocation_policy = policy;
+    copts.tls.crl_file = crl_file;
+    auto sopts = make_server_options(pki);
+    sopts.tls.ocsp_staple_der = staple_der;
+    sopts.tls.ocsp_staple_file = staple_file;
+    auto client = QuicTlsSession::create(copts);
+    auto server = QuicTlsSession::create(sopts);
+    if (!client.ok() || !server.ok()) return false;
+    return drive_handshake(client.value(), server.value());
+  };
+
+  // Valid staple over DER or file lets kRequired succeed with a clean CRL.
+  APPARCH_CHECK(run(TlsRevocationPolicy::kRequired, clean.path(), good_der,
+                    ""));
+  APPARCH_CHECK(run(TlsRevocationPolicy::kRequired, clean.path(), "",
+                    good_file.path()));
+  // A revoked OCSP status, a missing staple and malformed DER all fail.
+  APPARCH_CHECK(!run(TlsRevocationPolicy::kRequired, clean.path(), revoked_der,
+                     ""));
+  APPARCH_CHECK(!run(TlsRevocationPolicy::kRequired, clean.path(), "", ""));
+  APPARCH_CHECK(!run(TlsRevocationPolicy::kRequired, clean.path(),
+                     "not-an-ocsp-response", ""));
 }
 
 #endif  // APPARCH_TEST_TLS_OPENSSL
