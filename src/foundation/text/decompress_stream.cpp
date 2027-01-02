@@ -22,7 +22,9 @@
 namespace apparch::foundation {
 namespace {
 
+#if APPARCH_COMPRESS_BACKEND == 1 || APPARCH_BROTLI_BACKEND == 1
 constexpr std::size_t kChunk = 64U * 1024U;
+#endif
 
 const char* format_name(CompressionFormat format) noexcept {
   switch (format) {
