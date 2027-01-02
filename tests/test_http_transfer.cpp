@@ -6,12 +6,15 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "foundation/diagnostics/test.hpp"
+#include "foundation/text/checksum.hpp"
 #include "platform/http_transfer.hpp"
 
 namespace {
@@ -464,4 +467,284 @@ APPARCH_TEST_CASE("HTTP Alt-Svc discovers an h3 upgrade from response headers") 
     APPARCH_CHECK_EQ(upgraded->url, std::string("https://127.0.0.1:8443/x"));
     APPARCH_CHECK_EQ(upgraded->origin_host, std::string("127.0.0.1"));
   }
+}
+
+APPARCH_TEST_CASE("HTTP entity-tags implement RFC 9110 strong and weak comparison") {
+  namespace pf = apparch::platform;
+  pf::HttpETag tag;
+  APPARCH_CHECK(pf::http_parse_etag("\"abc\"", tag));
+  APPARCH_CHECK(!tag.weak && tag.opaque_tag == "abc");
+  APPARCH_CHECK(pf::http_parse_etag("  W/\"a,b\\\"c\"  ", tag));
+  APPARCH_CHECK(tag.weak && tag.opaque_tag == "a,b\\\"c");
+  APPARCH_CHECK(!pf::http_parse_etag("abc", tag));
+  APPARCH_CHECK(!pf::http_parse_etag("W/\"unterminated", tag));
+  APPARCH_CHECK(!pf::http_parse_etag("\"bad\x01tag\"", tag));
+
+  APPARCH_CHECK(pf::http_etag_strong_compare("\"v1\"", "\"v1\""));
+  APPARCH_CHECK(!pf::http_etag_strong_compare("W/\"v1\"", "\"v1\""));
+  APPARCH_CHECK(!pf::http_etag_strong_compare("\"v1\"", "W/\"v1\""));
+  APPARCH_CHECK(pf::http_etag_weak_compare("W/\"v1\"", "\"v1\""));
+  APPARCH_CHECK(!pf::http_etag_weak_compare("\"v1\"", "\"v2\""));
+
+  APPARCH_CHECK(pf::http_if_match_matches("*", "\"v1\""));
+  APPARCH_CHECK(pf::http_if_match_matches("\"other\", \"v1\"", "\"v1\""));
+  APPARCH_CHECK(!pf::http_if_match_matches("W/\"v1\"", "\"v1\""));
+  APPARCH_CHECK(pf::http_if_none_match_matches("W/\"v1\"", "\"v1\""));
+  APPARCH_CHECK(pf::http_if_none_match_matches(
+      "\"x,y\", \"v2\"", "\"x,y\""));  // comma inside the opaque tag
+  APPARCH_CHECK(!pf::http_if_none_match_matches("\"v2\"", "\"v1\""));
+
+  pf::HttpValidators strong;
+  strong.etag = "\"v1\"";
+  strong.last_modified = "Wed, 21 Oct 2015 07:28:00 GMT";
+  APPARCH_CHECK_EQ(pf::http_if_range_validator(strong), std::string("\"v1\""));
+  pf::HttpValidators weak = strong;
+  weak.etag = "W/\"v1\"";
+  APPARCH_CHECK_EQ(pf::http_if_range_validator(weak),
+                   strong.last_modified);  // weak ETag is not usable
+  APPARCH_CHECK(pf::http_if_range_validator({}).empty());
+}
+
+namespace {
+
+// Range/validator-aware file server for disk download tests. Serves a mutable
+// body+ETag and honors If-Range, Range and If-None-Match; can inject transient
+// 503 failures to exercise retry backoff.
+class FileDownloadServer {
+ public:
+  FileDownloadServer() = default;
+  ~FileDownloadServer() { stop(); }
+  FileDownloadServer(const FileDownloadServer&) = delete;
+  FileDownloadServer& operator=(const FileDownloadServer&) = delete;
+
+  bool start(std::string body, std::string etag = "\"v1\"") {
+    body_ = std::move(body);
+    etag_ = std::move(etag);
+    auto listener = apparch::platform::TcpListener::bind({"127.0.0.1", 0U});
+    if (!listener) return false;
+    listener_ = std::move(listener.value());
+    port_ = listener_->port();
+    thread_ = std::thread([this] { serve(); });
+    return true;
+  }
+  int port() const noexcept { return port_; }
+  void set_failures(int count) { failures_.store(count); }
+  void update(std::string body, std::string etag) {
+    body_ = std::move(body);
+    etag_ = std::move(etag);
+  }
+  void stop() {
+    if (listener_) listener_->close();
+    if (thread_.joinable()) thread_.join();
+  }
+
+ private:
+  static std::string lower(std::string_view text) {
+    std::string out(text);
+    for (char& c : out) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+  }
+
+  void serve() {
+    for (;;) {
+      auto accepted = listener_->accept(3000);
+      if (accepted.status != apparch::platform::AcceptStatus::kAccepted) return;
+      auto& channel = *accepted.connection;
+      std::string request;
+      char buffer[1024];
+      while (request.find("\r\n\r\n") == std::string::npos) {
+        auto got = channel.receive(buffer, sizeof(buffer), 3000);
+        if (got.status != apparch::platform::IoStatus::kOk || got.bytes == 0U) {
+          return;
+        }
+        request.append(buffer, got.bytes);
+      }
+      const std::string lowered = lower(request);
+      if (failures_.fetch_sub(1) > 0) {
+        const std::string out =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
+            "Connection: close\r\n\r\n";
+        channel.send(out.data(), out.size());
+        continue;
+      }
+      const std::size_t range_pos = lowered.find("range: bytes=");
+      const std::size_t if_range_pos = lowered.find("if-range:");
+      std::string if_range;
+      if (if_range_pos != std::string::npos) {
+        const std::size_t eol = request.find("\r\n", if_range_pos);
+        const std::size_t colon = request.find(':', if_range_pos);
+        if_range = request.substr(colon + 1U,
+                                  (eol == std::string::npos ? request.size()
+                                                            : eol) -
+                                      colon - 1U);
+        while (!if_range.empty() && if_range.front() == ' ') {
+          if_range.erase(0U, 1U);
+        }
+      }
+      if (range_pos != std::string::npos && !if_range.empty() &&
+          if_range != etag_) {
+        // Validator changed: ignore Range and send the full new body.
+        const std::string out =
+            "HTTP/1.1 200 OK\r\nContent-Length: " +
+            std::to_string(body_.size()) + "\r\nETag: " + etag_ +
+            "\r\nConnection: close\r\n\r\n" + body_;
+        channel.send(out.data(), out.size());
+        continue;
+      }
+      if (range_pos != std::string::npos) {
+        const std::size_t begin = range_pos + std::string("range: bytes=").size();
+        const std::size_t dash = lowered.find('-', begin);
+        const std::size_t first = static_cast<std::size_t>(
+            std::strtoul(request.substr(begin, dash - begin).c_str(),
+                         nullptr, 10));
+        if (first >= body_.size()) {
+          const std::string out =
+              "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n"
+              "Connection: close\r\n\r\n";
+          channel.send(out.data(), out.size());
+          continue;
+        }
+        const std::string slice = body_.substr(first);
+        const std::string out =
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: " +
+            std::to_string(slice.size()) + "\r\nContent-Range: bytes " +
+            std::to_string(first) + "-" + std::to_string(body_.size() - 1U) +
+            "/" + std::to_string(body_.size()) + "\r\nETag: " + etag_ +
+            "\r\nConnection: close\r\n\r\n" + slice;
+        channel.send(out.data(), out.size());
+        continue;
+      }
+      if (lowered.find("if-none-match: " + lower(etag_)) !=
+          std::string::npos) {
+        const std::string out =
+            "HTTP/1.1 304 Not Modified\r\nETag: " + etag_ +
+            "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        channel.send(out.data(), out.size());
+        continue;
+      }
+      const std::string out =
+          "HTTP/1.1 200 OK\r\nContent-Length: " +
+          std::to_string(body_.size()) + "\r\nETag: " + etag_ +
+          "\r\nConnection: close\r\n\r\n" + body_;
+      channel.send(out.data(), out.size());
+    }
+  }
+
+  std::string body_;
+  std::string etag_ = "\"v1\"";
+  std::atomic<int> failures_{0};
+  std::unique_ptr<apparch::platform::TcpListener> listener_;
+  int port_ = 0;
+  std::thread thread_;
+};
+
+std::string read_text_file(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(input),
+                     std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+APPARCH_TEST_CASE("HTTP file download streams, resumes and verifies SHA-256") {
+  namespace pf = apparch::platform;
+  namespace fs = std::filesystem;
+  const std::string body = std::string(4000U, 'm') + "END";
+  const std::string digest = apparch::foundation::sha256_hex(body);
+  const fs::path dir = fs::temp_directory_path() / "apparch-file-download";
+  fs::create_directories(dir);
+  const fs::path destination = dir / "payload.bin";
+  const fs::path part_path = fs::path(destination.string() + ".part");
+  fs::remove(destination);
+  fs::remove(part_path);
+
+  FileDownloadServer server;
+  APPARCH_CHECK(server.start(body));
+  if (!server.port()) return;
+  HttpRequest request;
+  request.url = base_url(server.port());
+  pf::HttpFileDownloadOptions options;
+  options.expected_size = body.size();
+  options.expected_sha256 = digest;
+  options.retry.sleep = [](int) {};
+  HttpSession session;
+
+  // A transient 503 is retried before the body is streamed to .part.
+  server.set_failures(1);
+  auto fresh = pf::http_download_to_file(session, request, destination,
+                                         options);
+  APPARCH_CHECK(fresh.ok());
+  if (fresh.ok()) {
+    APPARCH_CHECK_EQ(fresh.value().total_size,
+                     static_cast<std::uint64_t>(body.size()));
+    APPARCH_CHECK_EQ(fresh.value().requests, 2U);
+    APPARCH_CHECK_EQ(fresh.value().validators.etag, std::string("\"v1\""));
+    APPARCH_CHECK(!fresh.value().resumed);
+    APPARCH_CHECK_EQ(read_text_file(destination), body);
+    APPARCH_CHECK(!fs::exists(part_path));
+  }
+
+  // A complete destination with matching expected_size/SHA-256 is reused.
+  auto cached = pf::http_download_to_file(session, request, destination,
+                                          options);
+  APPARCH_CHECK(cached.ok() && cached.value().already_complete &&
+                cached.value().requests == 0U);
+
+  // Simulate an interrupted download: destination absent, .part has a prefix.
+  fs::remove(destination);
+  const std::size_t prefix = 1500U;
+  {
+    std::ofstream out(part_path, std::ios::binary | std::ios::trunc);
+    out.write(body.data(), static_cast<std::streamsize>(prefix));
+  }
+  options.validators = {"\"v1\"", ""};
+  auto resumed = pf::http_download_to_file(session, request, destination,
+                                           options);
+  APPARCH_CHECK(resumed.ok());
+  if (resumed.ok()) {
+    APPARCH_CHECK(resumed.value().resumed);
+    APPARCH_CHECK_EQ(resumed.value().bytes_downloaded,
+                     static_cast<std::uint64_t>(body.size() - prefix));
+    APPARCH_CHECK_EQ(resumed.value().total_size,
+                     static_cast<std::uint64_t>(body.size()));
+    APPARCH_CHECK_EQ(read_text_file(destination), body);
+  }
+
+  // ETag changes while a .part exists: If-Range mismatch forces a full 200.
+  fs::remove(destination);
+  {
+    std::ofstream out(part_path, std::ios::binary | std::ios::trunc);
+    out.write(body.data(), 1000);
+  }
+  const std::string body2 = std::string(2500U, 'n') + "NEW";
+  server.update(body2, "\"v2\"");
+  pf::HttpFileDownloadOptions options2;
+  options2.validators = {"\"v1\"", ""};
+  options2.retry.sleep = [](int) {};
+  auto refreshed = pf::http_download_to_file(session, request,
+                                             destination, options2);
+  APPARCH_CHECK(refreshed.ok());
+  if (refreshed.ok()) {
+    APPARCH_CHECK(!refreshed.value().resumed);
+    APPARCH_CHECK_EQ(refreshed.value().bytes_downloaded,
+                     static_cast<std::uint64_t>(body2.size()));
+    APPARCH_CHECK_EQ(read_text_file(destination), body2);
+    APPARCH_CHECK_EQ(refreshed.value().validators.etag, std::string("\"v2\""));
+  }
+
+  // SHA-256 mismatch rejects the download and cleans up the .part file.
+  server.update(body2, "\"v2\"");
+  fs::remove(destination);
+  fs::remove(part_path);
+  pf::HttpFileDownloadOptions bad_hash;
+  bad_hash.expected_sha256 = std::string(64U, '0');
+  bad_hash.retry.sleep = [](int) {};
+  auto rejected = pf::http_download_to_file(session, request,
+                                            destination, bad_hash);
+  APPARCH_CHECK(!rejected.ok());
+  APPARCH_CHECK(!fs::exists(part_path));
+  APPARCH_CHECK(!fs::exists(destination));
+  server.stop();
 }
